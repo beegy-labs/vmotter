@@ -58,6 +58,8 @@ struct Config {
     workers: BTreeMap<String, Worker>,
     #[serde(default)]
     dns: Option<DnsConfig>,
+    #[serde(default)]
+    cloudflare_zone: Option<String>,
 }
 
 #[derive(Clone)]
@@ -88,6 +90,25 @@ struct CreateRequest {
     memory_mib: Option<u32>,
     #[serde(default)]
     lan: bool,
+    #[serde(default)]
+    publish_http: bool,
+    #[serde(default)]
+    public_http_port: Option<u16>,
+}
+
+#[derive(Serialize)]
+struct DomainSettings {
+    private_suffix: Option<String>,
+    cloudflare_zone: Option<String>,
+    cloudflare_enabled: bool,
+    http_port: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DomainDefaults {
+    cloudflare_enabled: bool,
+    http_port: u16,
 }
 
 type ApiError = (StatusCode, &'static str);
@@ -149,6 +170,16 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
     }
     if let Some(dns) = &config.dns {
         dns.validate()?;
+    }
+    if let Some(zone) = &config.cloudflare_zone {
+        ensure!(
+            config.dns.is_some()
+                && edge_token.is_some()
+                && zone.len() <= 208
+                && zone.contains('.')
+                && vmotter_edge::valid_hostname(zone),
+            "Cloudflare publishing requires a valid zone, private DNS, and an edge agent"
+        );
     }
     jobs::initialize()?;
     let app = App {
@@ -216,6 +247,10 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 )
                 .route("/jobs", get(list_jobs).post(create_job))
                 .route("/instances", get(list_instances))
+                .route(
+                    "/settings/domains",
+                    get(domain_settings).put(save_domain_settings),
+                )
                 .route("/instances/{id}", axum::routing::delete(delete_instance))
                 .route("/edge", get(edge_state).put(save_edge_policy))
                 .route("/jobs/{id}/run", post(retry_job))
@@ -327,6 +362,44 @@ async fn workers(State(app): State<App>) -> Json<Vec<WorkerSummary>> {
     )
 }
 
+async fn domain_settings(State(app): State<App>) -> Result<Json<DomainSettings>, ApiError> {
+    let (enabled, http_port) = task::spawn_blocking(jobs::domain_settings)
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(Json(DomainSettings {
+        private_suffix: app.config.dns.as_ref().map(|dns| dns.suffix.clone()),
+        cloudflare_zone: app.config.cloudflare_zone.clone(),
+        cloudflare_enabled: enabled && app.config.cloudflare_zone.is_some(),
+        http_port,
+    }))
+}
+
+async fn save_domain_settings(
+    State(app): State<App>,
+    Json(input): Json<DomainDefaults>,
+) -> Result<StatusCode, ApiError> {
+    if input.cloudflare_enabled && app.config.cloudflare_zone.is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            "Set up a Cloudflare tunnel and zone first.",
+        ));
+    }
+    if input.http_port == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Enter an HTTP port between 1 and 65535.",
+        ));
+    }
+    task::spawn_blocking(move || {
+        jobs::save_domain_settings(input.cloudflare_enabled, input.http_port)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Serialize)]
 struct WorkerCapacity {
     name: String,
@@ -385,8 +458,9 @@ async fn read_capacities(
     let overrides = task::spawn_blocking(jobs::worker_cpu_allocations).await??;
     let mut probes = tokio::task::JoinSet::new();
     for (name, worker) in &config.workers {
-        if image.is_some_and(|image| !worker.images.contains_key(image))
-            || (lan && !(worker.lan_network.is_some() && worker.network.is_some()))
+        if image.is_some_and(|image| {
+            !worker.images.contains_key(image) || (config.dns.is_some() && worker.network.is_none())
+        }) || (lan && !(worker.lan_network.is_some() && worker.network.is_some()))
         {
             continue;
         }
@@ -575,8 +649,10 @@ async fn create_job(
     State(app): State<App>,
     Json(input): Json<CreateRequest>,
 ) -> Result<Json<Job>, ApiError> {
+    let private_dns = app.config.dns.is_some();
     let supports = |worker: &Worker| {
         worker.images.contains_key(&input.image)
+            && (!private_dns || worker.network.is_some())
             && (!input.lan || (worker.network.is_some() && worker.lan_network.is_some()))
     };
     let known = match &input.host {
@@ -600,12 +676,41 @@ async fn create_job(
             .name
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
-    if !known || !valid_name {
+    if !known || !valid_name || (private_dns && !vmotter_edge::valid_hostname(&input.name)) {
         return Err((
             StatusCode::BAD_REQUEST,
             "Select a configured worker and image, and enter a valid VM name.",
         ));
     }
+    if input.public_http_port == Some(0) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Enter an HTTP port between 1 and 65535.",
+        ));
+    }
+    let (enabled, default_port) = task::spawn_blocking(jobs::domain_settings)
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    let public_hostname = app
+        .config
+        .cloudflare_zone
+        .as_ref()
+        .filter(|_| enabled)
+        .map(|zone| format!("vm-{}.{zone}", input.name));
+    if input.publish_http && public_hostname.is_none() {
+        return Err((
+            StatusCode::CONFLICT,
+            "Enable the Cloudflare domain under Domains before publishing.",
+        ));
+    }
+    let domains = jobs::LaunchDomains {
+        private_alias: private_dns.then(|| input.name.clone()),
+        public_hostname,
+        public_http_port: input
+            .publish_http
+            .then_some(input.public_http_port.unwrap_or(default_port)),
+    };
     let job = task::spawn_blocking(move || {
         jobs::queue_sized(
             input.request_id,
@@ -614,11 +719,25 @@ async fn create_job(
             &input.image,
             size,
             input.lan,
+            domains,
         )
     })
     .await
     .map_err(internal)?
-    .map_err(internal)?;
+    .map_err(|error| {
+        if error
+            .downcast_ref::<postgres::Error>()
+            .and_then(postgres::Error::code)
+            == Some(&postgres::error::SqlState::UNIQUE_VIOLATION)
+        {
+            (
+                StatusCode::CONFLICT,
+                "The instance's private or public DNS name is already assigned.",
+            )
+        } else {
+            internal(error)
+        }
+    })?;
     enqueue(app, &job);
     Ok(Json(job))
 }

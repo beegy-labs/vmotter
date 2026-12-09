@@ -18,13 +18,16 @@
   let nodeCpuUpdates = $state({});
   let vcpus = $state(2);
   let memory = $state(4);
-  let lan = $state(false);
   let page = $state('instances');
   let edge = $state(null);
-  let routeKind = $state('http');
+  let domainSettings = $state(null);
+  let cloudflareEnabled = $state(false);
+  let defaultHttpPort = $state(80);
+  let publishHttp = $state(false);
+  let publicHttpPort = $state(80);
   let routeGuest = $state('');
   let routeAddress = $state('');
-  let routePort = $state(8080);
+  let routePort = $state(22);
   let dnsJob = $state('');
   let alias = $state('');
   let image = $state('');
@@ -37,8 +40,7 @@
   const statuses = { queued: 'Queued', running: 'Provisioning', succeeded: 'Ready', failed: 'Failed' };
   let images = $derived([...new Set(workers.flatMap((worker) => worker.images))].sort());
   let candidates = $derived(capacities.filter(({ name: workerName, capacity }) =>
-    capacity && workers.some((worker) => worker.name === workerName && worker.images.includes(image) &&
-      (!lan || worker.lan_available))
+    capacity && workers.some((worker) => worker.name === workerName && worker.images.includes(image))
   ));
   let cpuMax = $derived(Math.max(0, ...candidates.filter(({ capacity }) => capacity.available_memory_mib >= (memory ?? 1) * 1024)
     .map(({ capacity }) => capacity.available_instance_vcpus)));
@@ -49,7 +51,6 @@
   let eligibleGuests = $derived(instances.filter((job) => !job.deletion_state && job.private_ip && job.result?.id));
   let cpuMaximumAny = $derived(Math.max(0, ...candidates.map(({ capacity }) => capacity.available_instance_vcpus)));
   let ramMaximumAny = $derived(Math.max(0, ...candidates.map(({ capacity }) => Math.floor(capacity.available_memory_mib / 1024))));
-  let lanAvailable = $derived(workers.some((worker) => worker.images.includes(image) && worker.lan_available));
 
   async function api(path, options = {}) {
     const response = await fetch(path, options);
@@ -83,10 +84,11 @@
   }
 
   async function loadDashboard() {
-    const [nextWorkers, nextJobs, nextInstances] = await Promise.all([api('/api/workers'), api('/api/jobs'), api('/api/instances')]);
+    const [nextWorkers, nextJobs, nextInstances, nextDomains] = await Promise.all([api('/api/workers'), api('/api/jobs'), api('/api/instances'), api('/api/settings/domains')]);
     workers = nextWorkers;
     jobs = nextJobs;
     instances = nextInstances;
+    domainSettings = nextDomains;
     image = [...new Set(nextWorkers.flatMap((worker) => worker.images))].sort()[0] ?? '';
     connected = true;
     await loadCapacity();
@@ -133,10 +135,15 @@
       await api('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ request_id: requestId, image, name, vcpus, memory_mib: memory * 1024, lan })
+        body: JSON.stringify({
+          request_id: requestId, image, name, vcpus, memory_mib: memory * 1024,
+          publish_http: publishHttp,
+          public_http_port: publishHttp ? publicHttpPort : undefined
+        })
       });
       requestId = '';
       name = '';
+      publishHttp = false;
       page = 'jobs';
     } catch (failure) {
       error = failure.message;
@@ -244,11 +251,40 @@
   }
 
   function sshAccess(instance) {
-    routeKind = 'tcp';
     routePort = 22;
     routeGuest = instance.result.id;
     routeAddress = '';
     void openEdge();
+  }
+
+  function launch() {
+    publicHttpPort = domainSettings?.http_port ?? 80;
+    page = 'launch';
+  }
+
+  function openDomains() {
+    cloudflareEnabled = domainSettings?.cloudflare_enabled ?? false;
+    defaultHttpPort = domainSettings?.http_port ?? 80;
+    page = 'domains';
+  }
+
+  async function saveDomainSettings(event) {
+    event.preventDefault();
+    if (busy) return;
+    busy = true;
+    error = '';
+    try {
+      await api('/api/settings/domains', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cloudflare_enabled: cloudflareEnabled, http_port: defaultHttpPort })
+      });
+      domainSettings = await api('/api/settings/domains');
+      if (!domainSettings.cloudflare_enabled) publishHttp = false;
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+    }
   }
 
   async function openEdge() {
@@ -277,8 +313,7 @@
   function addRoute(event) {
     event.preventDefault();
     const policy = structuredClone($state.snapshot(edge.policy));
-    const binding = routeKind === 'http' ? { hostname: routeAddress.trim() } : { public: routeAddress.trim() };
-    policy[routeKind].push({ ...binding, vm: routeGuest, port: routePort });
+    policy.tcp.push({ public: routeAddress.trim(), vm: routeGuest, port: routePort });
     void writeEdge(policy);
   }
 
@@ -315,7 +350,7 @@
           {#if rows.length}
             <div class="table-scroll">
               <table>
-                <thead><tr><th>Virtual machine</th><th>Size</th><th>Placement</th><th>Status</th><th>Private network</th><th>Actions</th></tr></thead>
+                <thead><tr><th>Virtual machine</th><th>Size</th><th>Placement</th><th>Status</th><th>Network</th><th>Actions</th></tr></thead>
                 <tbody>
                   {#each rows as job (job.id)}
                     <tr>
@@ -330,13 +365,17 @@
                         {#if job.deletion_error || job.error}<small class="job-error">{job.deletion_error ?? job.error}</small>{/if}
                       </td>
                       <td>
-                        {#if job.private_ip}<strong class="mono">{job.private_ip}</strong><small class="dns-name">{job.dns_alias_name ?? job.dns_name}</small>
+                        {#if job.private_ip}<strong class="mono">{job.private_ip}</strong>
                         {:else}{job.can_edit_dns ? 'Waiting for DHCP' : '—'}{/if}
+                        {#if job.dns_alias_name ?? job.dns_name}<small class="dns-name">{job.dns_alias_name ?? job.dns_name}</small>{/if}
+                        {#if job.public_hostname}
+                          <small class="dns-name">{job.public_hostname} · {job.public_http_port ? 'Public HTTPS' : 'Reserved'}</small>
+                        {/if}
                         {#if job.result?.id}<small class="mono">{job.result.id}</small>{/if}
                       </td>
                       <td>
                         {#if manage && !job.deletion_state}
-                          <button class="secondary" type="button" onclick={() => sshAccess(job)} disabled={!job.private_ip} title={job.private_ip ? undefined : 'A private DHCP address is required'}>SSH access</button>
+                          <button class="secondary" type="button" onclick={() => sshAccess(job)} disabled={!job.private_ip} title={job.private_ip ? undefined : 'A private DHCP address is required'}>Configure SSH forwarding</button>
                           {#if job.can_edit_dns}<button class="secondary" type="button" onclick={() => { dnsJob = job.id; alias = job.dns_alias ?? ''; }}>DNS</button>{/if}
                         {/if}
                         {#if manage && (!job.deletion_state || job.deletion_state === 'failed')}
@@ -393,7 +432,8 @@
         <button type="button" class:active={page === 'jobs'} onclick={() => (page = 'jobs')} aria-current={page === 'jobs' ? 'page' : undefined}>Tasks</button>
         <button type="button" class:active={page === 'nodes'} onclick={() => { page = 'nodes'; void loadCapacity(); }} aria-current={page === 'nodes' ? 'page' : undefined}>Nodes</button>
         <span class="nav-group">Networking</span>
-        <button type="button" class:active={page === 'access'} onclick={openEdge} aria-current={page === 'access' ? 'page' : undefined}>Access rules</button>
+        <button type="button" class:active={page === 'access'} onclick={() => { routeGuest = ''; void openEdge(); }} aria-current={page === 'access' ? 'page' : undefined}>Access rules</button>
+        <button type="button" class:active={page === 'domains'} onclick={openDomains} aria-current={page === 'domains' ? 'page' : undefined}>Domains</button>
       </nav>
       <button type="button" class="signout" onclick={signOut} disabled={busy}>Sign out</button>
     </aside>
@@ -402,7 +442,7 @@
       {#if page === 'instances'}
         <header class="page-title">
           <div><h1>Instances</h1><p class="muted">Manage virtual machines and their access.</p></div>
-          <button type="button" class="primary" onclick={() => (page = 'launch')}>Launch instance</button>
+          <button type="button" class="primary" onclick={launch}>Launch instance</button>
         </header>
         <section class="panel">
           <div class="panel-heading">
@@ -420,8 +460,8 @@
           <div class="panel-heading"><h2>New virtual machine</h2><span class="pill green">Automatic placement</span></div>
           <form class="create-form" onsubmit={create} oninput={() => (requestId = '')}>
             <div class="form-grid">
-              <label>VM name<input bind:value={name} maxlength="41" pattern="[a-z][a-z0-9\-]{0,40}" placeholder="web-01" required /></label>
-              <label>Image<select bind:value={image} onchange={() => { if (!lanAvailable) lan = false; }} required>
+              <label>VM name<input bind:value={name} maxlength="41" pattern={'[a-z](([a-z0-9]|-){0,39}[a-z0-9])?'} placeholder="web-01" required /></label>
+              <label>Image<select bind:value={image} required>
                 {#each images as option}<option value={option}>{option}</option>{/each}
               </select></label>
               <label>vCPU<input type="number" bind:value={vcpus} min="1" max={cpuMaximumAny || undefined} step="1" required />
@@ -431,10 +471,22 @@
                 <small>Up to {ramMax} GiB with the selected vCPU</small>
               </label>
             </div>
-            <div class="network-line">
-              <div><strong>Private network</strong><p class="muted">DHCP · 24 GiB root disk · 100 GiB thin data disk</p></div>
-              {#if lanAvailable}<label class="check"><input type="checkbox" bind:checked={lan} /> Also attach LAN DHCP</label>{/if}
+            <div class="instance-details">
+              <div><strong>Private network</strong><p class="muted">VXLAN · DHCP</p></div>
+              <div><strong>Storage</strong><p class="muted">24 GiB root disk · 100 GiB thin data disk</p></div>
+              {#if domainSettings?.private_suffix}
+                <div><strong>Private hostname</strong><p class="muted dns-name">{name || 'web-01'}.private.{domainSettings.private_suffix}</p></div>
+              {/if}
+              {#if domainSettings?.cloudflare_enabled}
+                <div><strong>Cloudflare hostname</strong><p class="muted dns-name">vm-{name || 'web-01'}.{domainSettings.cloudflare_zone}</p></div>
+              {/if}
             </div>
+            {#if domainSettings?.cloudflare_enabled}
+              <div class="public-web">
+                <label class="checkbox-label"><input type="checkbox" bind:checked={publishHttp} /> Publish a web service on HTTPS</label>
+                {#if publishHttp}<label>VM HTTP port<input type="number" bind:value={publicHttpPort} min="1" max="65535" required /></label>{/if}
+              </div>
+            {/if}
             <div class="form-footer">
               <p class="muted" aria-live="polite">{fits ? 'A worker has capacity for this size.' : 'No worker currently fits this size.'}</p>
               <button class="primary" disabled={busy || !image || !fits}>Create VM</button>
@@ -504,20 +556,36 @@
             </section>
           {:else}<p class="muted">Reading worker capacity…</p>{/each}
         </section>
+      {:else if page === 'domains'}
+        <header class="page-title"><div><h1>Domains</h1><p class="muted">Default names for new instances.</p></div></header>
+        <section class="panel">
+          <div class="panel-heading"><h2>Instance DNS</h2></div>
+          <form class="create-form domain-form" onsubmit={saveDomainSettings}>
+            <p>Private DNS: <strong>{domainSettings?.private_suffix ? 'private.' + domainSettings.private_suffix : 'Unconfigured'}</strong></p>
+            {#if domainSettings?.cloudflare_zone}
+              <label class="checkbox-label"><input type="checkbox" bind:checked={cloudflareEnabled} disabled={busy} />
+                Assign Cloudflare hostnames under <strong>{domainSettings.cloudflare_zone}</strong></label>
+              <label>Default VM HTTP port<input type="number" min="1" max="65535" bind:value={defaultHttpPort} required disabled={busy} /></label>
+              <button type="submit" class="primary" disabled={busy || (cloudflareEnabled === domainSettings.cloudflare_enabled && defaultHttpPort === domainSettings.http_port)}>Save</button>
+            {:else}
+              <p class="muted">Set up a Cloudflare tunnel and its zone on the controller to enable public hostnames.</p>
+            {/if}
+          </form>
+        </section>
       {:else}
         <header class="page-title">
           <div><h1>Access rules</h1><p class="muted">Connect to VMs through a web hostname or a public TCP endpoint.</p></div>
           <button type="button" class="secondary" onclick={openEdge}>Refresh status</button>
         </header>
         {#if edge}
+          {#if routeGuest}
           <section class="panel">
-            <div class="panel-heading"><h2>Add access rule</h2>
+            <div class="panel-heading"><h2>Configure SSH forwarding</h2>
               <span class="pill" class:green={edge.status?.applied} class:failed={edge.status && !edge.status.applied}>{edge.status?.applied ? 'Applied by edge' : edge.status ? 'Apply failed' : 'Awaiting edge'}</span>
             </div>
             <form class="create-form" onsubmit={addRoute}>
               <div class="form-grid">
-                <label>Protocol<select bind:value={routeKind} onchange={() => { routeAddress = ''; routePort = routeKind === 'http' ? 8080 : 22; }}><option value="http">HTTP hostname</option><option value="tcp">SSH / TCP</option></select></label>
-                <label>{routeKind === 'http' ? 'Hostname' : 'Public IPv4 and port'}<input bind:value={routeAddress} placeholder={routeKind === 'http' ? 'public.web.alice.example.com' : '203.0.113.10:22'} required /></label>
+                <label>Public IPv4 and port<input bind:value={routeAddress} placeholder="203.0.113.10:22" required /></label>
                 <label>Target VM<select bind:value={routeGuest} required><option value="" disabled>Select a VM</option>
                   {#each eligibleGuests as job (job.id)}<option value={job.result.id}>{job.name} · {job.private_ip}</option>{/each}
                 </select></label>
@@ -526,6 +594,7 @@
               <div class="form-footer"><p class="muted">Public DNS and routed addresses are managed separately.</p><button type="submit" class="primary" disabled={busy || !eligibleGuests.length}>Add route</button></div>
             </form>
           </section>
+          {/if}
           <section class="panel">
             <div class="panel-heading"><h2>Configured access rules</h2><span class="muted">{edge.policy.http.length + edge.policy.tcp.length} rules</span></div>
             {#if !edge.policy.http.length && !edge.policy.tcp.length}<p class="empty muted">No traffic is published through this edge.</p>
@@ -534,7 +603,7 @@
                 <thead><tr><th>Endpoint</th><th>Protocol</th><th>Target</th><th>Action</th></tr></thead>
                 <tbody>
                   {#each edge.policy.http as route, index (route.hostname)}
-                    <tr><td><strong>{route.hostname}</strong></td><td>HTTP</td><td>{eligibleGuests.find((job) => job.result.id === route.vm)?.name ?? route.vm}:{route.port}</td><td><button type="button" class="secondary" onclick={() => removeRoute('http', index)} disabled={busy}>Remove</button></td></tr>
+                    <tr><td><strong>{route.hostname}</strong></td><td>HTTP</td><td>{eligibleGuests.find((job) => job.result.id === route.vm)?.name ?? route.vm}:{route.port}</td><td>{#if route.managed}<small>Managed by instance</small>{:else}<button type="button" class="secondary" onclick={() => removeRoute('http', index)} disabled={busy}>Remove</button>{/if}</td></tr>
                   {/each}
                   {#each edge.policy.tcp as route, index (route.public)}
                     <tr><td><strong>{route.public}</strong></td><td>TCP</td><td>{eligibleGuests.find((job) => job.result.id === route.vm)?.name ?? route.vm}:{route.port}</td><td><button type="button" class="secondary" onclick={() => removeRoute('tcp', index)} disabled={busy}>Remove</button></td></tr>
@@ -604,7 +673,7 @@
   .sidebar button:hover, .sidebar button.active { background: #29493b; color: #edf8ed; }
   .signout { margin-top: auto; }
   .workspace { width: min(100%, 88rem); margin-inline: auto; padding: clamp(1.2rem, 3vw, 3rem); }
-  .page-title, .panel-heading, .form-footer, .network-line { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+  .page-title, .panel-heading, .form-footer { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
   .page-title { margin-bottom: 1.7rem; }
   .page-title p { margin-top: .52rem; }
   .panel { overflow: hidden; border: 1px solid #d8e4da; border-radius: .85rem; background: white; }
@@ -620,9 +689,12 @@
   .primary:hover { background: #153b2d; }
   .secondary:hover { background: #eff6ef; }
   button:disabled { opacity: .55; cursor: default; }
-  .network-line { margin-top: 1rem; padding: .7rem .85rem; border-radius: .5rem; background: #f1f7ef; }
-  .check { display: flex; align-items: center; }
-  .check input { width: 1rem; min-height: 1rem; accent-color: #286245; }
+  .instance-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem 1rem; margin-top: 1rem; padding: .7rem .85rem; border-radius: .5rem; background: #f1f7ef; }
+  .public-web, .domain-form { display: grid; justify-items: start; gap: .75rem; }
+  .public-web { margin-top: 1rem; }
+  .public-web input[type=number], .domain-form input[type=number] { max-width: 9rem; }
+  .checkbox-label { display: flex; align-items: baseline; flex-wrap: wrap; }
+  .checkbox-label input { width: 1rem; min-height: auto; accent-color: #286245; }
   .form-footer { margin-top: 1rem; }
   .capacity-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .7rem; padding: .85rem 1.2rem; }
   .capacity-list div { display: grid; gap: .2rem; padding: .65rem .8rem; background: #f3f7f1; border-radius: .45rem; }
@@ -663,7 +735,7 @@
   }
   @media (max-width: 420px) {
     .form-grid { grid-template-columns: 1fr; }
-    .network-line { align-items: start; flex-direction: column; }
+    .instance-details { grid-template-columns: 1fr; }
     .page-title { align-items: start; }
   }
 </style>

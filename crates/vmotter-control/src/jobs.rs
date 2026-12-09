@@ -18,6 +18,9 @@ pub struct Job {
     pub(crate) automatic: bool,
     pub(crate) lan: bool,
     pub(crate) dns_alias: Option<String>,
+    launch_dns_alias: Option<String>,
+    pub(crate) public_hostname: Option<String>,
+    public_http_port: Option<i32>,
     pub(crate) deletion_state: Option<String>,
     deletion_error: Option<String>,
     #[serde(flatten)]
@@ -38,6 +41,9 @@ impl From<Row> for Job {
             automatic: row.get("automatic"),
             lan: row.get("lan"),
             dns_alias: row.get("dns_alias"),
+            launch_dns_alias: row.get("launch_dns_alias"),
+            public_hostname: row.get("public_hostname"),
+            public_http_port: row.get("public_http_port"),
             deletion_state: row.get("deletion_state"),
             deletion_error: row.get("deletion_error"),
             size: VmSize {
@@ -81,7 +87,24 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/004_edge_policy.sql"))?;
     transaction.batch_execute(include_str!("../migrations/005_instance_deletion.sql"))?;
     transaction.batch_execute(include_str!("../migrations/006_worker_cpu_allocation.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/007_instance_domains.sql"))?;
     transaction.commit()?;
+    Ok(())
+}
+
+pub(crate) fn domain_settings() -> Result<(bool, u16)> {
+    let row = connect()?.query_one(
+        "SELECT cloudflare_enabled, http_port FROM vmotter.domain_settings WHERE id",
+        &[],
+    )?;
+    Ok((row.get(0), row.get::<_, i32>(1) as u16))
+}
+
+pub(crate) fn save_domain_settings(enabled: bool, port: u16) -> Result<()> {
+    connect()?.execute(
+        "UPDATE vmotter.domain_settings SET cloudflare_enabled = $1, http_port = $2 WHERE id",
+        &[&enabled, &i32::from(port)],
+    )?;
     Ok(())
 }
 
@@ -131,7 +154,15 @@ pub fn queue_create(request_id: Uuid, host: &str, name: &str, image: &str) -> Re
         image,
         VmSize::default(),
         false,
+        LaunchDomains::default(),
     )
+}
+
+#[derive(Default)]
+pub(crate) struct LaunchDomains {
+    pub(crate) private_alias: Option<String>,
+    pub(crate) public_hostname: Option<String>,
+    pub(crate) public_http_port: Option<u16>,
 }
 
 pub(crate) fn queue_sized(
@@ -141,6 +172,7 @@ pub(crate) fn queue_sized(
     image: &str,
     size: VmSize,
     lan: bool,
+    domains: LaunchDomains,
 ) -> Result<Job> {
     size.validate()?;
     let automatic = worker.is_none();
@@ -153,9 +185,19 @@ pub(crate) fn queue_sized(
     );
     let mut client = connect()?;
     let mut transaction = client.transaction()?;
+    if let Some(hostname) = &domains.public_hostname {
+        crate::edge::reserve_hostname(
+            &mut transaction,
+            hostname,
+            request_id,
+            domains.public_http_port.is_some(),
+        )?;
+    }
+    let public_http_port = domains.public_http_port.map(i32::from);
     transaction.execute(
-        "INSERT INTO vmotter.jobs (id, request_id, host, name, image, vcpus, memory_mib, automatic, lan)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        "INSERT INTO vmotter.jobs (id, request_id, host, name, image, vcpus, memory_mib, automatic, lan,
+         dns_alias, launch_dns_alias, public_hostname, public_http_port)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)
          ON CONFLICT (request_id) DO NOTHING",
         &[
             &Uuid::new_v4(),
@@ -167,6 +209,9 @@ pub(crate) fn queue_sized(
             &(size.memory_mib as i32),
             &automatic,
             &lan,
+            &domains.private_alias,
+            &domains.public_hostname,
+            &public_http_port,
         ],
     )?;
     let job = Job::from(transaction.query_one(
@@ -179,7 +224,10 @@ pub(crate) fn queue_sized(
             && job.name == name
             && job.image == image
             && job.size == size
-            && job.lan == lan,
+            && job.lan == lan
+            && job.launch_dns_alias == domains.private_alias
+            && job.public_hostname == domains.public_hostname
+            && job.public_http_port == public_http_port,
         "request ID already identifies a different create request"
     );
     transaction.commit()?;
@@ -225,10 +273,22 @@ pub(crate) fn dispatch(
             ("failed", None, Some(message))
         }
     };
-    client.execute(
+    let mut transaction = client.transaction()?;
+    if let (Some(result), Some(hostname), Some(port)) =
+        (&result, &job.public_hostname, job.public_http_port)
+    {
+        let vm = Uuid::parse_str(
+            result["id"]
+                .as_str()
+                .context("read the provisioned VM UUID")?,
+        )?;
+        crate::edge::publish_instance(&mut transaction, hostname, vm, port as u16)?;
+    }
+    transaction.execute(
         "UPDATE vmotter.jobs SET status = $2, result = $3, error = $4 WHERE id = $1",
         &[&id, &status, &result, &failure],
     )?;
+    transaction.commit()?;
     Ok(())
 }
 

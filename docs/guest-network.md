@@ -29,7 +29,19 @@ operator's private domain. VMOtter replaces the hosts file as leases
 change or expire. VPN and LAN clients need both access to the private
 resolver and a route to the guest subnet.
 
-The dashboard only displays a DNS name once the management process
-publishes its current address. A temporary loss of access to the lease
-file leaves the previous hosts file in place until reconciliation
-succeeds.
+New instances reserve `<name>.private.<suffix>` at launch. The private
+resolver starts returning the address once the VM has a DHCP lease.
+
+## Cloudflare web hostnames
+
+Configure `cloudflare_zone` on the controller after connecting a proxied
+wildcard DNS record to a Cloudflare Tunnel that forwards to the Edge Agent
+HTTP listener. Use the same zone as the agent's `hostname_suffix`. Keep
+the site and administrative console on explicit DNS records.
+
+Enable Cloudflare hostname assignment under **Networking → Domains**.
+The launch form then assigns `vm-<name>.<zone>` alongside the private name.
+Choose **Publish a web service on HTTPS** at launch and enter the guest's
+HTTP port to install the route. The forwarding target follows the active
+DHCP address. Deleting the instance removes its route. Hostnames without
+an active route return HTTP 404 from the shared edge.

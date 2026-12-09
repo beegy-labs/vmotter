@@ -22,6 +22,12 @@ struct HttpRule {
     hostname: String,
     vm: Uuid,
     port: u16,
+    #[serde(default, skip_serializing_if = "is_unmanaged")]
+    managed: bool,
+}
+
+fn is_unmanaged(managed: &bool) -> bool {
+    !managed
 }
 
 #[derive(Deserialize, Serialize)]
@@ -101,13 +107,25 @@ pub(crate) fn policy() -> Result<(i64, Desired)> {
     Ok((row.get(0), desired))
 }
 
-pub(crate) fn save(desired: Desired) -> Result<()> {
+pub(crate) fn save(mut desired: Desired) -> Result<()> {
     let mut client = jobs::connect()?;
     let mut tx = client.transaction()?;
-    tx.query_one(
-        "SELECT id FROM vmotter.edge_policy WHERE id FOR UPDATE",
-        &[],
-    )?;
+    let current = locked_policy(&mut tx)?;
+    desired.http.retain(|route| !route.managed);
+    for route in &desired.http {
+        ensure!(
+            tx.query_opt(
+                "SELECT id FROM vmotter.jobs WHERE public_hostname = $1 AND deletion_state IS DISTINCT FROM 'deleted'",
+                &[&route.hostname],
+            )?.is_none(),
+            "a hostname is reserved by an instance"
+        );
+    }
+    check_route_budget(&mut tx, &desired, None, 0)?;
+    desired
+        .http
+        .extend(current.http.into_iter().filter(|route| route.managed));
+    desired.validate()?;
     let local: BTreeSet<_> = desired
         .http
         .iter()
@@ -126,6 +144,73 @@ pub(crate) fn save(desired: Desired) -> Result<()> {
         &[&value],
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+fn locked_policy(tx: &mut postgres::Transaction<'_>) -> Result<Desired> {
+    let row = tx.query_one(
+        "SELECT policy FROM vmotter.edge_policy WHERE id FOR UPDATE",
+        &[],
+    )?;
+    Ok(serde_json::from_value(row.get(0))?)
+}
+
+fn check_route_budget(
+    tx: &mut postgres::Transaction<'_>,
+    policy: &Desired,
+    request: Option<Uuid>,
+    additional: usize,
+) -> Result<()> {
+    let row = tx.query_one(
+        "SELECT count(*) FROM vmotter.jobs WHERE public_http_port IS NOT NULL
+         AND deletion_state IS NULL AND ($1::uuid IS NULL OR request_id <> $1)",
+        &[&request],
+    )?;
+    let reserved = row.get::<_, i64>(0) as usize;
+    let manual = policy.http.iter().filter(|route| !route.managed).count() + policy.tcp.len();
+    ensure!(
+        reserved + manual + additional <= 256,
+        "the edge has no free HTTP route slots"
+    );
+    Ok(())
+}
+
+pub(crate) fn reserve_hostname(
+    tx: &mut postgres::Transaction<'_>,
+    hostname: &str,
+    request: Uuid,
+    publish: bool,
+) -> Result<()> {
+    let desired = locked_policy(tx)?;
+    ensure!(
+        !desired
+            .http
+            .iter()
+            .any(|route| !route.managed && route.hostname == hostname),
+        "a manual HTTP route already uses this hostname"
+    );
+    check_route_budget(tx, &desired, Some(request), usize::from(publish))
+}
+
+pub(crate) fn publish_instance(
+    tx: &mut postgres::Transaction<'_>,
+    hostname: &str,
+    vm: Uuid,
+    port: u16,
+) -> Result<()> {
+    let mut desired = locked_policy(tx)?;
+    desired.http.push(HttpRule {
+        hostname: hostname.into(),
+        vm,
+        port,
+        managed: true,
+    });
+    desired.validate()?;
+    let policy = serde_json::to_value(desired)?;
+    tx.execute(
+        "UPDATE vmotter.edge_policy SET generation = generation + 1, policy = $1, status = NULL, reported_at = NULL WHERE id",
+        &[&policy],
+    )?;
     Ok(())
 }
 
