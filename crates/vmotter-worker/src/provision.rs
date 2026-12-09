@@ -24,6 +24,10 @@ struct Reservation {
     lan_network: Option<String>,
     #[serde(default)]
     ssh_user_ca: Option<String>,
+    #[serde(default)]
+    ssh_key_generation: i64,
+    #[serde(default)]
+    ssh_device_keys: Vec<String>,
 }
 
 fn legacy_profile() -> String {
@@ -146,6 +150,42 @@ pub fn create_with_ssh(
     cpu_allocation_percent: u16,
     ssh_user_ca: Option<&str>,
 ) -> Result<Instance> {
+    create_with_ssh_keys(
+        name,
+        image,
+        storage,
+        os_profile,
+        network,
+        size,
+        lan_network,
+        cpu_allocation_percent,
+        ssh_user_ca,
+        0,
+        &[],
+    )
+}
+
+pub fn create_with_ssh_keys(
+    name: &str,
+    image: &Path,
+    storage: &Path,
+    os_profile: &str,
+    network: Option<&str>,
+    size: VmSize,
+    lan_network: Option<&str>,
+    cpu_allocation_percent: u16,
+    ssh_user_ca: Option<&str>,
+    ssh_key_generation: i64,
+    ssh_device_keys: &[String],
+) -> Result<Instance> {
+    ensure!(
+        ssh_key_generation >= 0 && (ssh_user_ca.is_some() || ssh_device_keys.is_empty()),
+        "registered device keys require managed SSH"
+    );
+    let ssh_device_keys = ssh_device_keys
+        .iter()
+        .map(|key| crate::ssh::device_public_key(key))
+        .collect::<Result<Vec<_>>>()?;
     validate_name(name)?;
     size.validate()?;
     let ssh_user_ca = ssh_user_ca.map(crate::ssh::ed25519_key).transpose()?;
@@ -205,6 +245,8 @@ pub fn create_with_ssh(
                 size,
                 lan_network: lan_network.map(str::to_owned),
                 ssh_user_ca: ssh_user_ca.clone(),
+                ssh_key_generation,
+                ssh_device_keys,
             },
             true,
         ),
@@ -278,6 +320,8 @@ pub fn create_with_ssh(
             id,
             reserved.ssh_user_ca.as_deref(),
             network_config.as_deref(),
+            reserved.ssh_key_generation,
+            &reserved.ssh_device_keys,
         )?;
         Some(format!(
             "path={},device=cdrom,readonly=on",

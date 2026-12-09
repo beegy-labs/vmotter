@@ -75,6 +75,10 @@ enum Command {
         lan_network: Option<String>,
         #[arg(long)]
         ssh_user_ca: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        ssh_key_generation: i64,
+        #[arg(long = "ssh-device-key")]
+        ssh_device_keys: Vec<String>,
         #[arg(long, default_value_t = VmSize::default().vcpus)]
         vcpus: u32,
         #[arg(long, default_value_t = VmSize::default().memory_mib)]
@@ -149,10 +153,12 @@ fn main() -> Result<()> {
             network,
             lan_network,
             ssh_user_ca,
+            ssh_key_generation,
+            ssh_device_keys,
             vcpus,
             memory_mib,
             cpu_allocation_percent,
-        } => serde_json::to_value(vmotter_worker::create_with_ssh(
+        } => serde_json::to_value(vmotter_worker::create_with_ssh_keys(
             &name,
             &image,
             &storage,
@@ -162,6 +168,8 @@ fn main() -> Result<()> {
             lan_network.as_deref(),
             cpu_allocation_percent,
             ssh_user_ca.as_deref(),
+            ssh_key_generation,
+            &ssh_device_keys,
         )?)?,
         Command::Delete { target, uuid } => {
             vmotter_worker::delete(&target.name, &target.storage, uuid)?;

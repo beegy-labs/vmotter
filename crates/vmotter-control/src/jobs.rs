@@ -103,6 +103,7 @@ pub fn initialize() -> Result<()> {
     backfill_dns_labels(&mut transaction)?;
     transaction.batch_execute(include_str!("../migrations/012_cloudflare_dns.sql"))?;
     transaction.batch_execute(include_str!("../migrations/013_dns_regions.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/014_device_ssh_keys.sql"))?;
     transaction.commit()?;
     Ok(())
 }

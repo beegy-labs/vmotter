@@ -1,5 +1,6 @@
 mod auth;
 mod cloudflare;
+mod device_keys;
 mod dns;
 mod edge;
 mod jobs;

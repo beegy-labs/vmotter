@@ -48,8 +48,15 @@ the controller with its own verified Host header. The instance console
 serves VM and load balancer actions. The infrastructure dashboard serves
 node, domain, and administrator settings.
 
-Select **Open browser SSH** on a new VM to open a terminal in the console.
-From a machine with the VMOtter CLI and OpenSSH installed, run:
+In the instance console, open **SSH keys** or the SSH section of the VM
+launch form. Paste an Ed25519 or RSA public key, or select a PEM or public
+key file. The browser extracts the public key locally. VMOtter adds the key to `ubuntu` on new VMs and syncs reachable managed
+VMs. Removing a key revokes it when each managed guest next syncs. Keep
+the private key on the device. With network access to the VM and the
+device's default SSH key, use `ssh ubuntu@VM_HOSTNAME`.
+
+Select **Open browser SSH** to open a terminal in the console.
+The VMOtter CLI also supports access over the console HTTPS endpoint:
 
 ```sh
 vmotter ssh --console https://console.example.com VM_NAME_OR_UUID

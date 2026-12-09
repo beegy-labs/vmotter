@@ -1,5 +1,6 @@
 use crate::{inventory::run, provision::path_argument};
 use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
 use std::{
     fs,
@@ -15,14 +16,88 @@ pub fn ed25519_key(value: &str) -> Result<String> {
         "expected an Ed25519 SSH key"
     );
     let key = fields.next().context("missing Ed25519 SSH key")?;
+    ensure!(key.len() == 68, "invalid Ed25519 SSH key");
+    let bytes = STANDARD.decode(key).context("invalid Ed25519 SSH key")?;
     ensure!(
-        key.len() == 68
-            && key
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"+/".contains(&c)),
+        bytes.len() == 51 && bytes.starts_with(b"\0\0\0\x0bssh-ed25519\0\0\0\x20"),
         "invalid Ed25519 SSH key"
     );
-    Ok(format!("ssh-ed25519 {key}"))
+    Ok(format!("ssh-ed25519 {}", STANDARD.encode(bytes)))
+}
+
+pub fn device_public_key(value: &str) -> Result<String> {
+    let mut fields = value.split_whitespace();
+    let algorithm = fields.next().context("missing SSH key type")?;
+    if algorithm == "ssh-ed25519" {
+        return ed25519_key(value);
+    }
+    ensure!(
+        algorithm == "ssh-rsa",
+        "expected an Ed25519 or RSA public key"
+    );
+    let encoded = fields.next().context("missing RSA public key")?;
+    ensure!(encoded.len() <= 1412, "invalid RSA public key");
+    let decoded = STANDARD.decode(encoded).context("invalid RSA public key")?;
+    let mut blob = decoded.as_slice();
+    ensure!(
+        ssh_field(&mut blob)? == b"ssh-rsa",
+        "invalid RSA public key type"
+    );
+    let exponent = positive_mpint(ssh_field(&mut blob)?)?;
+    let modulus = positive_mpint(ssh_field(&mut blob)?)?;
+    ensure!(
+        blob.is_empty() && exponent.len() <= 4,
+        "invalid RSA public key"
+    );
+    let exponent = exponent
+        .iter()
+        .fold(0u32, |value, &byte| (value << 8) | u32::from(byte));
+    ensure!(exponent >= 3 && exponent % 2 == 1, "invalid RSA exponent");
+    let bits = modulus.len() * 8 - modulus[0].leading_zeros() as usize;
+    ensure!(
+        (2048..=8192).contains(&bits),
+        "use an RSA key of 2048 to 8192 bits"
+    );
+    ensure!(
+        modulus.last().is_some_and(|byte| byte & 1 == 1),
+        "invalid RSA modulus"
+    );
+    Ok(format!("ssh-rsa {}", STANDARD.encode(decoded)))
+}
+
+fn ssh_field<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let (size, bytes) = input
+        .split_at_checked(4)
+        .context("truncated SSH public key")?;
+    let length = u32::from_be_bytes(size.try_into()?) as usize;
+    let (value, remaining) = bytes
+        .split_at_checked(length)
+        .context("truncated SSH public key field")?;
+    *input = remaining;
+    Ok(value)
+}
+
+fn positive_mpint(bytes: &[u8]) -> Result<&[u8]> {
+    match bytes {
+        [0, next, ..] if next & 0x80 != 0 => Ok(&bytes[1..]),
+        [first, ..] if *first != 0 && first & 0x80 == 0 => Ok(bytes),
+        _ => anyhow::bail!("invalid RSA public key integer"),
+    }
+}
+
+pub fn device_keys_script(generation: i64, keys: &[String]) -> Result<String> {
+    ensure!(generation >= 0, "invalid SSH key generation");
+    let mut script = format!("generation={generation}\n");
+    script.push_str(include_str!("update_device_keys.sh"));
+    script.push_str("cat >> \"$temporary\" <<'VMOTTER_DEVICE_KEYS'\n");
+    for key in keys {
+        script.push_str(&device_public_key(key)?);
+        script.push('\n');
+    }
+    script.push_str(
+        "# END VMOTTER DEVICE KEYS\nVMOTTER_DEVICE_KEYS\nmv -f -- \"$temporary\" \"$keys\"\n",
+    );
+    Ok(script)
 }
 
 pub(crate) fn guest_seed(
@@ -30,6 +105,8 @@ pub(crate) fn guest_seed(
     id: Uuid,
     user_ca: Option<&str>,
     network_config: Option<&str>,
+    key_generation: i64,
+    device_keys: &[String],
 ) -> Result<PathBuf> {
     let seed = directory.join(if user_ca.is_some() {
         "ssh-seed.iso"
@@ -81,7 +158,10 @@ pub(crate) fn guest_seed(
                     "PermitRootLogin no\n"
                 )}
             ],
-            "runcmd": [["systemctl", "restart", "ssh.service"]]
+            "runcmd": [
+                ["runuser", "-u", "ubuntu", "--", "sh", "-c", device_keys_script(key_generation, device_keys)?],
+                ["systemctl", "restart", "ssh.service"]
+            ]
         });
         fs::write(&user, format!("#cloud-config\n{config}\n"))?;
         fs::write(

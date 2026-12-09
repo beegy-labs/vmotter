@@ -1976,6 +1976,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "axum",
+ "base64 0.22.1",
  "chacha20poly1305",
  "postgres",
  "serde",
@@ -2006,6 +2007,7 @@ name = "vmotter-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "tempfile",

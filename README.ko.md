@@ -40,8 +40,16 @@ HTTPS 대시보드를 분리할 때는 컨트롤러의 `dashboard_hosts.console`
 VM과 로드 밸런서를 관리하고, 인프라 콘솔은 노드·도메인·관리자 계정을
 관리한다.
 
-새 VM의 **브라우저에서 SSH 연결**을 누르면 콘솔에서 터미널을 열 수 있다.
-로컬에 VMOtter CLI와 OpenSSH를 설치했다면 터미널에서도 접속할 수 있다.
+인스턴스 콘솔의 **SSH 키**나 VM 생성 화면에서 Ed25519 또는 RSA 공개키를
+등록한다. PEM 또는 공개키 파일을 선택하면 브라우저가 공개키만 추출한다.
+VMOtter는 새 VM의
+`ubuntu` 계정에 키를 넣고, 연결 가능한 기존 관리형 VM에도 동기화한다.
+키를 제거하면 각 VM이 다음에 동기화될 때 접속 권한이 사라진다. 개인키는
+기기에 둔다. VM에 도달할 수 있는 네트워크에서는 기기의 기본 SSH 키로
+`ssh ubuntu@VM_HOSTNAME`을 실행할 수 있다.
+
+**브라우저에서 SSH 연결**을 눌러 콘솔에서 터미널을 열 수 있다.
+VMOtter CLI를 사용하는 경우 콘솔의 HTTPS 경로로도 접속할 수 있다.
 
 ```sh
 vmotter ssh --console https://console.example.com VM_NAME_OR_UUID

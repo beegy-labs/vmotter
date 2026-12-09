@@ -127,14 +127,11 @@ impl Access {
         Ok(())
     }
 
-    pub(crate) async fn terminal(
+    async fn guest_command(
         &self,
-        target: Target,
-        auth: Arc<Auth>,
-        headers: HeaderMap,
-        socket: &mut WebSocket,
-        size: (u16, u16),
-    ) -> Result<()> {
+        target: &Target,
+        terminal: bool,
+    ) -> Result<(tempfile::TempDir, Command)> {
         let session = tempfile::tempdir()?;
         let key = session.path().join("key");
         let known = session.path().join("known_hosts");
@@ -154,10 +151,10 @@ impl Access {
         self.sign(&key.with_extension("pub"), target.id).await?;
         let alias = target.id.to_string();
         fs::write(&known, format!("{alias} {}\n", target.host_key))?;
-        let (rows, cols) = size;
-        let remote = format!("stty rows {rows} cols {cols}; exec \"$SHELL\" -l");
-        let mut child = Command::new("ssh")
-            .args(["-F", "/dev/null", "-tt", "-e", "none", "-i"])
+        let mut command = Command::new("ssh");
+        command
+            .arg(if terminal { "-tt" } else { "-T" })
+            .args(["-F", "/dev/null", "-e", "none", "-i"])
             .arg(&key)
             .arg("-o")
             .arg(format!(
@@ -189,7 +186,55 @@ impl Access {
                 "HostKeyAlgorithms=ssh-ed25519",
                 "--",
             ])
-            .arg(format!("ubuntu@{}", target.ip))
+            .arg(format!("ubuntu@{}", target.ip));
+        Ok((session, command))
+    }
+
+    pub(crate) async fn apply_device_keys(
+        &self,
+        target: Target,
+        generation: i64,
+        public_keys: &[String],
+    ) -> Result<()> {
+        let script = vmotter_worker::device_keys_script(generation, public_keys)?;
+        let (_session, mut command) = self.guest_command(&target, false).await?;
+        let mut child = command
+            .arg("sh -s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("start SSH key synchronization")?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .context("open SSH key synchronization input")?;
+        timeout(Duration::from_secs(12), async move {
+            stdin.write_all(script.as_bytes()).await?;
+            drop(stdin);
+            let status = child.wait().await?;
+            ensure!(
+                status.success(),
+                "guest rejected SSH key synchronization ({status})"
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    pub(crate) async fn terminal(
+        &self,
+        target: Target,
+        auth: Arc<Auth>,
+        headers: HeaderMap,
+        socket: &mut WebSocket,
+        size: (u16, u16),
+    ) -> Result<()> {
+        let (_session, mut command) = self.guest_command(&target, true).await?;
+        let (rows, cols) = size;
+        let remote = format!("stty rows {rows} cols {cols}; exec \"$SHELL\" -l");
+        let mut child = command
             .arg(remote)
             .env("TERM", "xterm-256color")
             .stdin(Stdio::piped())

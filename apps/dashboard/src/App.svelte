@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { initialLocale, locales, rememberLocale, translate } from './i18n.js';
   import CloudflareDns from './CloudflareDns.svelte';
+  import DeviceKeys from './DeviceKeys.svelte';
   import otter from './assets/otter.png';
 
   let locale = $state(initialLocale());
@@ -30,6 +31,9 @@
   let instanceSearch = $state('');
   let selectedInstance = $state(null);
   let deleteDialog = $state(null);
+  let launchKeyDialog = $state(null);
+  let launchKeyDialogOpen = $state(false);
+  let launchKeySettings = $state(null);
   let confirmationInput = $state(null);
   let confirmation = $state('');
   let capacities = $state([]);
@@ -82,6 +86,7 @@
     const response = await fetch(path, options);
     if (response.status === 401 && path !== '/api/login') {
       connected = false;
+      launchKeyDialog?.close();
       sshInstance = null;
       jobs = [];
       instances = [];
@@ -334,9 +339,30 @@
     }
   }
 
+  async function loadLaunchKeys() {
+    try {
+      launchKeySettings = await api('/api/account/ssh-keys');
+    } catch (failure) {
+      if (connected && page === 'launch') error = failure.message;
+    }
+  }
+
   function launch() {
     publicHttpPort = domainSettings?.http_port ?? 80;
+    launchKeySettings = null;
     page = 'launch';
+    void loadLaunchKeys();
+  }
+
+  async function openLaunchKeys() {
+    launchKeyDialogOpen = true;
+    await tick();
+    if (connected && page === 'launch') launchKeyDialog.showModal();
+  }
+
+  function closeLaunchKeys() {
+    launchKeyDialogOpen = false;
+    if (connected && page === 'launch') void loadLaunchKeys();
   }
 
   function openDomains() {
@@ -557,14 +583,6 @@
   </label>
 {/snippet}
 
-{#snippet dashboardLink()}
-  {#if ui?.surface === 'console'}
-    <a href={ui.admin_url}>{t('Infrastructure admin')}</a>
-  {:else if ui?.surface === 'admin'}
-    <a href={ui.console_url}>{t('Instance console')}</a>
-  {/if}
-{/snippet}
-
 {#if !connected}
   <main class="auth-shell">
     <section class="auth-art" aria-label="VMOtter">
@@ -582,7 +600,6 @@
         <label>{t("Username")} <input bind:value={username} autocomplete="username" required /></label>
         <label>{t("Password")} <input type="password" bind:value={password} autocomplete="current-password" required /></label>
         <button class="primary" disabled={busy || !ui}>{t(busy ? 'Signing in…' : 'Sign in')}</button>
-        {@render dashboardLink()}
       </form>
     </section>
   </main>
@@ -595,6 +612,7 @@
         <span class="nav-group">{t("Compute")}</span>
         <button type="button" class:active={page === 'instances' || page === 'launch'} onclick={() => (page = 'instances')} aria-current={page === 'instances' ? 'page' : page === 'launch' ? 'location' : undefined}>{t("Instances")}</button>
         <button type="button" class:active={page === 'jobs'} onclick={() => (page = 'jobs')} aria-current={page === 'jobs' ? 'page' : undefined}>{t("Tasks")}</button>
+          <button type="button" class:active={page === 'ssh-keys'} onclick={() => { error = ''; page = 'ssh-keys'; }} aria-current={page === 'ssh-keys' ? 'page' : undefined}>{t('SSH keys')}</button>
         <span class="nav-group">{t("Networking")}</span>
         <button type="button" class:active={page === 'access'} onclick={openEdge} aria-current={page === 'access' ? 'page' : undefined}>{t("Access rules")}</button>
         <button type="button" class:active={page === 'load-balancers'} onclick={openLoadBalancers} aria-current={page === 'load-balancers' ? 'page' : undefined}>{t('Load balancers')}</button>
@@ -607,7 +625,6 @@
         {/if}
       </nav>
       <div class="sidebar-footer">
-        {@render dashboardLink()}
         {@render languagePicker()}
         <button type="button" class="signout" onclick={signOut} disabled={busy}>{t("Sign out")}</button>
       </div>
@@ -654,6 +671,29 @@
               {/if}
               {#if domainSettings?.public_zone}
                 <div><strong>{t("Public hostname")}</strong><p class="muted dns-name">{t('public-id')}.{dnsNamespace('public', domainSettings.public_zone)}</p></div>
+              {/if}
+            </div>
+            <div class="launch-ssh">
+              <div>
+                <strong>{t('SSH authentication')}</strong>
+                {#if launchKeySettings?.enabled}
+                  {#if launchKeySettings.keys.length}
+                    <p>{t('Registered device keys: {count}', { count: launchKeySettings.keys.length })}</p>
+                    <small>{t('Registered device keys are applied automatically.')}</small>
+                  {:else}
+                    <p>{t('No device keys registered.')}</p>
+                    <small>{t('Register a public key for terminal access, or use browser SSH.')}</small>
+                  {/if}
+                {:else if launchKeySettings}
+                  <p>{t('Managed SSH is disabled.')}</p>
+                {:else}
+                  <p role="status">{t('Checking SSH keys…')}</p>
+                {/if}
+              </div>
+              {#if launchKeySettings?.enabled}
+                <button class="secondary" type="button" onclick={openLaunchKeys} disabled={busy}>
+                  {t(launchKeySettings.keys.length ? 'Manage SSH keys' : 'Register SSH public key')}
+                </button>
               {/if}
             </div>
             {#if domainSettings?.cloudflare_enabled && domainSettings.public_vm_https}
@@ -856,6 +896,8 @@
           </form>
         </section>
         <CloudflareDns {api} {t} defaultRegion={domainSettings?.default_dns_region} changed={async () => { domainSettings = await api('/api/settings/domains'); }} />
+      {:else if page === 'ssh-keys'}
+        <DeviceKeys {api} {t} />
       {:else if page === 'account'}
         <header class="page-title"><div><h1>{t("Account")}</h1><p class="muted">{t("Administrator account")}</p></div></header>
         <section class="panel account-panel">
@@ -901,6 +943,16 @@
 {#if connected && sshInstance && SshTerminal}
   <SshTerminal instance={sshInstance} {t} close={() => { sshInstance = null; }} />
 {/if}
+
+<dialog class="launch-key-dialog" bind:this={launchKeyDialog} onclose={closeLaunchKeys} aria-labelledby="launch-key-title">
+  {#if launchKeyDialogOpen && connected}
+    <div class="launch-key-dialog-heading">
+      <h2 id="launch-key-title">{t('SSH keys')}</h2>
+      <button type="button" class="secondary" onclick={() => launchKeyDialog.close()}>{t('Close')}</button>
+    </div>
+    <DeviceKeys {api} {t} embedded />
+  {/if}
+</dialog>
 
 <dialog bind:this={deleteDialog} aria-labelledby="delete-title" aria-describedby="delete-impact">
   {#if selectedInstance}
@@ -951,13 +1003,18 @@
   .danger:hover { background: #74241d; }
   dialog { width: min(28rem, calc(100% - 2rem)); padding: 1.5rem; border: 1px solid #d8e4da; border-radius: .85rem; color: inherit; box-shadow: 0 1rem 5rem #10281f38; }
   dialog::backdrop { background: #0e221ca6; }
+  .launch-key-dialog { width: min(44rem, calc(100% - 2rem)); max-height: calc(100dvh - 2rem); }
+  .launch-key-dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+  .launch-ssh { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .65rem 1rem; padding: .85rem 0; }
+  .launch-ssh strong, .launch-ssh small { display: block; }
+  .launch-ssh button { margin-left: auto; }
+
   dialog form { display: grid; gap: 1rem; }
   .delete-name { padding: .15em .45em; border-radius: .3rem; background: #fff0eb; color: #852d25; font-family: ui-monospace, monospace; font-size: 1.12em; overflow-wrap: anywhere; }
   .dialog-actions { display: flex; justify-content: end; gap: .6rem; }
   .sidebar button { width: 100%; border: 0; background: transparent; color: #c0d5c8; text-align: left; }
   .sidebar button:hover, .sidebar button.active { background: #29493b; color: #edf8ed; }
   .sidebar-footer { display: grid; gap: .55rem; margin-top: auto; }
-  .sidebar-footer a { color: #d0e7d7; font-size: .8rem; }
   .language-picker { font-size: .78rem; }
   .auth-form .language-picker { justify-self: end; min-width: 8rem; }
   .sidebar .language-picker select { color: #eaf7ec; background: #29493b; border-color: #547263; }

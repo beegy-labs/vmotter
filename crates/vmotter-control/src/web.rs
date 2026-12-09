@@ -1,6 +1,6 @@
 use crate::{
     auth::{self, Auth},
-    cloudflare,
+    cloudflare, device_keys,
     dns::DnsConfig,
     edge,
     jobs::{self, Job},
@@ -324,6 +324,19 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                     }
                 });
             }
+            if app.managed_ssh.is_some() {
+                let ssh_app = app.clone();
+                task::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(10));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        interval.tick().await;
+                        if let Err(error) = sync_device_keys(&ssh_app).await {
+                            eprintln!("VMOtter could not sync device SSH keys: {error:#}");
+                        }
+                    }
+                });
+            }
             let shared = Router::new()
                 .route("/workers", get(workers))
                 .route("/workers/capacity", get(worker_capacities))
@@ -345,6 +358,8 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             let workloads = Router::new()
                 .route("/jobs", get(list_jobs).post(create_job))
                 .route("/instances", get(list_instances))
+                .route("/account/ssh-keys", get(list_device_keys).post(register_device_key))
+                .route("/account/ssh-keys/{id}", axum::routing::delete(delete_device_key))
                 .route("/instances/{id}/ssh", get(instance_ssh))
                 .route("/instances/{id}/ssh/certificate", post(ssh_certificate))
                 .route("/instances/{id}/ssh/transport", get(ssh_transport))
@@ -1225,7 +1240,12 @@ fn enqueue(app: App, job: &Job) {
                     jobs::assign_worker(client, job, worker)?;
                 }
                 let percent = jobs::worker_cpu_allocation(client, &job.host)?;
-                runtime.block_on(execute(&app, job, percent))
+                let keys = app
+                    .managed_ssh
+                    .is_some()
+                    .then(device_keys::snapshot)
+                    .transpose()?;
+                runtime.block_on(execute(&app, job, percent, keys.as_ref()))
             }) {
                 eprintln!("VMOtter could not dispatch job {id}: {error:#}");
             }
@@ -1233,7 +1253,12 @@ fn enqueue(app: App, job: &Job) {
     }
 }
 
-async fn execute(app: &App, job: &Job, cpu_allocation_override: Option<u16>) -> Result<Value> {
+async fn execute(
+    app: &App,
+    job: &Job,
+    cpu_allocation_override: Option<u16>,
+    device_keys: Option<&device_keys::Snapshot>,
+) -> Result<Value> {
     let config = &app.config;
     let worker = config
         .workers
@@ -1265,10 +1290,17 @@ async fn execute(app: &App, job: &Job, cpu_allocation_override: Option<u16>) -> 
         "--cpu-allocation-percent",
         &cpu_allocation_percent,
     ];
+    let generation = device_keys.map(|keys| keys.generation.to_string());
     if let Some(network) = &worker.network {
         args.extend(["--network", network]);
         if let Some(ssh) = &app.managed_ssh {
             args.extend(["--ssh-user-ca", &ssh.public]);
+            if let (Some(keys), Some(generation)) = (device_keys, &generation) {
+                args.extend(["--ssh-key-generation", generation]);
+                for key in &keys.public_keys {
+                    args.extend(["--ssh-device-key", key]);
+                }
+            }
         }
     }
     if job.lan {
@@ -1389,6 +1421,112 @@ fn ssh_access(app: &App, headers: &HeaderMap) -> Result<Arc<ssh::Access>, ApiErr
     app.managed_ssh
         .clone()
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Managed SSH is disabled."))
+}
+
+async fn list_device_keys(State(app): State<App>) -> Result<Json<device_keys::Settings>, ApiError> {
+    task::spawn_blocking(move || device_keys::settings(app.managed_ssh.is_some()))
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(internal)
+}
+
+async fn register_device_key(
+    State(app): State<App>,
+    Json(input): Json<device_keys::RegisterRequest>,
+) -> Result<StatusCode, ApiError> {
+    if app.managed_ssh.is_none() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Managed SSH is disabled."));
+    }
+    let name = input.name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Use a device name of 1 to 64 characters.",
+        ));
+    }
+    let public_key = vmotter_worker::device_public_key(&input.public_key).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Use an Ed25519 or RSA public key (2048 to 8192 bits).",
+        )
+    })?;
+    match task::spawn_blocking(move || device_keys::register(&name, &public_key))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?
+    {
+        device_keys::RegisterOutcome::Saved => Ok(StatusCode::NO_CONTENT),
+        device_keys::RegisterOutcome::Duplicate => {
+            Err((StatusCode::CONFLICT, "This SSH key is already registered."))
+        }
+        device_keys::RegisterOutcome::Full => Err((
+            StatusCode::CONFLICT,
+            "The device key limit has been reached.",
+        )),
+    }
+}
+
+async fn delete_device_key(Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
+    let removed = task::spawn_blocking(move || device_keys::remove(id))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    if removed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((StatusCode::NOT_FOUND, "SSH key not found."))
+    }
+}
+
+async fn sync_device_keys(app: &App) -> Result<()> {
+    let access = app
+        .managed_ssh
+        .as_ref()
+        .context("managed SSH is disabled")?;
+    let config = app.config.clone();
+    let work = task::spawn_blocking(move || {
+        let snapshot = device_keys::snapshot()?;
+        let pending = device_keys::pending(snapshot.generation)?;
+        if pending.is_empty() {
+            return Ok::<_, anyhow::Error>(None);
+        }
+        let addresses = config
+            .dns
+            .as_ref()
+            .context("managed SSH requires private DHCP")?
+            .active_addresses()?;
+        Ok(Some((snapshot, pending, addresses)))
+    })
+    .await??;
+    let Some((snapshot, pending, addresses)) = work else {
+        return Ok(());
+    };
+    for entry in pending {
+        let Ok(_permit) = access.slots.clone().try_acquire_owned() else {
+            break;
+        };
+        let mut applied = None;
+        if let Some(ip) = addresses.get(&entry.vm) {
+            let target = ssh::Target {
+                id: entry.vm,
+                ip: *ip,
+                host_key: entry.host_key,
+            };
+            match access
+                .apply_device_keys(target, snapshot.generation, &snapshot.public_keys)
+                .await
+            {
+                Ok(()) => applied = Some(snapshot.generation),
+                Err(error) => eprintln!(
+                    "VMOtter could not sync device keys to {}: {error:#}",
+                    entry.job
+                ),
+            }
+        }
+        task::spawn_blocking(move || device_keys::record_attempt(entry.job, applied)).await??;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

@@ -3,7 +3,7 @@ mod inventory;
 mod provision;
 mod ssh;
 
-pub use ssh::ed25519_key;
+pub use ssh::{device_keys_script, device_public_key, ed25519_key};
 
 pub use capacity::{
     Capacity, DEFAULT_CPU_ALLOCATION_PERCENT, VmSize, capacity, capacity_with_cpu_allocation,
@@ -11,6 +11,6 @@ pub use capacity::{
 };
 pub use inventory::{Instance, instances};
 pub use provision::{
-    PowerAction, create, create_with_cpu_allocation, create_with_size, create_with_ssh, delete,
-    power,
+    PowerAction, create, create_with_cpu_allocation, create_with_size, create_with_ssh,
+    create_with_ssh_keys, delete, power,
 };
