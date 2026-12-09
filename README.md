@@ -1,0 +1,46 @@
+# VMOtter
+
+**English** · [한국어](README.ko.md)
+
+VMOtter is an open-source tool for running Ubuntu VMs on a few KVM
+hosts. Create VMs from the web dashboard and run them on existing Ubuntu
+workers with libvirt. The management node uses PostgreSQL for job history.
+
+## Try it
+
+Install `virtinst`, `qemu-utils`, and `libvirt-clients` on the worker.
+Use an account with access to libvirt and the VM storage directory.
+On the management node, build the CLI and dashboard:
+
+```sh
+cargo build --locked
+npm --prefix apps/dashboard ci
+npm --prefix apps/dashboard run build
+```
+
+Install the `vmotter` binary on the workers and verify their SSH host
+keys. Copy [the example config](examples/controller.json) outside the
+repository and set the worker addresses, storage paths, and verified
+Ubuntu images. Keep the original qcow2 images in place because the
+VMs use them as backing files.
+
+Set `VMOTTER_DATABASE_URL` to a PostgreSQL Unix socket connection and
+`VMOTTER_ADMIN_TOKEN` to a random token of at least 32 characters. Sign in as `admin` with the
+token, or set `VMOTTER_ADMIN_PASSWORD_HASH` to use a separate Argon2id
+password hash. Set a separate password before exposing the dashboard
+through an HTTPS proxy.
+
+```sh
+target/debug/vmotter serve --config /path/to/controller.json
+```
+
+Open `http://127.0.0.1:8088` on the management node or via an SSH
+tunnel. Pick a worker and an image to create a VM. To manage power on
+the worker, run `vmotter --help`.
+
+[Guest networking and DNS](docs/guest-network.md) ·
+[Release scope](docs/scope.md)
+
+## License
+
+[Apache-2.0](LICENSE)

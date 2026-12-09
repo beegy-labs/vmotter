@@ -1,0 +1,14 @@
+[package]
+name = "vmotter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A small VM management tool for existing KVM hosts"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+serde_json.workspace = true
+uuid.workspace = true
+vmotter-control = { path = "../vmotter-control" }
+vmotter-worker = { path = "../vmotter-worker" }

@@ -1,0 +1,18 @@
+{
+  "workers": {
+    "worker-01": {
+      "ssh_target": "vmotter@worker-01.example.com",
+      "binary": "/usr/local/bin/vmotter",
+      "storage": "/var/lib/vmotter",
+      "network": "private-guests",
+      "images": {
+        "ubuntu-26.04": "/var/lib/vmotter/images/ubuntu-26.04-server-cloudimg-amd64.img"
+      }
+    }
+  },
+  "dns": {
+    "suffix": "example.com",
+    "leases": "/var/lib/dnsmasq/vmotter.leases",
+    "hosts": "/var/lib/vmotter/dns/instances.hosts"
+  }
+}

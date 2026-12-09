@@ -1,0 +1,8 @@
+.secrets/
+__pycache__/
+.venv/
+*.sqlite3
+
+/target/
+/apps/dashboard/node_modules/
+/apps/dashboard/dist/
