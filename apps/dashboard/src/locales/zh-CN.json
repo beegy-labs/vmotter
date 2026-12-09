@@ -187,5 +187,12 @@
   "Private HTTP": "私有 HTTP",
   "Enable public HTTPS": "启用公开 HTTPS",
   "The selected load balancer network is unavailable.": "所选负载均衡器网络不可用。",
-  "The lb- prefix is reserved for private load balancers.": "lb- 前缀保留给私有负载均衡器。"
+  "The lb- prefix is reserved for private load balancers.": "lb- 前缀保留给私有负载均衡器。",
+  "Open browser SSH": "在浏览器中连接 SSH",
+  "Managed SSH was not configured for this VM.": "此虚拟机尚未配置托管 SSH。",
+  "Connecting": "正在连接",
+  "Connected": "已连接",
+  "Connection failed. Try again after the VM finishes starting.": "连接失败。请等待虚拟机启动后重试。",
+  "Disconnected": "连接已断开。",
+  "Close terminal": "关闭终端"
 }

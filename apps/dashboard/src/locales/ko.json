@@ -187,5 +187,12 @@
   "Private HTTP": "사설 HTTP",
   "Enable public HTTPS": "공개 HTTPS 사용",
   "The selected load balancer network is unavailable.": "선택한 로드 밸런서 네트워크를 사용할 수 없습니다.",
-  "The lb- prefix is reserved for private load balancers.": "lb- 접두어는 사설 로드 밸런서에 예약되어 있습니다."
+  "The lb- prefix is reserved for private load balancers.": "lb- 접두어는 사설 로드 밸런서에 예약되어 있습니다.",
+  "Open browser SSH": "브라우저에서 SSH 연결",
+  "Managed SSH was not configured for this VM.": "이 VM에는 관리형 SSH가 설정되어 있지 않습니다.",
+  "Connecting": "연결 중",
+  "Connected": "연결됨",
+  "Connection failed. Try again after the VM finishes starting.": "연결에 실패했습니다. VM이 시작된 후 다시 시도하세요.",
+  "Disconnected": "연결이 종료되었습니다.",
+  "Close terminal": "터미널 닫기"
 }

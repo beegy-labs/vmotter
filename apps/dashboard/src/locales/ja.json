@@ -187,5 +187,12 @@
   "Private HTTP": "プライベート HTTP",
   "Enable public HTTPS": "公開 HTTPS を有効にする",
   "The selected load balancer network is unavailable.": "選択したロードバランサーのネットワークを利用できません。",
-  "The lb- prefix is reserved for private load balancers.": "lb- はプライベートロードバランサーに予約されています。"
+  "The lb- prefix is reserved for private load balancers.": "lb- はプライベートロードバランサーに予約されています。",
+  "Open browser SSH": "ブラウザーで SSH 接続",
+  "Managed SSH was not configured for this VM.": "この VM にはマネージド SSH が設定されていません。",
+  "Connecting": "接続中",
+  "Connected": "接続済み",
+  "Connection failed. Try again after the VM finishes starting.": "接続できませんでした。VM の起動後に再試行してください。",
+  "Disconnected": "切断されました。",
+  "Close terminal": "ターミナルを閉じる"
 }

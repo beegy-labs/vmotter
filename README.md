@@ -31,8 +31,8 @@ password hash. Set a separate password before exposing the dashboard
 through an HTTPS proxy.
 
 Change the administrator password under **Settings → Account**. The change
-revokes browser sessions and stores the Argon2id hash in PostgreSQL. The
-dashboard uses the browser language by default and remembers its language
+revokes active sessions. Password hashes and sessions are stored in
+PostgreSQL, so users stay signed in after controller restarts. The dashboard uses the browser language by default and remembers its language
 selector between visits.
 
 ```sh
@@ -47,6 +47,19 @@ For separate HTTPS dashboards, set `dashboard_hosts.console` and
 the controller with its own verified Host header. The instance console
 serves VM and load balancer actions. The infrastructure dashboard serves
 node, domain, and administrator settings.
+
+Select **Open browser SSH** on a new VM to open a terminal in the console.
+From a machine with the VMOtter CLI and OpenSSH installed, run:
+
+```sh
+vmotter ssh --console https://console.example.com VM_NAME_OR_UUID
+```
+
+Use the console's `admin` password at the prompt. VMOtter issues a temporary
+SSH certificate and connects to the VM's private DHCP address over HTTPS.
+Set `ssh_user_ca` to the path of an Ed25519 CA created for guest SSH, configure
+private DHCP, and enable WebSocket upgrades in the console proxy. Existing
+VMs must have the guest SSH configuration before they can connect.
 
 Set a new worker's initial vCPU allocation with `cpu_allocation_percent` in
 its registration config, or change it under **Nodes** after registration.

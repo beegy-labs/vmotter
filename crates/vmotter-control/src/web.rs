@@ -3,11 +3,15 @@ use crate::{
     dns::DnsConfig,
     edge,
     jobs::{self, Job},
+    ssh,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{Path, Request, State},
+    extract::{
+        Path, Query, Request, State, WebSocketUpgrade,
+        ws::{CloseFrame, Message},
+    },
     http::{HeaderMap, StatusCode, header, uri::Authority},
     middleware::from_fn_with_state,
     response::IntoResponse,
@@ -64,6 +68,8 @@ struct Config {
     cloudflare_zone: Option<String>,
     #[serde(default)]
     dashboard_hosts: Option<DashboardHosts>,
+    #[serde(default)]
+    ssh_user_ca: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -91,6 +97,8 @@ struct App {
     config: Arc<Config>,
     slots: Arc<Semaphore>,
     edge_token: Option<Arc<str>>,
+    managed_ssh: Option<Arc<ssh::Access>>,
+    auth: Arc<Auth>,
 }
 
 #[derive(Serialize)]
@@ -164,7 +172,6 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         dashboard.join("index.html").is_file(),
         "build the dashboard before starting the server"
     );
-    let auth = Arc::new(Auth::from_env()?);
     let edge_token = env::var("VMOTTER_EDGE_TOKEN").ok();
     if let Some(token) = &edge_token {
         ensure!(
@@ -218,11 +225,24 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             "Cloudflare publishing requires a valid zone, private DNS, and an edge agent"
         );
     }
+    let managed_ssh = config
+        .ssh_user_ca
+        .clone()
+        .map(ssh::Access::load)
+        .transpose()?
+        .map(Arc::new);
+    ensure!(
+        managed_ssh.is_none() || config.dns.is_some(),
+        "managed SSH requires private DHCP"
+    );
     jobs::initialize()?;
+    let auth = Arc::new(Auth::from_env()?);
     let app = App {
         config: Arc::new(config),
         slots: Arc::new(Semaphore::new(1)),
         edge_token: edge_token.map(Arc::from),
+        managed_ssh,
+        auth: auth.clone(),
     };
     runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -292,6 +312,9 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             let workloads = Router::new()
                 .route("/jobs", get(list_jobs).post(create_job))
                 .route("/instances", get(list_instances))
+                .route("/instances/{id}/ssh", get(instance_ssh))
+                .route("/instances/{id}/ssh/certificate", post(ssh_certificate))
+                .route("/instances/{id}/ssh/transport", get(ssh_transport))
                 .route("/instances/{id}", axum::routing::delete(delete_instance))
                 .route("/edge", get(edge_state).put(save_edge_policy))
                 .route(
@@ -701,6 +724,7 @@ struct JobView {
     dns_alias_name: Option<String>,
     can_edit_dns: bool,
     private_ip: Option<std::net::Ipv4Addr>,
+    managed_ssh: bool,
 }
 
 async fn list_jobs(State(app): State<App>) -> Result<Json<Vec<JobView>>, ApiError> {
@@ -742,8 +766,14 @@ async fn job_views(
                         .as_ref()
                         .map(|alias| format!("{alias}.private.{}", dns.suffix))
                 });
+                let managed_ssh = app.managed_ssh.is_some()
+                    && job
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result["ssh_host_key"].is_string());
                 JobView {
                     job,
+                    managed_ssh,
                     can_edit_dns,
                     dns_alias_name,
                     dns_name,
@@ -1006,7 +1036,7 @@ fn enqueue(app: App, job: &Job) {
                     jobs::assign_worker(client, job, worker)?;
                 }
                 let percent = jobs::worker_cpu_allocation(client, &job.host)?;
-                runtime.block_on(execute(&app.config, job, percent))
+                runtime.block_on(execute(&app, job, percent))
             }) {
                 eprintln!("VMOtter could not dispatch job {id}: {error:#}");
             }
@@ -1014,11 +1044,8 @@ fn enqueue(app: App, job: &Job) {
     }
 }
 
-async fn execute(
-    config: &Config,
-    job: &Job,
-    cpu_allocation_override: Option<u16>,
-) -> Result<Value> {
+async fn execute(app: &App, job: &Job, cpu_allocation_override: Option<u16>) -> Result<Value> {
+    let config = &app.config;
     let worker = config
         .workers
         .get(&job.host)
@@ -1051,6 +1078,9 @@ async fn execute(
     ];
     if let Some(network) = &worker.network {
         args.extend(["--network", network]);
+        if let Some(ssh) = &app.managed_ssh {
+            args.extend(["--ssh-user-ca", &ssh.public]);
+        }
     }
     if job.lan {
         let lan = worker
@@ -1120,4 +1150,154 @@ async fn worker_command(
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(output.stdout)
+}
+
+#[derive(Deserialize)]
+struct TerminalSize {
+    rows: Option<u16>,
+    cols: Option<u16>,
+}
+
+async fn ssh_target(app: &App, id: Uuid) -> Result<ssh::Target, ApiError> {
+    let config = app.config.clone();
+    task::spawn_blocking(move || {
+        let not_ready = (
+            StatusCode::CONFLICT,
+            "Managed SSH is not ready for this instance.",
+        );
+        let job = jobs::get(id)
+            .map_err(internal)?
+            .ok_or((StatusCode::NOT_FOUND, "Instance not found."))?;
+        let result = job
+            .result
+            .as_ref()
+            .filter(|_| job.status == "succeeded" && job.deletion_state.is_none())
+            .ok_or(not_ready)?;
+        let id = result["id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or(not_ready)?;
+        let host_key = result["ssh_host_key"]
+            .as_str()
+            .and_then(|key| vmotter_worker::ed25519_key(key).ok())
+            .ok_or(not_ready)?;
+        let dns = config.dns.as_ref().ok_or(not_ready)?;
+        let ip = dns
+            .active_addresses()
+            .map_err(internal)?
+            .remove(&id)
+            .ok_or(not_ready)?;
+        Ok(ssh::Target { id, ip, host_key })
+    })
+    .await
+    .map_err(internal)?
+}
+
+fn ssh_access(app: &App, headers: &HeaderMap) -> Result<Arc<ssh::Access>, ApiError> {
+    if !auth::same_origin(headers) || !app.auth.accepts_session(headers) {
+        return Err((StatusCode::FORBIDDEN, "A console session is required."));
+    }
+    app.managed_ssh
+        .clone()
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Managed SSH is disabled."))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshCertificateRequest {
+    public_key: String,
+}
+
+async fn ssh_certificate(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(request): Json<SshCertificateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let access = ssh_access(&app, &headers)?;
+    let key = vmotter_worker::ed25519_key(&request.public_key).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "An Ed25519 public key is required.",
+        )
+    })?;
+    let _permit = access
+        .slots
+        .try_acquire()
+        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Too many SSH sessions."))?;
+    let target = ssh_target(&app, id).await?;
+    let certificate = access
+        .certificate(&key, target.id)
+        .await
+        .map_err(internal)?;
+    Ok(Json(serde_json::json!({
+        "certificate": certificate,
+        "host_key": target.host_key,
+        "vm_id": target.id,
+    })))
+}
+
+async fn ssh_transport(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Result<impl IntoResponse, ApiError> {
+    let access = ssh_access(&app, &headers)?;
+    let permit = access
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Too many SSH sessions."))?;
+    let target = ssh_target(&app, id).await?;
+    Ok(upgrade
+        .max_message_size(65536)
+        .max_frame_size(65536)
+        .on_upgrade(move |mut socket| async move {
+            let _permit = permit;
+            if let Err(error) = ssh::Access::transport(target, app.auth, headers, &mut socket).await
+            {
+                eprintln!("VMOtter SSH transport for {id}: {error:#}");
+            }
+        }))
+}
+
+async fn instance_ssh(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    Query(size): Query<TerminalSize>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Result<impl IntoResponse, ApiError> {
+    let access = ssh_access(&app, &headers)?;
+    let permit = access
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Too many SSH sessions."))?;
+    let target = ssh_target(&app, id).await?;
+    let size = (
+        size.rows.unwrap_or(24).clamp(2, 300),
+        size.cols.unwrap_or(80).clamp(10, 400),
+    );
+    Ok(upgrade
+        .max_message_size(65536)
+        .max_frame_size(65536)
+        .on_upgrade(move |mut socket| async move {
+            let _permit = permit;
+            if let Err(error) = access
+                .terminal(target, app.auth, headers, &mut socket, size)
+                .await
+            {
+                eprintln!("VMOtter SSH session for {id}: {error:#}");
+                let _ = timeout(
+                    Duration::from_secs(2),
+                    socket.send(Message::Close(Some(CloseFrame {
+                        code: 1011,
+                        reason: "SSH connection failed".into(),
+                    }))),
+                )
+                .await;
+            }
+        }))
 }

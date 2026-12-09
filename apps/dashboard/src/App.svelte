@@ -44,9 +44,8 @@
   let cloudflareEnabled = $state(false);
   let publishHttp = $state(false);
   let publicHttpPort = $state(80);
-  let routeGuest = $state('');
-  let routeAddress = $state('');
-  let routePort = $state(22);
+  let sshInstance = $state(null);
+  let SshTerminal = $state(null);
   let dnsJob = $state('');
   let alias = $state('');
   let image = $state('');
@@ -83,6 +82,7 @@
     const response = await fetch(path, options);
     if (response.status === 401 && path !== '/api/login') {
       connected = false;
+      sshInstance = null;
       jobs = [];
       instances = [];
     }
@@ -142,6 +142,7 @@
     try {
       await api('/api/logout', { method: 'POST' });
       connected = false;
+      sshInstance = null;
       jobs = [];
       instances = [];
       workers = [];
@@ -173,6 +174,7 @@
         body: JSON.stringify({ current_password: currentPassword, new_password: newPassword })
       });
       connected = false;
+      sshInstance = null;
       page = computing ? 'instances' : 'nodes';
       notice = 'Password changed. Sign in with the new password.';
     } catch (failure) {
@@ -322,11 +324,13 @@
     }
   }
 
-  function sshAccess(instance) {
-    routePort = 22;
-    routeGuest = instance.result.id;
-    routeAddress = '';
-    void openEdge();
+  async function openSsh(instance) {
+    try {
+      SshTerminal ??= (await import('./SshTerminal.svelte')).default;
+      sshInstance = instance;
+    } catch (failure) {
+      error = failure.message;
+    }
   }
 
   function launch() {
@@ -444,13 +448,6 @@
     }
   }
 
-  function addRoute(event) {
-    event.preventDefault();
-    const policy = structuredClone($state.snapshot(edge.policy));
-    policy.tcp.push({ public: routeAddress.trim(), vm: routeGuest, port: routePort });
-    void writeEdge(policy);
-  }
-
   function removeRoute(kind, index) {
     const policy = structuredClone($state.snapshot(edge.policy));
     policy[kind].splice(index, 1);
@@ -513,7 +510,11 @@
                       </td>
                       <td>
                         {#if manage && !job.deletion_state}
-                          <button class="secondary" type="button" onclick={() => sshAccess(job)} disabled={!job.private_ip} title={job.private_ip ? undefined : t('A private DHCP address is required')}>{t("Configure SSH forwarding")}</button>
+                          {#if job.managed_ssh}
+                            <button class="secondary" type="button" onclick={() => openSsh(job)} disabled={!job.private_ip} title={job.private_ip ? undefined : t('A private DHCP address is required')}>{t('Open browser SSH')}</button>
+                          {:else}
+                            <small>{t('Managed SSH was not configured for this VM.')}</small>
+                          {/if}
                           {#if job.can_edit_dns}<button class="secondary" type="button" onclick={() => { dnsJob = job.id; alias = job.dns_alias ?? ''; }}>DNS</button>{/if}
                         {/if}
                         {#if manage && (!job.deletion_state || job.deletion_state === 'failed')}
@@ -591,7 +592,7 @@
         <button type="button" class:active={page === 'instances' || page === 'launch'} onclick={() => (page = 'instances')} aria-current={page === 'instances' ? 'page' : page === 'launch' ? 'location' : undefined}>{t("Instances")}</button>
         <button type="button" class:active={page === 'jobs'} onclick={() => (page = 'jobs')} aria-current={page === 'jobs' ? 'page' : undefined}>{t("Tasks")}</button>
         <span class="nav-group">{t("Networking")}</span>
-        <button type="button" class:active={page === 'access'} onclick={() => { routeGuest = ''; void openEdge(); }} aria-current={page === 'access' ? 'page' : undefined}>{t("Access rules")}</button>
+        <button type="button" class:active={page === 'access'} onclick={openEdge} aria-current={page === 'access' ? 'page' : undefined}>{t("Access rules")}</button>
         <button type="button" class:active={page === 'load-balancers'} onclick={openLoadBalancers} aria-current={page === 'load-balancers' ? 'page' : undefined}>{t('Load balancers')}</button>
         {/if}
         {#if management}
@@ -855,23 +856,6 @@
           <button type="button" class="secondary" onclick={openEdge}>{t("Refresh status")}</button>
         </header>
         {#if edge}
-          {#if routeGuest}
-          <section class="panel">
-            <div class="panel-heading"><h2>{t("Configure SSH forwarding")}</h2>
-              <span class="pill" class:green={edge.status?.applied} class:failed={edge.status && !edge.status.applied}>{t(edge.status?.applied ? 'Applied by edge' : edge.status ? 'Apply failed' : 'Awaiting edge')}</span>
-            </div>
-            <form class="create-form" onsubmit={addRoute}>
-              <div class="form-grid">
-                <label>{t("Public IPv4 and port")}<input bind:value={routeAddress} placeholder="203.0.113.10:22" required /></label>
-                <label>{t("Target VM")}<select bind:value={routeGuest} required><option value="" disabled>{t("Select a VM")}</option>
-                  {#each eligibleGuests as job (job.id)}<option value={job.result.id}>{job.name} · {job.private_ip}</option>{/each}
-                </select></label>
-                <label>{t("Target port")}<input type="number" bind:value={routePort} min="1" max="65535" required /></label>
-              </div>
-              <div class="form-footer"><p class="muted">{t("Public DNS and routed addresses are managed separately.")}</p><button type="submit" class="primary" disabled={busy || !eligibleGuests.length}>{t("Add route")}</button></div>
-            </form>
-          </section>
-          {/if}
           <section class="panel">
             <div class="panel-heading"><h2>{t("Configured access rules")}</h2><span class="muted">{t('Rules: {count}', { count: edge.policy.http.length + edge.policy.tcp.length })}</span></div>
             {#if !edge.policy.http.length && !edge.policy.tcp.length}<p class="empty muted">{t("No traffic is published through this edge.")}</p>
@@ -893,6 +877,10 @@
       {/if}
     </main>
   </div>
+{/if}
+
+{#if connected && sshInstance && SshTerminal}
+  <SshTerminal instance={sshInstance} {t} close={() => { sshInstance = null; }} />
 {/if}
 
 <dialog bind:this={deleteDialog} aria-labelledby="delete-title" aria-describedby="delete-impact">

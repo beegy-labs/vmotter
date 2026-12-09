@@ -13,3 +13,15 @@ uuid.workspace = true
 vmotter-control = { path = "../vmotter-control" }
 vmotter-worker = { path = "../vmotter-worker" }
 vmotter-edge = { path = "../vmotter-edge" }
+serde = { workspace = true, optional = true }
+tempfile = { version = "3", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rpassword = { version = "7", optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"], optional = true }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt", "net", "time"], optional = true }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"], optional = true }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+
+[features]
+default = ["ssh-client"]
+ssh-client = ["dep:serde", "dep:tempfile", "dep:rpassword", "dep:rustls", "dep:ureq", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]

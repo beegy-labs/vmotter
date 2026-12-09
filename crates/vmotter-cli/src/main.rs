@@ -1,3 +1,6 @@
+#[cfg(feature = "ssh-client")]
+mod ssh;
+
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use std::{net::SocketAddr, path::PathBuf};
@@ -20,6 +23,16 @@ struct InstanceTarget {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Connect to a managed VM from a local OpenSSH client
+    #[cfg(feature = "ssh-client")]
+    Ssh {
+        instance: String,
+        #[arg(long)]
+        console: String,
+    },
+    #[cfg(feature = "ssh-client")]
+    #[command(hide = true)]
+    SshProxy,
     /// Serve the management API and Svelte admin dashboard
     Serve {
         #[arg(long, default_value = "127.0.0.1:8088")]
@@ -60,6 +73,8 @@ enum Command {
         /// Optionally attach the guest to the physical LAN DHCP network
         #[arg(long)]
         lan_network: Option<String>,
+        #[arg(long)]
+        ssh_user_ca: Option<String>,
         #[arg(long, default_value_t = VmSize::default().vcpus)]
         vcpus: u32,
         #[arg(long, default_value_t = VmSize::default().memory_mib)]
@@ -99,6 +114,10 @@ enum Command {
 
 fn main() -> Result<()> {
     let output = match Cli::parse().command {
+        #[cfg(feature = "ssh-client")]
+        Command::Ssh { instance, console } => return ssh::connect(&console, &instance),
+        #[cfg(feature = "ssh-client")]
+        Command::SshProxy => return ssh::proxy(),
         Command::Serve {
             bind,
             config,
@@ -129,10 +148,11 @@ fn main() -> Result<()> {
             os_profile,
             network,
             lan_network,
+            ssh_user_ca,
             vcpus,
             memory_mib,
             cpu_allocation_percent,
-        } => serde_json::to_value(vmotter_worker::create_with_cpu_allocation(
+        } => serde_json::to_value(vmotter_worker::create_with_ssh(
             &name,
             &image,
             &storage,
@@ -141,6 +161,7 @@ fn main() -> Result<()> {
             VmSize { vcpus, memory_mib },
             lan_network.as_deref(),
             cpu_allocation_percent,
+            ssh_user_ca.as_deref(),
         )?)?,
         Command::Delete { target, uuid } => {
             vmotter_worker::delete(&target.name, &target.storage, uuid)?;

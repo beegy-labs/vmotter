@@ -10,9 +10,11 @@ postgres = { version = "0.19", features = ["with-uuid-1", "with-serde_json-1"] }
 serde.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
 serde_json.workspace = true
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 subtle = "2"
-tokio = { version = "1", features = ["net", "process", "rt-multi-thread", "time"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
+tempfile = "3"
 tower-http = { version = "0.6", features = ["fs"] }
 tower = { version = "0.5", features = ["util"] }
 argon2 = "0.5.3"

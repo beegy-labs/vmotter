@@ -22,6 +22,8 @@ struct Reservation {
     size: VmSize,
     #[serde(default)]
     lan_network: Option<String>,
+    #[serde(default)]
+    ssh_user_ca: Option<String>,
 }
 
 fn legacy_profile() -> String {
@@ -66,7 +68,7 @@ fn initialize_data(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn path_argument(path: &Path) -> Result<&str> {
+pub(crate) fn path_argument(path: &Path) -> Result<&str> {
     path.to_str()
         .context("storage and image paths must be UTF-8")
 }
@@ -120,8 +122,37 @@ pub fn create_with_cpu_allocation(
     lan_network: Option<&str>,
     cpu_allocation_percent: u16,
 ) -> Result<Instance> {
+    create_with_ssh(
+        name,
+        image,
+        storage,
+        os_profile,
+        network,
+        size,
+        lan_network,
+        cpu_allocation_percent,
+        None,
+    )
+}
+
+pub fn create_with_ssh(
+    name: &str,
+    image: &Path,
+    storage: &Path,
+    os_profile: &str,
+    network: Option<&str>,
+    size: VmSize,
+    lan_network: Option<&str>,
+    cpu_allocation_percent: u16,
+    ssh_user_ca: Option<&str>,
+) -> Result<Instance> {
     validate_name(name)?;
     size.validate()?;
+    let ssh_user_ca = ssh_user_ca.map(crate::ssh::ed25519_key).transpose()?;
+    ensure!(
+        ssh_user_ca.is_none() || network.is_some(),
+        "managed SSH requires a private network"
+    );
     for network in [network, lan_network].into_iter().flatten() {
         ensure!(
             !network.is_empty()
@@ -173,6 +204,7 @@ pub fn create_with_cpu_allocation(
                 network: network.map(str::to_owned),
                 size,
                 lan_network: lan_network.map(str::to_owned),
+                ssh_user_ca: ssh_user_ca.clone(),
             },
             true,
         ),
@@ -196,7 +228,7 @@ pub fn create_with_cpu_allocation(
             existing.id == id && existing.name == domain,
             "libvirt domain conflicts with the reserved name or UUID"
         );
-        return with_network(existing, network, lan_network);
+        return provisioned(existing, &reserved, &directory);
     }
 
     let host_lock = OpenOptions::new()
@@ -223,21 +255,37 @@ pub fn create_with_cpu_allocation(
         || "none".into(),
         |name| format!("network={name},model=virtio"),
     );
-    let mut lan_interface = String::new();
-    let mut seed_arg = String::new();
-    if let Some(lan) = lan_network {
-        let private_mac = guest_mac(id, 0x02);
-        let lan_mac = guest_mac(id, 0x06);
-        private_interface.push_str(&format!(",mac={private_mac}"));
-        lan_interface = format!("network={lan},model=virtio,mac={lan_mac}");
-        let seed = configure_guest_nics(&directory, id, &private_mac, &lan_mac)?;
-        seed_arg = format!("path={},device=cdrom,readonly=on", path_argument(&seed)?);
-    }
     if new_reservation {
         let staging = directory.join("instance.tmp");
         fs::write(&staging, serde_json::to_vec(&reserved)?)?;
         fs::rename(staging, &identity)?;
     }
+
+    let mut lan_interface = None;
+    let mut network_config = None;
+    if let Some(lan) = lan_network {
+        let private_mac = guest_mac(id, 0x02);
+        let lan_mac = guest_mac(id, 0x06);
+        private_interface.push_str(&format!(",mac={private_mac}"));
+        lan_interface = Some(format!("network={lan},model=virtio,mac={lan_mac}"));
+        network_config = Some(format!(
+            "version: 2\nethernets:\n  private:\n    match: {{macaddress: '{private_mac}'}}\n    dhcp4: true\n    dhcp4-overrides: {{route-metric: 100}}\n  lan:\n    match: {{macaddress: '{lan_mac}'}}\n    dhcp4: true\n    dhcp4-overrides: {{route-metric: 200, use-dns: false}}\n"
+        ));
+    }
+    let seed_arg = if reserved.ssh_user_ca.is_some() || network_config.is_some() {
+        let seed = crate::ssh::guest_seed(
+            &directory,
+            id,
+            reserved.ssh_user_ca.as_deref(),
+            network_config.as_deref(),
+        )?;
+        Some(format!(
+            "path={},device=cdrom,readonly=on",
+            path_argument(&seed)?
+        ))
+    } else {
+        None
+    };
 
     let root = directory.join("root.qcow2");
     let data = directory.join("data.qcow2");
@@ -278,8 +326,11 @@ pub fn create_with_cpu_allocation(
         "--serial",
         &console_arg,
     ];
-    if lan_network.is_some() {
-        args.extend(["--network", &lan_interface, "--disk", &seed_arg]);
+    if let Some(lan_interface) = &lan_interface {
+        args.extend(["--network", lan_interface]);
+    }
+    if let Some(seed_arg) = &seed_arg {
+        args.extend(["--disk", seed_arg]);
     }
     run("90s", "virt-install", &args)?;
     let instance = instance_info(id).context("libvirt did not report the newly created VM")?;
@@ -287,7 +338,21 @@ pub fn create_with_cpu_allocation(
         instance.name == domain,
         "libvirt name does not match the reserved VM"
     );
-    with_network(instance, network, lan_network)
+    provisioned(instance, &reserved, &directory)
+}
+
+fn provisioned(instance: Instance, reserved: &Reservation, directory: &Path) -> Result<Instance> {
+    let mut instance = with_network(
+        instance,
+        reserved.network.as_deref(),
+        reserved.lan_network.as_deref(),
+    )?;
+    if reserved.ssh_user_ca.is_some() {
+        instance.ssh_host_key = Some(crate::ssh::ed25519_key(&fs::read_to_string(
+            directory.join("ssh-host-key.pub"),
+        )?)?);
+    }
+    Ok(instance)
 }
 
 fn guest_mac(id: Uuid, prefix: u8) -> String {
@@ -296,42 +361,6 @@ fn guest_mac(id: Uuid, prefix: u8) -> String {
         "{prefix:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         value[0], value[1], value[2], value[3], value[4]
     )
-}
-
-fn configure_guest_nics(
-    directory: &Path,
-    id: Uuid,
-    private_mac: &str,
-    lan_mac: &str,
-) -> Result<PathBuf> {
-    let seed = directory.join("network-seed.iso");
-    if !seed.is_file() {
-        let users = directory.join("seed-user-data");
-        let meta = directory.join("seed-meta-data");
-        let network = directory.join("seed-network-config");
-        fs::write(&users, "#cloud-config\n")?;
-        fs::write(&meta, format!("instance-id: {id}\n"))?;
-        fs::write(
-            &network,
-            format!(
-                "version: 2\nethernets:\n  private:\n    match: {{macaddress: '{private_mac}'}}\n    dhcp4: true\n    dhcp4-overrides: {{route-metric: 100}}\n  lan:\n    match: {{macaddress: '{lan_mac}'}}\n    dhcp4: true\n    dhcp4-overrides: {{route-metric: 200, use-dns: false}}\n",
-            ),
-        )?;
-        let staging = seed.with_extension("tmp");
-        run(
-            "15s",
-            "cloud-localds",
-            &[
-                "--network-config",
-                path_argument(&network)?,
-                path_argument(&staging)?,
-                path_argument(&users)?,
-                path_argument(&meta)?,
-            ],
-        )?;
-        fs::rename(staging, &seed)?;
-    }
-    Ok(seed)
 }
 
 fn validate_name(name: &str) -> Result<()> {

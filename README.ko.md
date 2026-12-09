@@ -40,8 +40,22 @@ HTTPS 대시보드를 분리할 때는 컨트롤러의 `dashboard_hosts.console`
 VM과 로드 밸런서를 관리하고, 인프라 콘솔은 노드·도메인·관리자 계정을
 관리한다.
 
+새 VM의 **브라우저에서 SSH 연결**을 누르면 콘솔에서 터미널을 열 수 있다.
+로컬에 VMOtter CLI와 OpenSSH를 설치했다면 터미널에서도 접속할 수 있다.
+
+```sh
+vmotter ssh --console https://console.example.com VM_NAME_OR_UUID
+```
+
+프롬프트에는 콘솔의 `admin` 비밀번호를 입력한다. VMOtter가 임시 SSH
+인증서를 발급하고 HTTPS를 통해 VM의 사설 DHCP 주소에 연결한다.
+컨트롤러의 `ssh_user_ca`에 VM 접속용 Ed25519 CA 경로를 설정하고, 사설
+DHCP와 콘솔 프록시의 WebSocket 업그레이드를 활성화한다. 기존 VM은
+게스트에 SSH 설정이 들어 있어야 접속할 수 있다.
+
 관리자 비밀번호는 **설정 → 계정**에서 바꿀 수 있다. 변경하면 브라우저
-세션이 만료되며 Argon2id 해시가 PostgreSQL에 저장된다. 콘솔은 처음에
+세션이 만료된다. 비밀번호 해시와 세션은 PostgreSQL에 저장되므로 컨트롤러를
+재시작해도 로그인 상태가 유지된다. 콘솔은 처음에
 브라우저 언어를 사용하고, 언어 선택기에서 바꾼 값은 이후 방문에도 유지한다.
 
 워커 등록 설정의 `cpu_allocation_percent`로 초기 vCPU 할당 배수를 정한다.

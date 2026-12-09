@@ -10,6 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     env,
@@ -21,10 +22,36 @@ use uuid::Uuid;
 
 const COOKIE: &str = "__Host-vmotter_session";
 const SESSION_SECONDS: u64 = 8 * 60 * 60;
+type SessionHash = [u8; 32];
+
+fn session_hash(session: Uuid) -> SessionHash {
+    Sha256::digest(session.as_bytes()).into()
+}
+
+fn read_sessions(
+    client: &mut impl postgres::GenericClient,
+) -> Result<HashMap<SessionHash, Instant>> {
+    let now = Instant::now();
+    let rows = client.query(
+        "SELECT token_hash, EXTRACT(EPOCH FROM expires_at - now())::bigint
+         FROM vmotter.admin_sessions WHERE expires_at > now()",
+        &[],
+    )?;
+    rows.into_iter()
+        .map(|row| {
+            let key: &[u8] = row.get(0);
+            let remaining: i64 = row.get(1);
+            Ok((
+                key.try_into()?,
+                now + Duration::from_secs(remaining.max(0) as u64),
+            ))
+        })
+        .collect()
+}
 
 #[derive(Default)]
 struct SessionState {
-    active: HashMap<Uuid, Instant>,
+    active: HashMap<SessionHash, Instant>,
     last_login_attempt: Option<Instant>,
     last_password_attempt: Option<Instant>,
 }
@@ -68,7 +95,10 @@ impl Auth {
         Ok(Self {
             token,
             password_hash,
-            sessions: Mutex::default(),
+            sessions: Mutex::new(SessionState {
+                active: read_sessions(&mut jobs::connect()?)?,
+                ..SessionState::default()
+            }),
             credential_gate: Arc::default(),
         })
     }
@@ -81,7 +111,7 @@ impl Auth {
             .is_some_and(|value| bool::from(value.as_bytes().ct_eq(self.token.as_bytes())))
     }
 
-    fn accepts_session(&self, headers: &HeaderMap) -> bool {
+    pub(crate) fn accepts_session(&self, headers: &HeaderMap) -> bool {
         let Some(session) = session_cookie(headers) else {
             return false;
         };
@@ -89,7 +119,7 @@ impl Auth {
             .lock()
             .expect("session state")
             .active
-            .get(&session)
+            .get(&session_hash(session))
             .is_some_and(|expiry| *expiry > Instant::now())
     }
 
@@ -119,7 +149,7 @@ fn session_cookie(headers: &HeaderMap) -> Option<Uuid> {
         })
 }
 
-fn same_origin(headers: &HeaderMap) -> bool {
+pub(crate) fn same_origin(headers: &HeaderMap) -> bool {
     let Some(host) = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -191,46 +221,55 @@ pub(crate) async fn login(
         }
         sessions.last_login_attempt = Some(now);
     }
-    let _gate = auth.credential_gate.lock().await;
-    let verifier = auth.clone();
-    let verified = tokio::task::spawn_blocking(move || -> Result<bool> {
-        let row = jobs::connect()?.query_one(
+    let gate = auth.credential_gate.clone().lock_owned().await;
+    let previous = session_cookie(&headers).map(session_hash);
+    let verified = tokio::task::spawn_blocking(move || -> Result<Option<Uuid>> {
+        let _gate = gate;
+        let mut db = jobs::connect()?;
+        let mut tx = db.transaction()?;
+        let row = tx.query_one(
             "SELECT password_hash FROM vmotter.admin_password WHERE id",
             &[],
         )?;
-        let hash: Option<&str> = row.get(0);
-        Ok(verifier.verify_password(&input.password, hash) && input.username == "admin")
+        if !(auth.verify_password(&input.password, row.get(0)) && input.username == "admin") {
+            return Ok(None);
+        }
+
+        let id = Uuid::new_v4();
+        tx.execute(
+            "DELETE FROM vmotter.admin_sessions WHERE expires_at <= now()",
+            &[],
+        )?;
+        if let Some(previous) = previous {
+            tx.execute(
+                "DELETE FROM vmotter.admin_sessions WHERE token_hash = $1",
+                &[&&previous[..]],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO vmotter.admin_sessions (token_hash, expires_at)
+             VALUES ($1, now() + make_interval(secs => $2))",
+            &[&&session_hash(id)[..], &(SESSION_SECONDS as f64)],
+        )?;
+        tx.execute(
+            "DELETE FROM vmotter.admin_sessions WHERE token_hash IN (
+                SELECT token_hash FROM vmotter.admin_sessions ORDER BY expires_at DESC OFFSET 64
+            )",
+            &[],
+        )?;
+        let active = read_sessions(&mut tx)?;
+        tx.commit()?;
+        auth.sessions.lock().expect("session state").active = active;
+        Ok(Some(id))
     })
     .await;
-    let verified = match verified {
-        Ok(Ok(verified)) => verified,
-        _ => return credential_error(StatusCode::SERVICE_UNAVAILABLE, "account_unavailable"),
-    };
-    if !verified {
-        return (StatusCode::UNAUTHORIZED, "Incorrect username or password.").into_response();
-    }
-
-    let id = Uuid::new_v4();
-    let mut sessions = auth.sessions.lock().expect("session state");
-    let now = Instant::now();
-    sessions.active.retain(|_, expiry| *expiry > now);
-    if let Some(previous) = session_cookie(&headers) {
-        sessions.active.remove(&previous);
-    }
-    if sessions.active.len() >= 64 {
-        if let Some(oldest) = sessions
-            .active
-            .iter()
-            .min_by_key(|(_, expiry)| *expiry)
-            .map(|(id, _)| *id)
-        {
-            sessions.active.remove(&oldest);
+    match verified {
+        Ok(Ok(Some(id))) => session_response(Some(id)),
+        Ok(Ok(None)) => {
+            (StatusCode::UNAUTHORIZED, "Incorrect username or password.").into_response()
         }
+        _ => credential_error(StatusCode::SERVICE_UNAVAILABLE, "account_unavailable"),
     }
-    sessions
-        .active
-        .insert(id, now + Duration::from_secs(SESSION_SECONDS));
-    session_response(Some(id))
 }
 
 pub(crate) async fn change_password(
@@ -288,6 +327,7 @@ pub(crate) async fn change_password(
             "UPDATE vmotter.admin_password SET password_hash = $1 WHERE id",
             &[&hash],
         )?;
+        tx.execute("DELETE FROM vmotter.admin_sessions", &[])?;
         tx.commit()?;
         verifier
             .sessions
@@ -317,11 +357,25 @@ pub(crate) async fn logout(
         return (StatusCode::FORBIDDEN, "Invalid request origin.").into_response();
     }
     if let Some(session) = session_cookie(&headers) {
-        auth.sessions
-            .lock()
-            .expect("session state")
-            .active
-            .remove(&session);
+        let gate = auth.credential_gate.clone().lock_owned().await;
+        let revoked = tokio::task::spawn_blocking(move || -> Result<()> {
+            let _gate = gate;
+            let key = session_hash(session);
+            jobs::connect()?.execute(
+                "DELETE FROM vmotter.admin_sessions WHERE token_hash = $1",
+                &[&&key[..]],
+            )?;
+            auth.sessions
+                .lock()
+                .expect("session state")
+                .active
+                .remove(&key);
+            Ok(())
+        })
+        .await;
+        if !matches!(revoked, Ok(Ok(()))) {
+            return credential_error(StatusCode::SERVICE_UNAVAILABLE, "account_unavailable");
+        }
     }
     session_response(None)
 }
