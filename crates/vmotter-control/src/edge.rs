@@ -102,12 +102,53 @@ pub(crate) fn policy() -> Result<(i64, Desired)> {
 }
 
 pub(crate) fn save(desired: Desired) -> Result<()> {
+    let mut client = jobs::connect()?;
+    let mut tx = client.transaction()?;
+    tx.query_one(
+        "SELECT id FROM vmotter.edge_policy WHERE id FOR UPDATE",
+        &[],
+    )?;
+    let local: BTreeSet<_> = desired
+        .http
+        .iter()
+        .map(|route| route.vm)
+        .chain(desired.tcp.iter().map(|route| route.vm))
+        .collect();
+    for vm in local {
+        ensure!(tx.query_opt(
+            "SELECT id FROM vmotter.jobs WHERE result->>'id' = $1 AND status = 'succeeded' AND deletion_state IS NULL",
+            &[&vm.to_string()],
+        )?.is_some(), "an access rule points to a VM that is unavailable or being deleted");
+    }
     let value = serde_json::to_value(desired)?;
-    jobs::connect()?.execute(
+    tx.execute(
         "UPDATE vmotter.edge_policy SET generation = generation + 1, policy = $1, status = NULL, reported_at = NULL WHERE id",
         &[&value],
     )?;
+    tx.commit()?;
     Ok(())
+}
+
+pub(crate) fn retire_instance(tx: &mut postgres::Transaction<'_>, vm: Uuid) -> Result<Option<i64>> {
+    let row = tx.query_one(
+        "SELECT generation, policy, COALESCE(status->>'applied' = 'true', false) FROM vmotter.edge_policy WHERE id", &[],
+    )?;
+    let generation: i64 = row.get(0);
+    let applied: bool = row.get(2);
+    let mut desired: Desired = serde_json::from_value(row.get(1))?;
+    let count = desired.http.len() + desired.tcp.len();
+    desired.http.retain(|route| route.vm != vm);
+    desired.tcp.retain(|route| route.vm != vm);
+    if count != desired.http.len() + desired.tcp.len() {
+        let value = serde_json::to_value(desired)?;
+        let row = tx.query_one(
+            "UPDATE vmotter.edge_policy SET generation = generation + 1, policy = $1, status = NULL, reported_at = NULL
+             WHERE id RETURNING generation", &[&value],
+        )?;
+        return Ok(Some(row.get(0)));
+    }
+    // A recently removed route may still exist on the edge until it reconciles.
+    Ok((generation > 0 && !applied).then_some(generation))
 }
 
 pub(crate) fn report(status: Status) -> Result<()> {

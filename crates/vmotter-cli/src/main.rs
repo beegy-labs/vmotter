@@ -62,6 +62,13 @@ enum Command {
         #[arg(long, default_value_t = VmSize::default().memory_mib)]
         memory_mib: u32,
     },
+    /// Delete a locally managed VM and its disks after checking its UUID
+    Delete {
+        #[command(flatten)]
+        target: InstanceTarget,
+        #[arg(long)]
+        uuid: Uuid,
+    },
     /// Start a locally managed VM
     Start(InstanceTarget),
     /// Request a graceful shutdown and wait for the VM to stop
@@ -124,6 +131,10 @@ fn main() -> Result<()> {
             VmSize { vcpus, memory_mib },
             lan_network.as_deref(),
         )?)?,
+        Command::Delete { target, uuid } => {
+            vmotter_worker::delete(&target.name, &target.storage, uuid)?;
+            return Ok(());
+        }
         Command::Start(target) => run_power(target, PowerAction::Start)?,
         Command::Stop(target) => run_power(target, PowerAction::Stop)?,
         Command::Reboot(target) => run_power(target, PowerAction::Reboot)?,

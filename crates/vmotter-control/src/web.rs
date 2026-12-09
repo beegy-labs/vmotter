@@ -159,6 +159,17 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                     if queue_app.slots.available_permits() == 0 {
                         continue;
                     }
+                    match task::spawn_blocking(jobs::next_deletion).await {
+                        Ok(Ok(Some(id))) => {
+                            enqueue_deletion(queue_app.clone(), id);
+                            continue;
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(error)) => {
+                            eprintln!("VMOtter could not read the deletion queue: {error:#}")
+                        }
+                        Err(error) => eprintln!("VMOtter deletion queue task failed: {error}"),
+                    }
                     match task::spawn_blocking(jobs::next_queued).await {
                         Ok(Ok(Some(job))) => enqueue(queue_app.clone(), &job),
                         Ok(Ok(None)) => {}
@@ -190,6 +201,8 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/workers", get(workers))
                 .route("/workers/capacity", get(worker_capacities))
                 .route("/jobs", get(list_jobs).post(create_job))
+                .route("/instances", get(list_instances))
+                .route("/instances/{id}", axum::routing::delete(delete_instance))
                 .route("/edge", get(edge_state).put(save_edge_policy))
                 .route("/jobs/{id}/run", post(retry_job))
                 .route("/jobs/{id}/dns", axum::routing::put(set_dns_alias))
@@ -386,10 +399,21 @@ struct JobView {
 }
 
 async fn list_jobs(State(app): State<App>) -> Result<Json<Vec<JobView>>, ApiError> {
+    job_views(app, jobs::list).await
+}
+
+async fn list_instances(State(app): State<App>) -> Result<Json<Vec<JobView>>, ApiError> {
+    job_views(app, jobs::list_instances).await
+}
+
+async fn job_views(
+    app: App,
+    load: fn() -> Result<Vec<Job>>,
+) -> Result<Json<Vec<JobView>>, ApiError> {
     let views = task::spawn_blocking(move || -> Result<Vec<JobView>> {
         let dns = app.config.dns.as_ref();
         let published = dns.and_then(|dns| dns.published().ok()).unwrap_or_default();
-        Ok(jobs::list()?
+        Ok(load()?
             .into_iter()
             .map(|job| {
                 let dns_name = dns.and_then(|dns| {
@@ -403,6 +427,7 @@ async fn list_jobs(State(app): State<App>) -> Result<Json<Vec<JobView>>, ApiErro
                     .and_then(|name| published.get(name))
                     .copied();
                 let can_edit_dns = dns.is_some()
+                    && job.deletion_state.is_none()
                     && job
                         .result
                         .as_ref()
@@ -538,6 +563,62 @@ async fn retry_job(State(app): State<App>, Path(id): Path<Uuid>) -> Result<Json<
         .ok_or((StatusCode::NOT_FOUND, "Job not found."))?;
     enqueue(app, &job);
     Ok(Json(job))
+}
+
+async fn delete_instance(Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
+    if task::spawn_blocking(move || jobs::request_deletion(id))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?
+    {
+        Ok(StatusCode::ACCEPTED)
+    } else {
+        Err((StatusCode::NOT_FOUND, "Managed instance not found."))
+    }
+}
+
+fn enqueue_deletion(app: App, id: Uuid) {
+    if let Ok(permit) = app.slots.clone().try_acquire_owned() {
+        let runtime = runtime::Handle::current();
+        task::spawn_blocking(move || {
+            let _permit = permit;
+            if let Err(error) = jobs::dispatch_deletion(id, |job| {
+                runtime.block_on(delete_on_worker(&app.config, job))
+            }) {
+                eprintln!("VMOtter could not dispatch deletion {id}: {error:#}");
+            }
+        });
+    }
+}
+
+async fn delete_on_worker(config: &Config, job: &Job) -> Result<()> {
+    let worker = config
+        .workers
+        .get(&job.host)
+        .context("worker no longer configured")?;
+    let id = job
+        .result
+        .as_ref()
+        .and_then(|result| result["id"].as_str())
+        .context("missing VM UUID")?;
+    worker_command(
+        config,
+        worker,
+        &[
+            "delete",
+            &job.name,
+            "--uuid",
+            id,
+            "--storage",
+            worker
+                .storage
+                .to_str()
+                .context("invalid worker storage path")?,
+        ],
+        90,
+    )
+    .await?;
+    Ok(())
 }
 
 fn enqueue(app: App, job: &Job) {

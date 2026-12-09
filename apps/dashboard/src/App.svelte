@@ -1,16 +1,22 @@
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import otter from './assets/otter.png';
 
   let username = $state('admin');
   let password = $state('');
   let workers = $state([]);
   let jobs = $state([]);
+  let instances = $state([]);
+  let instanceSearch = $state('');
+  let selectedInstance = $state(null);
+  let deleteDialog = $state(null);
+  let confirmationInput = $state(null);
+  let confirmation = $state('');
   let capacities = $state([]);
   let vcpus = $state(2);
   let memory = $state(4);
   let lan = $state(false);
-  let page = $state('compute');
+  let page = $state('instances');
   let edge = $state(null);
   let routeKind = $state('http');
   let routeGuest = $state('');
@@ -36,9 +42,8 @@
   let ramMax = $derived(Math.max(0, ...candidates.filter(({ capacity }) => capacity.available_vcpus >= (vcpus ?? 1))
     .map(({ capacity }) => Math.floor(capacity.available_memory_mib / 1024))));
   let fits = $derived(candidates.some(({ capacity }) => capacity.available_vcpus >= vcpus && capacity.available_memory_mib >= memory * 1024));
-  let ready = $derived(jobs.filter((job) => job.status === 'succeeded').length);
-  let inProgress = $derived(jobs.filter((job) => job.status === 'queued' || job.status === 'running').length);
-  let eligibleGuests = $derived(jobs.filter((job) => job.private_ip && job.result?.id));
+  let visibleInstances = $derived(instances.filter((instance) => instance.name.toLowerCase().includes(instanceSearch.trim().toLowerCase())));
+  let eligibleGuests = $derived(instances.filter((job) => !job.deletion_state && job.private_ip && job.result?.id));
   let cpuMaximumAny = $derived(Math.max(0, ...candidates.map(({ capacity }) => capacity.available_vcpus)));
   let ramMaximumAny = $derived(Math.max(0, ...candidates.map(({ capacity }) => Math.floor(capacity.available_memory_mib / 1024))));
   let lanAvailable = $derived(workers.some((worker) => worker.images.includes(image) && worker.lan_available));
@@ -48,9 +53,10 @@
     if (response.status === 401 && path !== '/api/login') {
       connected = false;
       jobs = [];
+      instances = [];
     }
     if (!response.ok) throw new Error((await response.text()) || `Request failed (${response.status})`);
-    return response.status === 204 ? null : response.json();
+    return response.status === 204 || response.status === 202 ? null : response.json();
   }
 
   async function connect(event) {
@@ -74,9 +80,10 @@
   }
 
   async function loadDashboard() {
-    const [nextWorkers, nextJobs] = await Promise.all([api('/api/workers'), api('/api/jobs')]);
+    const [nextWorkers, nextJobs, nextInstances] = await Promise.all([api('/api/workers'), api('/api/jobs'), api('/api/instances')]);
     workers = nextWorkers;
     jobs = nextJobs;
+    instances = nextInstances;
     image = [...new Set(nextWorkers.flatMap((worker) => worker.images))].sort()[0] ?? '';
     connected = true;
     await loadCapacity();
@@ -89,6 +96,7 @@
       await api('/api/logout', { method: 'POST' });
       connected = false;
       jobs = [];
+      instances = [];
       workers = [];
     } catch (failure) {
       error = failure.message;
@@ -101,7 +109,7 @@
     if (!connected || refreshing || busy) return;
     refreshing = true;
     try {
-      jobs = await api('/api/jobs');
+      [jobs, instances] = await Promise.all([api('/api/jobs'), api('/api/instances')]);
     } catch (failure) {
       error = failure.message;
     } finally {
@@ -123,6 +131,7 @@
       });
       requestId = '';
       name = '';
+      page = 'jobs';
     } catch (failure) {
       error = failure.message;
     } finally {
@@ -155,8 +164,42 @@
     }
   }
 
+  async function askDelete(instance) {
+    selectedInstance = instance;
+    confirmation = '';
+    await tick();
+    deleteDialog?.showModal();
+    confirmationInput?.focus();
+  }
+
+  async function removeInstance(event) {
+    event.preventDefault();
+    if (busy || confirmation !== selectedInstance?.name) return;
+    busy = true;
+    error = '';
+    try {
+      await api(`/api/instances/${selectedInstance.id}`, { method: 'DELETE' });
+      deleteDialog.close();
+    } catch (failure) {
+      error = failure.message;
+      deleteDialog.close();
+    } finally {
+      busy = false;
+      await refresh();
+      await loadCapacity();
+    }
+  }
+
+  function sshAccess(instance) {
+    routeKind = 'tcp';
+    routePort = 22;
+    routeGuest = instance.result.id;
+    routeAddress = '';
+    void openEdge();
+  }
+
   async function openEdge() {
-    page = 'edge';
+    page = 'access';
     error = '';
     try {
       edge = await api('/api/edge');
@@ -215,6 +258,56 @@
   });
 </script>
 
+{#snippet instanceTable(rows, manage)}
+          {#if rows.length}
+            <div class="table-scroll">
+              <table>
+                <thead><tr><th>Virtual machine</th><th>Size</th><th>Placement</th><th>Status</th><th>Private network</th><th>Actions</th></tr></thead>
+                <tbody>
+                  {#each rows as job (job.id)}
+                    <tr>
+                      <td><strong>{job.name}</strong><small>{job.image}</small></td>
+                      <td><strong>{job.vcpus} vCPU · {job.memory_mib / 1024} GiB</strong><small>24 + 100 GiB disks</small></td>
+                      <td>{job.host === 'auto' && job.automatic ? 'Assigning…' : job.host}{#if job.lan}<small>LAN attached</small>{/if}</td>
+                      <td>
+                        <span class="pill" class:green={job.status === 'succeeded' && !job.deletion_state} class:failed={job.status === 'failed' || job.deletion_state === 'failed'}>
+                          {job.deletion_state === 'deleted' ? 'Deleted' : job.deletion_state === 'failed' ? 'Deletion failed'
+                            : job.deletion_state ? 'Deleting' : statuses[job.status] ?? job.status}
+                        </span>
+                        {#if job.deletion_error || job.error}<small class="job-error">{job.deletion_error ?? job.error}</small>{/if}
+                      </td>
+                      <td>
+                        {#if job.private_ip}<strong class="mono">{job.private_ip}</strong><small class="dns-name">{job.dns_alias_name ?? job.dns_name}</small>
+                        {:else}{job.can_edit_dns ? 'Waiting for DHCP' : '—'}{/if}
+                        {#if job.result?.id}<small class="mono">{job.result.id}</small>{/if}
+                      </td>
+                      <td>
+                        {#if manage && !job.deletion_state}
+                          <button class="secondary" type="button" onclick={() => sshAccess(job)} disabled={!job.private_ip} title={job.private_ip ? undefined : 'A private DHCP address is required'}>SSH access</button>
+                          {#if job.can_edit_dns}<button class="secondary" type="button" onclick={() => { dnsJob = job.id; alias = job.dns_alias ?? ''; }}>DNS</button>{/if}
+                        {/if}
+                        {#if manage && (!job.deletion_state || job.deletion_state === 'failed')}
+                          <button class="secondary danger-text" type="button" onclick={() => askDelete(job)} disabled={busy}>{job.deletion_state === 'failed' ? 'Retry deletion' : 'Delete'}</button>
+                        {/if}
+                        {#if !manage && ['queued', 'failed', 'running'].includes(job.status)}<button type="button" class="secondary" onclick={() => retry(job.id)} disabled={busy}>Retry</button>{/if}
+                      </td>
+                    </tr>
+                    {#if manage && !job.deletion_state && dnsJob === job.id}
+                      <tr><td colspan="6">
+                        <form class="inline-form" onsubmit={(event) => saveDns(event, job)}>
+                          <label>Private DNS alias <input bind:value={alias} maxlength="63" placeholder="web-01" /></label>
+                          <button type="submit" class="primary" disabled={busy}>Save</button>
+                          <button class="secondary" type="button" onclick={() => (dnsJob = '')}>Cancel</button>
+                        </form>
+                      </td></tr>
+                    {/if}
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {:else}<p class="empty muted">{manage ? 'No instances match this view.' : 'No provisioning tasks yet.'}</p>{/if}
+{/snippet}
+
 {#snippet brand()}
   <div class="brand"><span class="brand-mark" aria-hidden="true">V</span>VMOtter</div>
 {/snippet}
@@ -242,23 +335,33 @@
     <aside class="sidebar">
       {@render brand()}
       <nav aria-label="Management">
-        <button type="button" class:active={page === 'compute'} onclick={() => (page = 'compute')} aria-current={page === 'compute' ? 'page' : undefined}>Virtual machines</button>
-        <button type="button" class:active={page === 'edge'} onclick={openEdge} aria-current={page === 'edge' ? 'page' : undefined}>Edge routes</button>
+        <span class="nav-group">Compute</span>
+        <button type="button" class:active={page === 'instances' || page === 'launch'} onclick={() => (page = 'instances')} aria-current={page === 'instances' ? 'page' : page === 'launch' ? 'location' : undefined}>Instances</button>
+        <button type="button" class:active={page === 'jobs'} onclick={() => (page = 'jobs')} aria-current={page === 'jobs' ? 'page' : undefined}>Tasks</button>
+        <span class="nav-group">Networking</span>
+        <button type="button" class:active={page === 'access'} onclick={openEdge} aria-current={page === 'access' ? 'page' : undefined}>Access rules</button>
       </nav>
       <button type="button" class="signout" onclick={signOut} disabled={busy}>Sign out</button>
     </aside>
     <main class="workspace">
       {#if error}<p class="error" role="alert">{error}</p>{/if}
-      {#if page === 'compute'}
+      {#if page === 'instances'}
         <header class="page-title">
-          <div><h1>Virtual machines</h1><p class="muted">Create a VM or check its provisioning and network details.</p></div>
-          <a class="primary button" href="#create">Create VM</a>
+          <div><h1>Instances</h1><p class="muted">Manage virtual machines and their access.</p></div>
+          <button type="button" class="primary" onclick={() => (page = 'launch')}>Launch instance</button>
         </header>
-        <div class="metrics" aria-label="Recent job summary">
-          <div><small>Configured workers</small><strong>{workers.length}</strong></div>
-          <div><small>Provisioned VMs</small><strong>{ready}</strong></div>
-          <div><small>Queued or provisioning</small><strong>{inProgress}</strong></div>
-        </div>
+        <section class="panel">
+          <div class="panel-heading">
+            <h2>All instances <span class="muted">({instances.length})</span></h2>
+            <input class="instance-search" type="search" aria-label="Search instances" placeholder="Search by name" bind:value={instanceSearch} />
+          </div>
+          {@render instanceTable(visibleInstances, true)}
+        </section>
+      {:else if page === 'launch'}
+        <header class="page-title">
+          <div><h1>Launch instance</h1><p class="muted">Choose an image and size. VMOtter selects a worker with available capacity.</p></div>
+          <button type="button" class="secondary" onclick={() => (page = 'instances')}>Back to instances</button>
+        </header>
         <section class="panel" id="create">
           <div class="panel-heading"><h2>New virtual machine</h2><span class="pill green">Automatic placement</span></div>
           <form class="create-form" onsubmit={create} oninput={() => (requestId = '')}>
@@ -297,57 +400,28 @@
             {:else}<p class="muted">Reading worker capacity…</p>{/each}
           </div>
         </section>
+      {:else if page === 'jobs'}
+        <header class="page-title">
+          <div><h1>Tasks</h1><p class="muted">Track instance creation and deletion.</p></div>
+          <button type="button" class="secondary" onclick={refresh}>Refresh</button>
+        </header>
         <section class="panel">
-          <div class="panel-heading"><h2>Provisioning history</h2><span class="muted">{jobs.length} recent jobs</span></div>
-          {#if jobs.length}
-            <div class="table-scroll">
-              <table>
-                <thead><tr><th>Virtual machine</th><th>Size</th><th>Placement</th><th>Status</th><th>Private network</th><th>Actions</th></tr></thead>
-                <tbody>
-                  {#each jobs as job (job.id)}
-                    <tr>
-                      <td><strong>{job.name}</strong><small>{job.image}</small></td>
-                      <td><strong>{job.vcpus} vCPU · {job.memory_mib / 1024} GiB</strong><small>24 + 100 GiB disks</small></td>
-                      <td>{job.host === 'auto' && job.automatic ? 'Assigning…' : job.host}{#if job.lan}<small>LAN attached</small>{/if}</td>
-                      <td><span class="pill" class:green={job.status === 'succeeded'} class:failed={job.status === 'failed'}>{statuses[job.status] ?? job.status}</span>{#if job.error}<small class="job-error">{job.error}</small>{/if}</td>
-                      <td>
-                        {#if job.private_ip}<strong class="mono">{job.private_ip}</strong><small class="dns-name">{job.dns_alias_name ?? job.dns_name}</small>
-                        {:else}{job.can_edit_dns ? 'Waiting for DHCP' : '—'}{/if}
-                        {#if job.result?.id}<small class="mono">{job.result.id}</small>{/if}
-                      </td>
-                      <td>
-                        {#if job.can_edit_dns}<button class="secondary" type="button" onclick={() => { dnsJob = job.id; alias = job.dns_alias ?? ''; }}>DNS</button>{/if}
-                        {#if ['queued', 'failed', 'running'].includes(job.status)}<button class="secondary" type="button" onclick={() => retry(job.id)} disabled={busy}>Retry</button>{/if}
-                      </td>
-                    </tr>
-                    {#if dnsJob === job.id}
-                      <tr><td colspan="6">
-                        <form class="inline-form" onsubmit={(event) => saveDns(event, job)}>
-                          <label>Private DNS alias <input bind:value={alias} maxlength="63" placeholder="web-01" /></label>
-                          <button type="submit" class="primary" disabled={busy}>Save</button>
-                          <button class="secondary" type="button" onclick={() => (dnsJob = '')}>Cancel</button>
-                        </form>
-                      </td></tr>
-                    {/if}
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          {:else}<p class="empty muted">No VM creation requests yet.</p>{/if}
+          <div class="panel-heading"><h2>Recent tasks</h2><span class="muted">{jobs.length} recent jobs</span></div>
+          {@render instanceTable(jobs, false)}
         </section>
       {:else}
         <header class="page-title">
-          <div><h1>Edge routes</h1><p class="muted">Send traffic for a hostname or public TCP socket to a VM.</p></div>
+          <div><h1>Access rules</h1><p class="muted">Connect to VMs through a web hostname or a public TCP endpoint.</p></div>
           <button type="button" class="secondary" onclick={openEdge}>Refresh status</button>
         </header>
         {#if edge}
           <section class="panel">
-            <div class="panel-heading"><h2>Route policy</h2>
+            <div class="panel-heading"><h2>Add access rule</h2>
               <span class="pill" class:green={edge.status?.applied} class:failed={edge.status && !edge.status.applied}>{edge.status?.applied ? 'Applied by edge' : edge.status ? 'Apply failed' : 'Awaiting edge'}</span>
             </div>
             <form class="create-form" onsubmit={addRoute}>
               <div class="form-grid">
-                <label>Protocol<select bind:value={routeKind} onchange={() => { routeAddress = ''; routePort = routeKind === 'http' ? 8080 : 22; }}><option value="http">HTTP hostname</option><option value="tcp">TCP socket</option></select></label>
+                <label>Protocol<select bind:value={routeKind} onchange={() => { routeAddress = ''; routePort = routeKind === 'http' ? 8080 : 22; }}><option value="http">HTTP hostname</option><option value="tcp">SSH / TCP</option></select></label>
                 <label>{routeKind === 'http' ? 'Hostname' : 'Public IPv4 and port'}<input bind:value={routeAddress} placeholder={routeKind === 'http' ? 'public.web.alice.example.com' : '203.0.113.10:22'} required /></label>
                 <label>Target VM<select bind:value={routeGuest} required><option value="" disabled>Select a VM</option>
                   {#each eligibleGuests as job (job.id)}<option value={job.result.id}>{job.name} · {job.private_ip}</option>{/each}
@@ -358,7 +432,7 @@
             </form>
           </section>
           <section class="panel">
-            <div class="panel-heading"><h2>Configured routes</h2><span class="muted">{edge.policy.http.length + edge.policy.tcp.length} rules</span></div>
+            <div class="panel-heading"><h2>Configured access rules</h2><span class="muted">{edge.policy.http.length + edge.policy.tcp.length} rules</span></div>
             {#if !edge.policy.http.length && !edge.policy.tcp.length}<p class="empty muted">No traffic is published through this edge.</p>
             {:else}
               <div class="table-scroll"><table>
@@ -379,6 +453,23 @@
     </main>
   </div>
 {/if}
+
+<dialog bind:this={deleteDialog} aria-labelledby="delete-title" aria-describedby="delete-impact">
+  {#if selectedInstance}
+    <form onsubmit={removeInstance}>
+      <h2 id="delete-title">Delete instance</h2>
+      <p id="delete-impact" class="muted">This permanently deletes the instance, its managed disks, and its access rules.</p>
+      <label>
+        <span>Type <strong class="delete-name">{selectedInstance.name}</strong> exactly to confirm.</span>
+        <input bind:this={confirmationInput} bind:value={confirmation} autocomplete="off" autocapitalize="none" spellcheck="false" disabled={busy} required />
+      </label>
+      <div class="dialog-actions">
+        <button type="button" class="secondary" onclick={() => deleteDialog.close()} disabled={busy}>Cancel</button>
+        <button type="submit" class="danger" disabled={busy || confirmation !== selectedInstance.name}>Delete instance</button>
+      </div>
+    </form>
+  {/if}
+</dialog>
 
 <style>
   :global(*) { box-sizing: border-box; }
@@ -403,6 +494,17 @@
   .sidebar { display: flex; flex-direction: column; position: sticky; top: 0; align-self: start; gap: 2.35rem; height: 100svh; padding: 1.55rem 1rem; background: #152e25; color: #eaf7ec; }
   .sidebar .brand { padding: 0 .25rem; }
   nav { display: grid; gap: .4rem; }
+  .nav-group { color: #a9c4b4; padding: .3rem .7rem 0; font-size: .7rem; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; }
+  .nav-group:not(:first-child) { margin-top: .8rem; }
+  .instance-search { width: min(15rem, 50%); }
+  .danger-text { color: #852d25; }
+  .danger { color: #fff; background: #922e24; border-color: #922e24; }
+  .danger:hover { background: #74241d; }
+  dialog { width: min(28rem, calc(100% - 2rem)); padding: 1.5rem; border: 1px solid #d8e4da; border-radius: .85rem; color: inherit; box-shadow: 0 1rem 5rem #10281f38; }
+  dialog::backdrop { background: #0e221ca6; }
+  dialog form { display: grid; gap: 1rem; }
+  .delete-name { padding: .15em .45em; border-radius: .3rem; background: #fff0eb; color: #852d25; font-family: ui-monospace, monospace; font-size: 1.12em; overflow-wrap: anywhere; }
+  .dialog-actions { display: flex; justify-content: end; gap: .6rem; }
   .sidebar button { width: 100%; border: 0; background: transparent; color: #c0d5c8; text-align: left; }
   .sidebar button:hover, .sidebar button.active { background: #29493b; color: #edf8ed; }
   .signout { margin-top: auto; }
@@ -410,19 +512,15 @@
   .page-title, .panel-heading, .form-footer, .network-line { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
   .page-title { margin-bottom: 1.7rem; }
   .page-title p { margin-top: .52rem; }
-  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; margin-bottom: 1.15rem; }
-  .metrics div, .panel { overflow: hidden; border: 1px solid #d8e4da; border-radius: .85rem; background: white; }
-  .metrics div { padding: .9rem 1.15rem; }
-  .metrics strong { display: block; margin-top: .15rem; font-size: 1.7rem; font-variant-numeric: tabular-nums; }
+  .panel { overflow: hidden; border: 1px solid #d8e4da; border-radius: .85rem; background: white; }
   .panel { margin-bottom: 1rem; scroll-margin: 1rem; }
   .panel-heading { padding: .95rem 1.2rem; border-bottom: 1px solid #e5ece5; }
   .create-form { padding: 1.15rem 1.2rem; }
   .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem 1rem; }
   label { display: grid; gap: .4rem; font-size: .86rem; font-weight: 650; }
-  input, select, button, .button { min-height: 2.55rem; border: 1px solid #ccdacf; border-radius: .45rem; padding: .45rem .7rem; background: #fff; color: inherit; font: inherit; }
+  input, select, button { min-height: 2.55rem; border: 1px solid #ccdacf; border-radius: .45rem; padding: .45rem .7rem; background: #fff; color: inherit; font: inherit; }
   input, select { width: 100%; min-width: 0; }
-  button, .button { cursor: pointer; font-size: .85rem; font-weight: 680; white-space: nowrap; }
-  .button { display: inline-flex; align-items: center; text-decoration: none; }
+  button { cursor: pointer; font-size: .85rem; font-weight: 680; white-space: nowrap; }
   .primary { border-color: #20513c; background: #20513c; color: #f3fbf4; }
   .primary:hover { background: #153b2d; }
   .secondary:hover { background: #eff6ef; }
@@ -457,8 +555,8 @@
     .auth-form { align-items: start; padding-top: 2.2rem; }
     .sidebar { position: static; height: auto; flex-flow: row wrap; align-items: center; gap: .65rem; padding: .85rem; }
     nav { order: 3; grid-template-columns: 1fr 1fr; width: 100%; }
+    .nav-group { grid-column: 1 / -1; }
     .sidebar .signout { width: auto; margin: 0 0 0 auto; }
-    .metrics div { padding: .65rem; }
   }
   @media (max-width: 420px) {
     .form-grid { grid-template-columns: 1fr; }

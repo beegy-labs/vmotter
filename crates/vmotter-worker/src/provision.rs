@@ -400,6 +400,81 @@ pub fn power(name: &str, storage: &Path, action: PowerAction) -> Result<Instance
     instance_info(reserved.id)
 }
 
+/// Delete only a guest with the exact recorded VMOtter reservation.
+pub fn delete(name: &str, storage: &Path, expected_id: Uuid) -> Result<()> {
+    validate_name(name)?;
+    let storage = storage.canonicalize()?;
+    let directory = storage.join(domain_name(&storage, name)?);
+    let retired = storage.join(format!(".deleted-{expected_id}"));
+    ensure!(
+        !directory.is_symlink() && !retired.is_symlink(),
+        "instance paths must not be symlinks"
+    );
+
+    let lock = match OpenOptions::new()
+        .write(true)
+        .open(directory.join("provision.lock"))
+    {
+        Ok(lock) => lock,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && !directory.try_exists()? =>
+        {
+            ensure!(
+                !virsh(&["list", "--all", "--uuid"])?
+                    .split_whitespace()
+                    .any(|uuid| uuid == expected_id.to_string()),
+                "refusing to delete a domain without its reservation"
+            );
+            return remove_retired(&retired);
+        }
+        Err(error) => return Err(error).context("find the managed instance lock"),
+    };
+    lock.lock().context("lock the instance directory")?;
+    if !directory.try_exists()? {
+        return remove_retired(&retired);
+    }
+    let reserved: Reservation =
+        serde_json::from_slice(&fs::read(directory.join("instance.json"))?)?;
+    ensure!(
+        reserved.id == expected_id,
+        "instance UUID no longer matches its reservation"
+    );
+
+    if let Some(instance) = instances()?
+        .into_iter()
+        .find(|instance| instance.id == expected_id)
+    {
+        ensure!(
+            directory
+                .file_name()
+                .is_some_and(|name| name == instance.name.as_str()),
+            "libvirt name no longer matches the VM reservation"
+        );
+        let id = expected_id.to_string();
+        if instance.state != "shut off" {
+            virsh(&["destroy", &id]).context("stop the guest before deleting it")?;
+        }
+        virsh(&["undefine", &id, "--nvram"]).context("remove the managed VM definition")?;
+    }
+
+    // Keep the reservation until the domain is gone. Renaming makes cleanup
+    // retryable even if removing disk files fails partway through.
+    ensure!(
+        !retired.try_exists()?,
+        "the VM already has a pending storage cleanup"
+    );
+    fs::rename(&directory, &retired).context("retire the managed VM disks")?;
+    remove_retired(&retired)
+}
+
+fn remove_retired(retired: &Path) -> Result<()> {
+    match fs::remove_dir_all(retired) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("remove the retired VM storage"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -18,6 +18,8 @@ pub struct Job {
     pub(crate) automatic: bool,
     pub(crate) lan: bool,
     pub(crate) dns_alias: Option<String>,
+    pub(crate) deletion_state: Option<String>,
+    deletion_error: Option<String>,
     #[serde(flatten)]
     pub(crate) size: VmSize,
     error: Option<String>,
@@ -36,6 +38,8 @@ impl From<Row> for Job {
             automatic: row.get("automatic"),
             lan: row.get("lan"),
             dns_alias: row.get("dns_alias"),
+            deletion_state: row.get("deletion_state"),
+            deletion_error: row.get("deletion_error"),
             size: VmSize {
                 vcpus: row.get::<_, i32>("vcpus") as u32,
                 memory_mib: row.get::<_, i32>("memory_mib") as u32,
@@ -75,13 +79,14 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/002_job_result.sql"))?;
     transaction.batch_execute(include_str!("../migrations/003_job_placement.sql"))?;
     transaction.batch_execute(include_str!("../migrations/004_edge_policy.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/005_instance_deletion.sql"))?;
     transaction.commit()?;
     Ok(())
 }
 
 pub fn list() -> Result<Vec<Job>> {
     let rows = connect()?.query(
-        "SELECT id, request_id, host, name, image, status, result, vcpus, memory_mib, automatic, error, lan, dns_alias
+        "SELECT *
          FROM vmotter.jobs ORDER BY created_at DESC, id DESC LIMIT 50",
         &[],
     )?;
@@ -135,7 +140,7 @@ pub(crate) fn queue_sized(
         ],
     )?;
     let job = Job::from(transaction.query_one(
-        "SELECT id, request_id, host, name, image, status, result, vcpus, memory_mib, automatic, error, lan, dns_alias FROM vmotter.jobs WHERE request_id = $1",
+        "SELECT * FROM vmotter.jobs WHERE request_id = $1",
         &[&request_id],
     )?);
     ensure!(
@@ -152,10 +157,9 @@ pub(crate) fn queue_sized(
 }
 
 pub(crate) fn get(id: Uuid) -> Result<Option<Job>> {
-    Ok(connect()?.query_opt(
-        "SELECT id, request_id, host, name, image, status, result, vcpus, memory_mib, automatic, error, lan, dns_alias FROM vmotter.jobs WHERE id = $1",
-        &[&id],
-    )?.map(Job::from))
+    Ok(connect()?
+        .query_opt("SELECT * FROM vmotter.jobs WHERE id = $1", &[&id])?
+        .map(Job::from))
 }
 
 /// Keep the database-session lock through dispatch. Restarting the controller releases it.
@@ -176,7 +180,7 @@ pub(crate) fn dispatch(
     let Some(mut job) = client
         .query_opt(
             "UPDATE vmotter.jobs SET status = 'running', error = NULL WHERE id = $1 AND status <> 'succeeded'
-         RETURNING id, request_id, host, name, image, status, result, vcpus, memory_mib, automatic, error, lan, dns_alias",
+         RETURNING *",
             &[&id],
         )?
         .map(Job::from)
@@ -210,7 +214,7 @@ pub(crate) fn assign_worker(client: &mut Client, job: &mut Job, worker: String) 
 pub(crate) fn next_queued() -> Result<Option<Job>> {
     Ok(connect()?
         .query_opt(
-            "SELECT id, request_id, host, name, image, status, result, vcpus, memory_mib, automatic, error, lan, dns_alias
+            "SELECT *
          FROM vmotter.jobs WHERE status = 'queued' ORDER BY created_at, id LIMIT 1",
             &[],
         )?
@@ -238,16 +242,106 @@ pub(crate) fn retry(id: Uuid) -> Result<Option<Job>> {
 
 pub(crate) fn set_dns_alias(id: Uuid, alias: Option<String>) -> Result<bool> {
     let updated = connect()?.execute(
-        "UPDATE vmotter.jobs SET dns_alias = $2 WHERE id = $1 AND status = 'succeeded' AND result ? 'private_mac'",
+        "UPDATE vmotter.jobs SET dns_alias = $2 WHERE id = $1 AND status = 'succeeded' AND deletion_state IS NULL AND result ? 'private_mac'",
         &[&id, &alias],
     )?;
     Ok(updated == 1)
 }
 
+pub(crate) fn list_instances() -> Result<Vec<Job>> {
+    Ok(connect()?
+        .query(
+            "SELECT * FROM vmotter.jobs WHERE status = 'succeeded' AND result ? 'id'
+         AND deletion_state IS DISTINCT FROM 'deleted' ORDER BY created_at DESC, id DESC",
+            &[],
+        )?
+        .into_iter()
+        .map(Job::from)
+        .collect())
+}
+
+pub(crate) fn request_deletion(id: Uuid) -> Result<bool> {
+    let mut client = connect()?;
+    let mut tx = client.transaction()?;
+    // Edge policy and deletion always acquire locks in this order.
+    tx.query_one(
+        "SELECT id FROM vmotter.edge_policy WHERE id FOR UPDATE",
+        &[],
+    )?;
+    let Some(row) = tx.query_opt(
+        "SELECT result->>'id', deletion_state FROM vmotter.jobs
+         WHERE id = $1 AND status = 'succeeded' AND result ? 'id' FOR UPDATE",
+        &[&id],
+    )?
+    else {
+        return Ok(false);
+    };
+    let state: Option<String> = row.get(1);
+    if matches!(state.as_deref(), Some("queued" | "running" | "deleted")) {
+        return Ok(true);
+    }
+    let vm = Uuid::parse_str(row.get::<_, &str>(0))?;
+    let generation = crate::edge::retire_instance(&mut tx, vm)?;
+    tx.execute(
+        "UPDATE vmotter.jobs SET deletion_state = 'queued', deletion_error = NULL,
+         deletion_edge_generation = $2 WHERE id = $1",
+        &[&id, &generation],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+pub(crate) fn next_deletion() -> Result<Option<Uuid>> {
+    Ok(connect()?.query_opt(
+        "SELECT jobs.id FROM vmotter.jobs jobs CROSS JOIN vmotter.edge_policy edge
+         WHERE jobs.deletion_state IN ('queued', 'running')
+         AND (jobs.deletion_edge_generation IS NULL
+           OR (edge.generation >= jobs.deletion_edge_generation AND edge.status->>'applied' = 'true'))
+         ORDER BY jobs.created_at, jobs.id LIMIT 1", &[],
+    )?.map(|row| row.get(0)))
+}
+
+pub(crate) fn dispatch_deletion(id: Uuid, execute: impl FnOnce(&Job) -> Result<()>) -> Result<()> {
+    let mut client = connect()?;
+    let locked: bool = client
+        .query_one(
+            "SELECT pg_try_advisory_lock(hashtextextended($1, 45170))",
+            &[&id.to_string()],
+        )?
+        .get(0);
+    if !locked {
+        return Ok(());
+    }
+    let Some(row) = client.query_opt(
+        "UPDATE vmotter.jobs SET deletion_state = 'running' WHERE id = $1
+         AND deletion_state IN ('queued', 'running') RETURNING *",
+        &[&id],
+    )?
+    else {
+        return Ok(());
+    };
+    let (state, error) = match execute(&Job::from(row)) {
+        Ok(()) => ("deleted", None),
+        Err(error) => {
+            eprintln!("VMOtter deletion {id}: {error:#}");
+            (
+                "failed",
+                Some(error.to_string().chars().take(320).collect::<String>()),
+            )
+        }
+    };
+    client.execute(
+        "UPDATE vmotter.jobs SET deletion_state = $2, deletion_error = $3,
+         dns_alias = CASE WHEN $2 = 'deleted' THEN NULL ELSE dns_alias END WHERE id = $1",
+        &[&id, &state, &error],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn created_instances() -> Result<Vec<serde_json::Value>> {
     Ok(connect()?
         .query(
-            "SELECT result || jsonb_build_object('dns_alias', dns_alias) FROM vmotter.jobs WHERE status = 'succeeded' AND result IS NOT NULL",
+            "SELECT result || jsonb_build_object('dns_alias', dns_alias) FROM vmotter.jobs WHERE status = 'succeeded' AND deletion_state IS NULL AND result IS NOT NULL",
             &[],
         )?
         .into_iter()

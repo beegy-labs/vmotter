@@ -44,8 +44,8 @@ can live in a shared crate when both sides have a working protocol.
   write operations to instances registered with VMOtter.
 - Start with 2 vCPUs, 4 GiB of RAM, a 24 GiB root disk, and a thin 100 GiB
   data disk. Support offline CPU and RAM changes with an instance on its
-  existing host and disk. Treat removal of the data disk as a separate
-  operation from removal of a VM.
+  existing host and disk. Deleting a VM removes its managed disks after explicit confirmation and
+  keeps the provisioning record in the task history.
 - Record the requested state, VM UUID, host, disk paths, and operation
   outcomes. Preserve the UUID on retry, including after a controller
   restart. Verify the resulting libvirt state before reporting success.
@@ -120,7 +120,8 @@ add and remove edge routes without changing unrelated host forwarding rules.
   Tauri app. CLI commands share the same validation and state model.
   The installed app is a management client and requests changes over
   the authenticated API.
-- Start with host capacity, a VM list, VM details, and job history. Add
+- Separate the instances, launch, tasks and access rules views. Show host
+  capacity in the launch view. Add
   create, start, stop, and reboot through the same VM operations as the
   CLI. Show the current internal address and its DNS name when known.
 - Run the API and serve the static dashboard in one process. Operators
