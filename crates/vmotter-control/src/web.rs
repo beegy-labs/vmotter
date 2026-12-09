@@ -7,9 +7,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{Path, Request, State},
+    http::{HeaderMap, StatusCode, header, uri::Authority},
     middleware::from_fn_with_state,
+    response::IntoResponse,
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpListener, process::Command, runtime, sync::Semaphore, task, time::timeout};
+use tower::ServiceExt;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 use vmotter_worker::{
@@ -60,6 +62,28 @@ struct Config {
     dns: Option<DnsConfig>,
     #[serde(default)]
     cloudflare_zone: Option<String>,
+    #[serde(default)]
+    dashboard_hosts: Option<DashboardHosts>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DashboardHosts {
+    console: String,
+    admin: String,
+}
+
+impl DashboardHosts {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.console != self.admin
+                && [&self.console, &self.admin].into_iter().all(|host| {
+                    host.contains('.') && vmotter_edge::valid_hostname(host) && host != "127.0.0.1"
+                }),
+            "configure different DNS names for the console and admin dashboard"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -102,13 +126,23 @@ struct DomainSettings {
     cloudflare_zone: Option<String>,
     cloudflare_enabled: bool,
     http_port: u16,
+    private_load_balancers: bool,
+}
+
+fn private_balancer_suffix(config: &Config) -> Option<&str> {
+    config
+        .dns
+        .as_ref()
+        .filter(|dns| dns.load_balancer_address.is_some())
+        .map(|dns| dns.suffix.as_str())
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DomainDefaults {
     cloudflare_enabled: bool,
-    http_port: u16,
+    #[serde(default)]
+    http_port: Option<u16>,
 }
 
 type ApiError = (StatusCode, &'static str);
@@ -170,6 +204,9 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
     }
     if let Some(dns) = &config.dns {
         dns.validate()?;
+    }
+    if let Some(hosts) = &config.dashboard_hosts {
+        hosts.validate()?;
     }
     if let Some(zone) = &config.cloudflare_zone {
         ensure!(
@@ -238,23 +275,23 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                     }
                 });
             }
-            let api = Router::new()
+            let shared = Router::new()
+                .route("/workers", get(workers))
+                .route("/workers/capacity", get(worker_capacities))
+                .route("/settings/domains", get(domain_settings));
+            let management = Router::new()
                 .route(
                     "/account/password",
                     axum::routing::put(auth::change_password).with_state(auth.clone()),
                 )
-                .route("/workers", get(workers))
-                .route("/workers/capacity", get(worker_capacities))
                 .route(
                     "/workers/{name}/cpu-allocation",
                     axum::routing::put(set_cpu_allocation),
                 )
+                .route("/settings/domains", axum::routing::put(save_domain_settings));
+            let workloads = Router::new()
                 .route("/jobs", get(list_jobs).post(create_job))
                 .route("/instances", get(list_instances))
-                .route(
-                    "/settings/domains",
-                    get(domain_settings).put(save_domain_settings),
-                )
                 .route("/instances/{id}", axum::routing::delete(delete_instance))
                 .route("/edge", get(edge_state).put(save_edge_policy))
                 .route(
@@ -262,17 +299,55 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                     axum::routing::put(save_load_balancer).delete(delete_load_balancer),
                 )
                 .route("/jobs/{id}/run", post(retry_job))
-                .route("/jobs/{id}/dns", axum::routing::put(set_dns_alias))
-                .layer(from_fn_with_state(auth.clone(), auth::authenticate))
-                .with_state(app.clone());
-            let router = Router::new()
-                .nest("/api", api)
+                .route("/jobs/{id}/dns", axum::routing::put(set_dns_alias));
+            let edge_routes = Router::new()
                 .route("/edge/policy", get(edge_policy).with_state(app.clone()))
-                .route("/edge/status", post(edge_report).with_state(app))
+                .route("/edge/status", post(edge_report).with_state(app.clone()));
+            let dashboard_routes = Router::new()
                 .route("/api/login", post(auth::login).with_state(auth.clone()))
-                .route("/api/logout", post(auth::logout).with_state(auth))
+                .route("/api/logout", post(auth::logout).with_state(auth.clone()))
                 .fallback_service(ServeDir::new(dashboard));
-            eprintln!("VMOtter Admin listening on {bind}");
+            let hosts = app.config.dashboard_hosts.clone();
+            let build_dashboard = |api: Router<App>, surface: &'static str| {
+                let settings = serde_json::json!({
+                    "surface": surface,
+                    "console_url": hosts.as_ref().map(|hosts| format!("https://{}/", hosts.console)),
+                    "admin_url": hosts.as_ref().map(|hosts| format!("https://{}/", hosts.admin)),
+                });
+                dashboard_routes.clone()
+                    .nest("/api", shared.clone().merge(api)
+                        .layer(from_fn_with_state(auth.clone(), auth::authenticate))
+                        .fallback(|| async { StatusCode::NOT_FOUND })
+                        .with_state(app.clone()))
+                    .route("/ui/config", get(move || async move {
+                        ([(header::CACHE_CONTROL, "no-store")], Json(settings))
+                    }))
+            };
+            let combined = build_dashboard(management.clone().merge(workloads.clone()), "combined").merge(edge_routes.clone());
+            let router = if let Some(hosts) = hosts.clone() {
+                let admin = build_dashboard(management, "admin").merge(edge_routes);
+                let console = build_dashboard(workloads, "console");
+                Router::new().fallback(move |request: Request| {
+                    let route = request.headers().get(header::HOST)
+                        .and_then(|host| host.to_str().ok())
+                        .and_then(|host| host.parse::<Authority>().ok())
+                        .and_then(|host| match host.host() {
+                            hostname if hostname == hosts.admin => Some(admin.clone()),
+                            hostname if hostname == hosts.console => Some(console.clone()),
+                            "localhost" | "127.0.0.1" | "[::1]" => Some(combined.clone()),
+                            _ => None,
+                        });
+                    async move {
+                        match route {
+                            Some(router) => router.oneshot(request).await.expect("router service is infallible"),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                })
+            } else {
+                combined
+            };
+            eprintln!("VMOtter listening on {bind}");
             axum::serve(TcpListener::bind(bind).await?, router).await?;
             Ok(())
         })
@@ -318,13 +393,19 @@ struct LoadBalancerRequest {
     targets: Vec<edge::BalancerTarget>,
     #[serde(default)]
     create_only: bool,
+    #[serde(default = "edge::enabled")]
+    public: bool,
 }
 
 fn load_balancer_hostname(config: &Config, name: &str) -> Result<String, ApiError> {
-    let zone = config.cloudflare_zone.as_deref().ok_or((
-        StatusCode::CONFLICT,
-        "Configure a Cloudflare zone before adding a load balancer.",
-    ))?;
+    let zone = config
+        .cloudflare_zone
+        .as_deref()
+        .or_else(|| private_balancer_suffix(config))
+        .ok_or((
+            StatusCode::CONFLICT,
+            "Configure a load balancer domain in the infrastructure dashboard.",
+        ))?;
     let hostname = format!("lb-{name}.{zone}");
     if name.len() > 41 || name.contains('.') || !vmotter_edge::valid_hostname(name) {
         return Err((StatusCode::BAD_REQUEST, "Enter a valid load balancer name."));
@@ -338,6 +419,14 @@ async fn save_load_balancer(
     Json(input): Json<LoadBalancerRequest>,
 ) -> Result<StatusCode, ApiError> {
     let hostname = load_balancer_hostname(&app.config, &name)?;
+    let private_enabled = private_balancer_suffix(&app.config).is_some();
+    if (input.public && app.config.cloudflare_zone.is_none()) || (!input.public && !private_enabled)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "The selected load balancer network is unavailable.",
+        ));
+    }
     if input.targets.is_empty() || !edge::valid_balancer_targets(&input.targets) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -345,7 +434,13 @@ async fn save_load_balancer(
         ));
     }
     task::spawn_blocking(move || {
-        edge::save_load_balancer(hostname, input.targets, input.create_only)
+        edge::save_load_balancer(
+            hostname,
+            input.targets,
+            input.create_only,
+            input.public,
+            private_enabled,
+        )
     })
     .await
     .map_err(internal)?
@@ -393,7 +488,7 @@ async fn edge_policy(
             .unwrap_or_default();
         Ok(vmotter_edge::Snapshot {
             generation,
-            policy: desired.resolve(&addresses),
+            policy: desired.resolve(&addresses, private_balancer_suffix(&app.config)),
         })
     })
     .await
@@ -439,6 +534,7 @@ async fn domain_settings(State(app): State<App>) -> Result<Json<DomainSettings>,
         cloudflare_zone: app.config.cloudflare_zone.clone(),
         cloudflare_enabled: enabled && app.config.cloudflare_zone.is_some(),
         http_port,
+        private_load_balancers: private_balancer_suffix(&app.config).is_some(),
     }))
 }
 
@@ -452,7 +548,7 @@ async fn save_domain_settings(
             "Set up a Cloudflare tunnel and zone first.",
         ));
     }
-    if input.http_port == 0 {
+    if input.http_port == Some(0) {
         return Err((
             StatusCode::BAD_REQUEST,
             "Enter an HTTP port between 1 and 65535.",
@@ -688,6 +784,14 @@ async fn set_dns_alias(
             "Enter a single lowercase DNS label.",
         ));
     }
+    if private_balancer_suffix(&app.config).is_some()
+        && alias.as_deref().is_some_and(|name| name.starts_with("lb-"))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "The lb- prefix is reserved for private load balancers.",
+        ));
+    }
     let changed = task::spawn_blocking(move || jobs::set_dns_alias(id, alias))
         .await
         .map_err(internal)?
@@ -717,6 +821,12 @@ async fn create_job(
     Json(input): Json<CreateRequest>,
 ) -> Result<Json<Job>, ApiError> {
     let private_dns = app.config.dns.is_some();
+    if private_balancer_suffix(&app.config).is_some() && input.name.starts_with("lb-") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "The lb- prefix is reserved for private load balancers.",
+        ));
+    }
     let supports = |worker: &Worker| {
         worker.images.contains_key(&input.image)
             && (!private_dns || worker.network.is_some())

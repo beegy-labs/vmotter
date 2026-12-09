@@ -42,6 +42,12 @@ target/debug/vmotter serve --config /path/to/controller.json
 Open `http://127.0.0.1:8088` on the management node or via an SSH
 tunnel. Pick an image and size to create a VM. VMOtter selects the worker.
 
+For separate HTTPS dashboards, set `dashboard_hosts.console` and
+`dashboard_hosts.admin` in the controller config. Send each hostname to
+the controller with its own verified Host header. The instance console
+serves VM and load balancer actions. The infrastructure dashboard serves
+node, domain, and administrator settings.
+
 Set a new worker's initial vCPU allocation with `cpu_allocation_percent` in
 its registration config, or change it under **Nodes** after registration.
 The default is 100%. VMOtter reserves one logical CPU on workers with more

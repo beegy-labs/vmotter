@@ -27,6 +27,14 @@ pub struct Policy {
 pub struct HttpLoadBalancer {
     pub hostname: String,
     pub targets: Vec<SocketAddrV4>,
+    #[serde(default = "enabled")]
+    pub public: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_hostname: Option<String>,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -48,6 +56,8 @@ pub struct TcpRoute {
 pub struct Config {
     controller: String,
     listen: SocketAddrV4,
+    #[serde(default)]
+    private_listener: Option<PrivateListener>,
     guest_subnet: Ipv4Addr,
     guest_prefix: u8,
     public_interface: String,
@@ -55,6 +65,13 @@ pub struct Config {
     public_addresses: BTreeSet<Ipv4Addr>,
     hostname_suffix: String,
     nginx_config: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateListener {
+    listen: SocketAddrV4,
+    suffix: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -116,6 +133,16 @@ impl Config {
             self.guest_subnet.is_private() && (16..=30).contains(&self.guest_prefix),
             "use a private IPv4 guest subnet between /16 and /30"
         );
+        if let Some(listener) = &self.private_listener {
+            ensure!(
+                (listener.listen.ip().is_loopback() || self.allows_guest(listener.listen))
+                    && listener.listen != self.listen
+                    && listener.listen.port() > 1023
+                    && valid_hostname(&listener.suffix)
+                    && listener.suffix.contains('.'),
+                "use a separate loopback or VXLAN listener and DNS suffix for private load balancers"
+            );
+        }
         ensure!(
             Self::valid_interface(&self.public_interface)
                 && Self::valid_interface(&self.guest_interface)
@@ -157,6 +184,7 @@ impl Policy {
             "too many edge routes"
         );
         let mut hostnames = BTreeSet::new();
+        let mut private_hostnames = BTreeSet::new();
         for http in &self.http {
             ensure!(
                 config.allows_hostname(&http.hostname)
@@ -171,6 +199,14 @@ impl Policy {
             ensure!(
                 config.allows_hostname(&pool.hostname)
                     && hostnames.insert(&pool.hostname)
+                    && (pool.public || pool.private_hostname.is_some())
+                    && pool.private_hostname.as_ref().is_none_or(|hostname| {
+                        config.private_listener.as_ref().is_some_and(|listener| {
+                            valid_hostname(hostname)
+                                && hostname.ends_with(&format!(".{}", listener.suffix))
+                                && private_hostnames.insert(hostname)
+                        })
+                    })
                     && pool.targets.len() <= MAX_BALANCER_TARGETS
                     && pool
                         .targets
@@ -199,6 +235,12 @@ impl Policy {
             "user www-data;\npid /run/vmotter-edge-nginx.pid;\nevents {{ worker_connections 256; }}\nhttp {{\n  server {{ listen {} default_server; return 404; }}\n",
             config.listen
         );
+        if let Some(listener) = &config.private_listener {
+            result.push_str(&format!(
+                "  server {{ listen {} default_server; return 404; }}\n",
+                listener.listen
+            ));
+        }
         for route in &self.http {
             result.push_str(&format!(
                 "  server {{ listen {}; server_name {}; location / {{ proxy_set_header Host $host; proxy_pass http://{}; }} }}\n",
@@ -206,26 +248,45 @@ impl Policy {
             ));
         }
         for (index, pool) in self.load_balancers.iter().enumerate() {
-            if pool.targets.is_empty() {
-                result.push_str(&format!(
-                    "  server {{ listen {}; server_name {}; return 503; }}\n",
-                    config.listen, pool.hostname
-                ));
-                continue;
-            }
             let upstream = format!("vmotter_pool_{index}");
-            result.push_str(&format!(
-                "  upstream {upstream} {{\n    zone {upstream} 64k;\n"
-            ));
-            for target in &pool.targets {
+            if !pool.targets.is_empty() {
                 result.push_str(&format!(
-                    "    server {target} max_fails=1 fail_timeout=10s;\n"
+                    "  upstream {upstream} {{\n    zone {upstream} 64k;\n"
                 ));
+                for target in &pool.targets {
+                    result.push_str(&format!(
+                        "    server {target} max_fails=1 fail_timeout=10s;\n"
+                    ));
+                }
+                result.push_str("  }\n");
             }
-            result.push_str(&format!(
-                "  }}\n  server {{ listen {}; server_name {}; location / {{ proxy_set_header Host $host; proxy_connect_timeout 2s; proxy_next_upstream error timeout http_502 http_503 http_504; proxy_pass http://{upstream}; }} }}\n",
-                config.listen, pool.hostname
-            ));
+            let private = config
+                .private_listener
+                .as_ref()
+                .zip(pool.private_hostname.as_deref())
+                .map(|(listener, hostname)| (listener.listen, hostname, true));
+            let public = pool
+                .public
+                .then_some((config.listen, pool.hostname.as_str(), false));
+            for (listen, hostname, private) in public.into_iter().chain(private) {
+                let access = if private && !listen.ip().is_loopback() {
+                    format!(
+                        "allow {}/{}; deny all; ",
+                        config.guest_subnet, config.guest_prefix
+                    )
+                } else {
+                    String::new()
+                };
+                if pool.targets.is_empty() {
+                    result.push_str(&format!(
+                        "  server {{ listen {listen}; server_name {hostname}; return 503; }}\n"
+                    ));
+                } else {
+                    result.push_str(&format!(
+                        "  server {{ listen {listen}; server_name {hostname}; location / {{ {access}proxy_set_header Host $host; proxy_connect_timeout 2s; proxy_next_upstream error timeout http_502 http_503 http_504; proxy_pass http://{upstream}; }} }}\n"
+                    ));
+                }
+            }
         }
         result.push_str("}\n");
         result
@@ -419,6 +480,7 @@ mod tests {
         Config {
             controller: "https://console.example.net".into(),
             listen: "127.0.0.1:8087".parse().unwrap(),
+            private_listener: None,
             guest_subnet: "10.72.0.0".parse().unwrap(),
             guest_prefix: 24,
             public_interface: "eth0".into(),
@@ -471,6 +533,8 @@ mod tests {
             load_balancers: vec![
                 HttpLoadBalancer {
                     hostname: "lb-web.example.net".into(),
+                    public: true,
+                    private_hostname: None,
                     targets: vec![
                         "10.72.0.14:8080".parse().unwrap(),
                         "10.72.0.15:8081".parse().unwrap(),
@@ -478,6 +542,8 @@ mod tests {
                 },
                 HttpLoadBalancer {
                     hostname: "lb-empty.example.net".into(),
+                    public: true,
+                    private_hostname: None,
                     targets: Vec::new(),
                 },
             ],
@@ -491,5 +557,34 @@ mod tests {
         assert!(nginx.contains("server_name lb-empty.example.net; return 503;"));
         policy.load_balancers[0].targets[1] = "10.73.0.15:8081".parse().unwrap();
         assert!(policy.validate(&config).is_err());
+    }
+
+    #[test]
+    fn private_load_balancers_use_only_the_private_listener() {
+        let mut config = config();
+        config.private_listener = Some(PrivateListener {
+            listen: "127.0.0.1:8086".parse().unwrap(),
+            suffix: "private.example.net".into(),
+        });
+        let mut policy = Policy {
+            load_balancers: vec![HttpLoadBalancer {
+                hostname: "lb-web.example.net".into(),
+                private_hostname: Some("lb-web.private.example.net".into()),
+                public: false,
+                targets: vec!["10.72.0.14:8080".parse().unwrap()],
+            }],
+            ..Policy::default()
+        };
+        policy.validate(&config).unwrap();
+        let nginx = policy.nginx(&config);
+        assert!(nginx.contains("listen 127.0.0.1:8086; server_name lb-web.private.example.net;"));
+        assert!(!nginx.contains("server_name lb-web.example.net;"));
+        policy.load_balancers[0].public = true;
+        let nginx = policy.nginx(&config);
+        assert!(nginx.contains("listen 127.0.0.1:8087; server_name lb-web.example.net;"));
+        assert_eq!(
+            nginx.matches("proxy_pass http://vmotter_pool_0;").count(),
+            2
+        );
     }
 }

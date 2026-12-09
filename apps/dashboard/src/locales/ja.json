@@ -94,7 +94,6 @@
   "Private DNS": "プライベート DNS",
   "Unconfigured": "未設定",
   "Assign Cloudflare hostnames under {zone}": "{zone} 配下に Cloudflare ホスト名を割り当てる",
-  "Default VM HTTP port": "VM の既定 HTTP ポート",
   "Set up a Cloudflare tunnel and its zone on the controller to enable public hostnames.": "公開ホスト名を有効にするには、コントローラーに Cloudflare Tunnel とゾーンを設定してください。",
   "Administrator account": "管理者アカウント",
   "Change password": "パスワード変更",
@@ -165,7 +164,6 @@
   "Load balancers": "ロードバランサー",
   "Distribute HTTPS traffic across multiple VMs.": "HTTPS トラフィックを複数の VM に分散します。",
   "Create load balancer": "ロードバランサーを作成",
-  "Configure a Cloudflare zone before adding a load balancer.": "ロードバランサーを追加する前に Cloudflare ゾーンを設定してください。",
   "Edit load balancer": "ロードバランサーを編集",
   "New load balancer": "新しいロードバランサー",
   "Load balancer name": "ロードバランサー名",
@@ -178,5 +176,16 @@
   "Remove the load balancer {name}?": "ロードバランサー {name} を削除しますか？",
   "Enter a valid load balancer name.": "有効なロードバランサー名を入力してください。",
   "Choose 1 to 16 different VMs and enter a valid port for each.": "異なる VM を 1～16 台選び、それぞれに有効なポートを入力してください。",
-  "Could not save the load balancer. Check its name and targets.": "ロードバランサーを保存できませんでした。名前と宛先を確認してください。"
+  "Could not save the load balancer. Check its name and targets.": "ロードバランサーを保存できませんでした。名前と宛先を確認してください。",
+  "VMOtter Console": "VMOtter インスタンスコンソール",
+  "Console sign-in": "インスタンスコンソールにログイン",
+  "Sign in to manage infrastructure.": "ログインしてインフラを管理します。",
+  "Infrastructure admin": "インフラ管理コンソール",
+  "Instance console": "インスタンスコンソール",
+  "Infrastructure": "インフラ管理",
+  "Configure a load balancer domain in the infrastructure dashboard.": "インフラ管理コンソールでロードバランサーのドメインを設定してください。",
+  "Private HTTP": "プライベート HTTP",
+  "Enable public HTTPS": "公開 HTTPS を有効にする",
+  "The selected load balancer network is unavailable.": "選択したロードバランサーのネットワークを利用できません。",
+  "The lb- prefix is reserved for private load balancers.": "lb- はプライベートロードバランサーに予約されています。"
 }

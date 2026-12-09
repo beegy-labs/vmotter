@@ -39,7 +39,7 @@ wildcard DNS record to a Cloudflare Tunnel that forwards to the Edge Agent
 HTTP listener. Use the same zone as the agent's `hostname_suffix`. Keep
 the site and administrative console on explicit DNS records.
 
-Enable Cloudflare hostname assignment under **Networking → Domains**.
+Enable Cloudflare hostname assignment under **Infrastructure → Domains**.
 The launch form then assigns `vm-<name>.<zone>` alongside the private name.
 Choose **Publish a web service on HTTPS** at launch and enter the guest's
 HTTP port to install the route. The forwarding target follows the active
@@ -48,11 +48,20 @@ an active route return HTTP 404 from the shared edge.
 
 ## Load balance a web service
 
-Under **Networking → Load balancers**, create a name and select VMs with
-their HTTP ports. The same Cloudflare tunnel serves `lb-<name>.<zone>`.
-The Edge Agent generates an Nginx upstream and distributes requests
+In the instance console, create a load balancer under **Networking → Load
+balancers** and select VMs with their HTTP ports. When private ingress is
+configured, the controller publishes `lb-<name>.private.<suffix>` on the
+overlay resolver. Enable **Public HTTPS** to serve the same targets through
+the Cloudflare tunnel at `lb-<name>.<zone>`.
+
+The Edge Agent generates one Nginx upstream for both listeners and distributes requests
 round-robin. Connection errors, timeouts, and gateway errors temporarily
 exclude a target. Each backend uses its current private DHCP address.
+
+Set `dns.load_balancer_address` to the HTTP ingress address on the
+overlay. Configure the Edge Agent's `private_listener` on a separate
+loopback or VXLAN port. When using an overlay gateway, proxy its HTTP
+listener to the agent's private endpoint.
 
 Deleting a VM removes it from the load balancer. If none of its targets has
 a private DHCP address, the load balancer returns HTTP 503. The edge ingress

@@ -101,10 +101,10 @@ pub(crate) fn domain_settings() -> Result<(bool, u16)> {
     Ok((row.get(0), row.get::<_, i32>(1) as u16))
 }
 
-pub(crate) fn save_domain_settings(enabled: bool, port: u16) -> Result<()> {
+pub(crate) fn save_domain_settings(enabled: bool, port: Option<u16>) -> Result<()> {
     connect()?.execute(
-        "UPDATE vmotter.domain_settings SET cloudflare_enabled = $1, http_port = $2 WHERE id",
-        &[&enabled, &i32::from(port)],
+        "UPDATE vmotter.domain_settings SET cloudflare_enabled = $1, http_port = COALESCE($2, http_port) WHERE id",
+        &[&enabled, &port.map(i32::from)],
     )?;
     Ok(())
 }

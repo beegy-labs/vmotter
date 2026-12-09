@@ -4,13 +4,16 @@
   import otter from './assets/otter.png';
 
   let locale = $state(initialLocale());
+  let ui = $state(null);
+  let computing = $derived(ui?.surface !== 'admin');
+  let management = $derived(ui?.surface !== 'console');
   let t = $derived.by(() => {
     const current = locale;
     return (message, values) => translate(current, message, values);
   });
   $effect(() => {
     document.documentElement.lang = locale;
-    document.title = t('VMOtter Admin');
+    document.title = t(ui?.surface === 'console' ? 'VMOtter Console' : 'VMOtter Admin');
     rememberLocale(locale);
   });
 
@@ -39,7 +42,6 @@
   let balancer = $state(null);
   let domainSettings = $state(null);
   let cloudflareEnabled = $state(false);
-  let defaultHttpPort = $state(80);
   let publishHttp = $state(false);
   let publicHttpPort = $state(80);
   let routeGuest = $state('');
@@ -99,7 +101,7 @@
 
   async function connect(event) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || !ui) return;
     busy = true;
     error = '';
     notice = '';
@@ -119,7 +121,12 @@
   }
 
   async function loadDashboard() {
-    const [nextWorkers, nextJobs, nextInstances, nextDomains] = await Promise.all([api('/api/workers'), api('/api/jobs'), api('/api/instances'), api('/api/settings/domains')]);
+    const [nextWorkers, nextJobs, nextInstances, nextDomains] = await Promise.all([
+      computing ? api('/api/workers') : [],
+      computing ? api('/api/jobs') : [],
+      computing ? api('/api/instances') : [],
+      api('/api/settings/domains')
+    ]);
     workers = nextWorkers;
     jobs = nextJobs;
     instances = nextInstances;
@@ -166,7 +173,7 @@
         body: JSON.stringify({ current_password: currentPassword, new_password: newPassword })
       });
       connected = false;
-      page = 'instances';
+      page = computing ? 'instances' : 'nodes';
       notice = 'Password changed. Sign in with the new password.';
     } catch (failure) {
       error = failure.message;
@@ -179,7 +186,7 @@
   }
 
   async function refresh() {
-    if (!connected || refreshing || busy) return;
+    if (!computing || !connected || refreshing || busy) return;
     refreshing = true;
     try {
       [jobs, instances] = await Promise.all([api('/api/jobs'), api('/api/instances')]);
@@ -329,7 +336,6 @@
 
   function openDomains() {
     cloudflareEnabled = domainSettings?.cloudflare_enabled ?? false;
-    defaultHttpPort = domainSettings?.http_port ?? 80;
     page = 'domains';
   }
 
@@ -341,7 +347,7 @@
     try {
       await api('/api/settings/domains', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cloudflare_enabled: cloudflareEnabled, http_port: defaultHttpPort })
+        body: JSON.stringify({ cloudflare_enabled: cloudflareEnabled })
       });
       domainSettings = await api('/api/settings/domains');
       if (!domainSettings.cloudflare_enabled) publishHttp = false;
@@ -373,14 +379,15 @@
   }
 
   function balancerName(hostname) {
-    return hostname.slice(3, -domainSettings.cloudflare_zone.length - 1);
+    return hostname.split('.')[0].slice(3);
   }
 
   function editBalancer(pool) {
     balancer = pool ? {
       name: balancerName(pool.hostname), editing: true,
+      public: pool.public ?? true,
       targets: pool.targets.map((target) => ({ ...target, key: crypto.randomUUID() }))
-    } : { name: '', editing: false, targets: [] };
+    } : { name: '', editing: false, public: Boolean(domainSettings.cloudflare_zone), targets: [] };
     if (!balancer.targets.length) addBalancerTarget();
   }
 
@@ -398,7 +405,7 @@
       await api(`/api/load-balancers/${encodeURIComponent(balancer.name)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targets, create_only: !balancer.editing })
+        body: JSON.stringify({ targets, create_only: !balancer.editing, public: balancer.public })
       });
       balancer = null;
       await loadEdge();
@@ -466,7 +473,11 @@
   }
 
   onMount(() => {
-    loadDashboard().catch(() => {});
+    api('/ui/config').then((config) => {
+      ui = config;
+      page = config.surface === 'admin' ? 'nodes' : 'instances';
+      return loadDashboard().catch(() => {});
+    }).catch((failure) => { error = failure.message; });
     const timer = setInterval(refresh, 2500);
     const capacityTimer = setInterval(loadCapacity, 30000);
     return () => { clearInterval(timer); clearInterval(capacityTimer); };
@@ -541,6 +552,14 @@
   </label>
 {/snippet}
 
+{#snippet dashboardLink()}
+  {#if ui?.surface === 'console'}
+    <a href={ui.admin_url}>{t('Infrastructure admin')}</a>
+  {:else if ui?.surface === 'admin'}
+    <a href={ui.console_url}>{t('Instance console')}</a>
+  {/if}
+{/snippet}
+
 {#if !connected}
   <main class="auth-shell">
     <section class="auth-art" aria-label="VMOtter">
@@ -551,13 +570,14 @@
     <section class="auth-form">
       <form onsubmit={connect}>
         {@render languagePicker()}
-        <h1>{t("Administrator sign-in")}</h1>
-        <p class="muted">{t("Sign in to manage virtual machines.")}</p>
+        <h1>{t(ui?.surface === 'console' ? 'Console sign-in' : 'Administrator sign-in')}</h1>
+        <p class="muted">{t(ui?.surface === 'admin' ? 'Sign in to manage infrastructure.' : 'Sign in to manage virtual machines.')}</p>
         {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
         {#if notice}<p class="notice" role="status">{t(notice)}</p>{/if}
         <label>{t("Username")} <input bind:value={username} autocomplete="username" required /></label>
         <label>{t("Password")} <input type="password" bind:value={password} autocomplete="current-password" required /></label>
-        <button class="primary" disabled={busy}>{t(busy ? 'Signing in…' : 'Sign in')}</button>
+        <button class="primary" disabled={busy || !ui}>{t(busy ? 'Signing in…' : 'Sign in')}</button>
+        {@render dashboardLink()}
       </form>
     </section>
   </main>
@@ -566,18 +586,23 @@
     <aside class="sidebar">
       {@render brand()}
       <nav aria-label={t("Management")}>
+        {#if computing}
         <span class="nav-group">{t("Compute")}</span>
         <button type="button" class:active={page === 'instances' || page === 'launch'} onclick={() => (page = 'instances')} aria-current={page === 'instances' ? 'page' : page === 'launch' ? 'location' : undefined}>{t("Instances")}</button>
         <button type="button" class:active={page === 'jobs'} onclick={() => (page = 'jobs')} aria-current={page === 'jobs' ? 'page' : undefined}>{t("Tasks")}</button>
-        <button type="button" class:active={page === 'nodes'} onclick={() => { page = 'nodes'; void loadCapacity(); }} aria-current={page === 'nodes' ? 'page' : undefined}>{t("Nodes")}</button>
         <span class="nav-group">{t("Networking")}</span>
         <button type="button" class:active={page === 'access'} onclick={() => { routeGuest = ''; void openEdge(); }} aria-current={page === 'access' ? 'page' : undefined}>{t("Access rules")}</button>
         <button type="button" class:active={page === 'load-balancers'} onclick={openLoadBalancers} aria-current={page === 'load-balancers' ? 'page' : undefined}>{t('Load balancers')}</button>
-        <button type="button" class:active={page === 'domains'} onclick={openDomains} aria-current={page === 'domains' ? 'page' : undefined}>{t("Domains")}</button>
-        <span class="nav-group">{t('Settings')}</span>
-        <button type="button" class:active={page === 'account'} onclick={() => { error = ''; page = 'account'; }} aria-current={page === 'account' ? 'page' : undefined}>{t("Account")}</button>
+        {/if}
+        {#if management}
+          <span class="nav-group">{t('Infrastructure')}</span>
+          <button type="button" class:active={page === 'nodes'} onclick={() => { page = 'nodes'; void loadCapacity(); }} aria-current={page === 'nodes' ? 'page' : undefined}>{t("Nodes")}</button>
+          <button type="button" class:active={page === 'domains'} onclick={openDomains} aria-current={page === 'domains' ? 'page' : undefined}>{t("Domains")}</button>
+          <button type="button" class:active={page === 'account'} onclick={() => { error = ''; page = 'account'; }} aria-current={page === 'account' ? 'page' : undefined}>{t("Account")}</button>
+        {/if}
       </nav>
       <div class="sidebar-footer">
+        {@render dashboardLink()}
         {@render languagePicker()}
         <button type="button" class="signout" onclick={signOut} disabled={busy}>{t("Sign out")}</button>
       </div>
@@ -711,10 +736,10 @@
       {:else if page === 'load-balancers'}
         <header class="page-title">
           <div><h1>{t('Load balancers')}</h1><p class="muted">{t('Distribute HTTPS traffic across multiple VMs.')}</p></div>
-          <button class="primary" type="button" onclick={() => editBalancer()} disabled={busy || !domainSettings?.cloudflare_zone || !edge}>{t('Create load balancer')}</button>
+          <button class="primary" type="button" onclick={() => editBalancer()} disabled={busy || (!domainSettings?.cloudflare_zone && !domainSettings?.private_load_balancers) || !edge}>{t('Create load balancer')}</button>
         </header>
-        {#if !domainSettings?.cloudflare_zone}
-          <p class="muted">{t('Configure a Cloudflare zone before adding a load balancer.')}</p>
+        {#if !domainSettings?.cloudflare_zone && !domainSettings?.private_load_balancers}
+          <p class="muted">{t('Configure a load balancer domain in the infrastructure dashboard.')}</p>
         {:else if balancer}
           <section class="panel">
             <div class="panel-heading"><h2>{t(balancer.editing ? 'Edit load balancer' : 'New load balancer')}</h2></div>
@@ -722,8 +747,16 @@
               <label>{t('Load balancer name')}
                 <input bind:value={balancer.name} maxlength="41" pattern={'[a-z0-9](([a-z0-9]|-){0,39}[a-z0-9])?'}
                   placeholder="web" required readonly={balancer.editing} disabled={busy} />
-                <small>lb-{balancer.name || 'web'}.{domainSettings.cloudflare_zone}</small>
               </label>
+              {#if domainSettings.private_load_balancers}
+                <p>{t('Private HTTP')} <strong>lb-{balancer.name || 'web'}.private.{domainSettings.private_suffix}</strong></p>
+              {/if}
+              {#if domainSettings.cloudflare_zone}
+                {#if domainSettings.private_load_balancers}
+                  <label class="checkbox-label"><input type="checkbox" bind:checked={balancer.public} disabled={busy} /> {t('Enable public HTTPS')}</label>
+                {/if}
+                {#if balancer.public}<p>{t('Public HTTPS')} <strong>lb-{balancer.name || 'web'}.{domainSettings.cloudflare_zone}</strong></p>{/if}
+              {/if}
               <div class="balancer-targets">
                 {#each balancer.targets as target (target.key)}
                   <div class="balancer-target">
@@ -752,7 +785,7 @@
             </form>
           </section>
         {/if}
-        {#if domainSettings?.cloudflare_zone && edge}
+        {#if (domainSettings?.cloudflare_zone || domainSettings?.private_load_balancers) && edge}
           <section class="panel">
             <div class="panel-heading">
               <h2>{t('Configured load balancers')}</h2>
@@ -764,7 +797,13 @@
                 <tbody>
                   {#each edge.policy.load_balancers as pool (pool.hostname)}
                     <tr>
-                      <td><a href={`https://${pool.hostname}/`}>{pool.hostname}</a></td>
+                      <td>
+                        {#if domainSettings.private_load_balancers}
+                          {@const privateHost = `lb-${balancerName(pool.hostname)}.private.${domainSettings.private_suffix}`}
+                          <small>{t('Private HTTP')} <a href={`http://${privateHost}/`}>{privateHost}</a></small>
+                        {/if}
+                        {#if pool.public ?? true}<small>{t('Public HTTPS')} <a href={`https://${pool.hostname}/`}>{pool.hostname}</a></small>{/if}
+                      </td>
                       <td>
                         {#each pool.targets as target (target.vm)}
                           {@const guest = balancerGuests.find((job) => job.result.id === target.vm)}
@@ -791,8 +830,7 @@
             {#if domainSettings?.cloudflare_zone}
               <label class="checkbox-label"><input type="checkbox" bind:checked={cloudflareEnabled} disabled={busy} />
                 {t('Assign Cloudflare hostnames under {zone}', { zone: domainSettings.cloudflare_zone })}</label>
-              <label>{t("Default VM HTTP port")}<input type="number" min="1" max="65535" bind:value={defaultHttpPort} required disabled={busy} /></label>
-              <button type="submit" class="primary" disabled={busy || (cloudflareEnabled === domainSettings.cloudflare_enabled && defaultHttpPort === domainSettings.http_port)}>{t("Save")}</button>
+              <button type="submit" class="primary" disabled={busy || cloudflareEnabled === domainSettings.cloudflare_enabled}>{t("Save")}</button>
             {:else}
               <p class="muted">{t("Set up a Cloudflare tunnel and its zone on the controller to enable public hostnames.")}</p>
             {/if}
@@ -912,6 +950,7 @@
   .sidebar button { width: 100%; border: 0; background: transparent; color: #c0d5c8; text-align: left; }
   .sidebar button:hover, .sidebar button.active { background: #29493b; color: #edf8ed; }
   .sidebar-footer { display: grid; gap: .55rem; margin-top: auto; }
+  .sidebar-footer a { color: #d0e7d7; font-size: .8rem; }
   .language-picker { font-size: .78rem; }
   .auth-form .language-picker { justify-self: end; min-width: 8rem; }
   .sidebar .language-picker select { color: #eaf7ec; background: #29493b; border-color: #547263; }
@@ -935,7 +974,7 @@
   .instance-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem 1rem; margin-top: 1rem; padding: .7rem .85rem; border-radius: .5rem; background: #f1f7ef; }
   .public-web, .domain-form { display: grid; justify-items: start; gap: .75rem; }
   .public-web { margin-top: 1rem; }
-  .public-web input[type=number], .domain-form input[type=number] { max-width: 9rem; }
+  .public-web input[type=number] { max-width: 9rem; }
   .checkbox-label { display: flex; align-items: baseline; flex-wrap: wrap; }
   .checkbox-label input { width: 1rem; min-height: auto; accent-color: #286245; }
   .form-footer { margin-top: 1rem; }

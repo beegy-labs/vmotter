@@ -35,6 +35,11 @@ target/debug/vmotter serve --config /path/to/controller.json
 관리 노드에서 `http://127.0.0.1:8088`을 열거나 SSH 터널로 접속한다.
 관리 화면에서 이미지와 크기를 선택하면 VMOtter가 워커를 배정한다.
 
+HTTPS 대시보드를 분리할 때는 컨트롤러의 `dashboard_hosts.console`과
+`dashboard_hosts.admin`에 각 호스트 이름을 설정한다. 인스턴스 콘솔은
+VM과 로드 밸런서를 관리하고, 인프라 콘솔은 노드·도메인·관리자 계정을
+관리한다.
+
 관리자 비밀번호는 **설정 → 계정**에서 바꿀 수 있다. 변경하면 브라우저
 세션이 만료되며 Argon2id 해시가 PostgreSQL에 저장된다. 콘솔은 처음에
 브라우저 언어를 사용하고, 언어 선택기에서 바꾼 값은 이후 방문에도 유지한다.

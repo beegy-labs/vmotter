@@ -1,4 +1,4 @@
-use crate::jobs;
+use crate::{edge, jobs};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,6 +18,8 @@ pub(crate) struct DnsConfig {
     pub(crate) suffix: String,
     leases: PathBuf,
     hosts: PathBuf,
+    #[serde(default)]
+    pub(crate) load_balancer_address: Option<Ipv4Addr>,
 }
 
 impl DnsConfig {
@@ -41,6 +43,11 @@ impl DnsConfig {
                 && self.leases != self.hosts
                 && self.hosts.parent().is_some_and(|path| path.is_dir()),
             "use a lease file and existing DNS output directory"
+        );
+        ensure!(
+            self.load_balancer_address
+                .is_none_or(|address| address.is_private()),
+            "use a private load balancer address"
         );
         Ok(())
     }
@@ -69,7 +76,13 @@ impl DnsConfig {
         let leases = fs::read_to_string(&self.leases).context("read the DHCP lease file")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let instances = jobs::created_instances()?;
-        let output = records(&self.suffix, &leases, &instances, now);
+        let mut output = records(&self.suffix, &leases, &instances, now);
+        if let Some(address) = self.load_balancer_address {
+            let (_, desired) = edge::policy()?;
+            for hostname in desired.private_load_balancer_names(&self.suffix) {
+                output.push_str(&format!("{address} {hostname}\n"));
+            }
+        }
         match fs::read_to_string(&self.hosts) {
             Ok(current) if current == output => return Ok(()),
             Ok(_) => {}

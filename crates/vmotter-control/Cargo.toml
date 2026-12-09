@@ -14,6 +14,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 subtle = "2"
 tokio = { version = "1", features = ["net", "process", "rt-multi-thread", "time"] }
 tower-http = { version = "0.6", features = ["fs"] }
+tower = { version = "0.5", features = ["util"] }
 argon2 = "0.5.3"
 vmotter-worker = { path = "../vmotter-worker" }
 vmotter-edge = { path = "../vmotter-edge" }

@@ -94,7 +94,6 @@
   "Private DNS": "私有 DNS",
   "Unconfigured": "未配置",
   "Assign Cloudflare hostnames under {zone}": "在 {zone} 下分配 Cloudflare 主机名",
-  "Default VM HTTP port": "默认虚拟机 HTTP 端口",
   "Set up a Cloudflare tunnel and its zone on the controller to enable public hostnames.": "请在控制器上配置 Cloudflare 隧道及域区，以启用公开主机名。",
   "Administrator account": "管理员账户",
   "Change password": "修改密码",
@@ -165,7 +164,6 @@
   "Load balancers": "负载均衡器",
   "Distribute HTTPS traffic across multiple VMs.": "将 HTTPS 流量分配到多台虚拟机。",
   "Create load balancer": "创建负载均衡器",
-  "Configure a Cloudflare zone before adding a load balancer.": "添加负载均衡器前，请先配置 Cloudflare 域区。",
   "Edit load balancer": "编辑负载均衡器",
   "New load balancer": "新建负载均衡器",
   "Load balancer name": "负载均衡器名称",
@@ -178,5 +176,16 @@
   "Remove the load balancer {name}?": "是否移除负载均衡器 {name}？",
   "Enter a valid load balancer name.": "请输入有效的负载均衡器名称。",
   "Choose 1 to 16 different VMs and enter a valid port for each.": "请选择 1 到 16 台不同的虚拟机，并为每台输入有效端口。",
-  "Could not save the load balancer. Check its name and targets.": "未能保存负载均衡器。请检查名称和目标。"
+  "Could not save the load balancer. Check its name and targets.": "未能保存负载均衡器。请检查名称和目标。",
+  "VMOtter Console": "VMOtter 实例控制台",
+  "Console sign-in": "实例控制台登录",
+  "Sign in to manage infrastructure.": "登录后即可管理基础设施。",
+  "Infrastructure admin": "基础设施管理",
+  "Instance console": "实例控制台",
+  "Infrastructure": "基础设施",
+  "Configure a load balancer domain in the infrastructure dashboard.": "请在基础设施管理界面配置负载均衡器域名。",
+  "Private HTTP": "私有 HTTP",
+  "Enable public HTTPS": "启用公开 HTTPS",
+  "The selected load balancer network is unavailable.": "所选负载均衡器网络不可用。",
+  "The lb- prefix is reserved for private load balancers.": "lb- 前缀保留给私有负载均衡器。"
 }

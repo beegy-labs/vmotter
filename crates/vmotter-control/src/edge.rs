@@ -26,6 +26,17 @@ pub(crate) struct Desired {
 struct LoadBalancer {
     hostname: String,
     targets: Vec<BalancerTarget>,
+    #[serde(default = "enabled")]
+    public: bool,
+}
+
+pub(crate) fn enabled() -> bool {
+    true
+}
+
+fn private_load_balancer_name(hostname: &str, suffix: &str) -> String {
+    let label = hostname.split('.').next().expect("valid hostname");
+    format!("{label}.private.{suffix}")
 }
 
 #[derive(Deserialize, Serialize)]
@@ -66,6 +77,15 @@ struct TcpRule {
 }
 
 impl Desired {
+    pub(crate) fn private_load_balancer_names<'a>(
+        &'a self,
+        suffix: &'a str,
+    ) -> impl Iterator<Item = String> + 'a {
+        self.load_balancers
+            .iter()
+            .map(move |pool| private_load_balancer_name(&pool.hostname, suffix))
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.http.len() + self.tcp.len() + self.load_balancers.len() <= MAX_ROUTES,
@@ -96,7 +116,11 @@ impl Desired {
         Ok(())
     }
 
-    pub(crate) fn resolve(&self, addresses: &HashMap<Uuid, Ipv4Addr>) -> Policy {
+    pub(crate) fn resolve(
+        &self,
+        addresses: &HashMap<Uuid, Ipv4Addr>,
+        private_suffix: Option<&str>,
+    ) -> Policy {
         Policy {
             http: self
                 .http
@@ -125,6 +149,9 @@ impl Desired {
                 .iter()
                 .map(|pool| HttpLoadBalancer {
                     hostname: pool.hostname.clone(),
+                    public: pool.public,
+                    private_hostname: private_suffix
+                        .map(|suffix| private_load_balancer_name(&pool.hostname, suffix)),
                     targets: pool
                         .targets
                         .iter()
@@ -198,6 +225,8 @@ pub(crate) fn save_load_balancer(
     hostname: String,
     targets: Vec<BalancerTarget>,
     create_only: bool,
+    public: bool,
+    private_enabled: bool,
 ) -> Result<()> {
     let mut client = jobs::connect()?;
     let mut tx = client.transaction()?;
@@ -214,6 +243,13 @@ pub(crate) fn save_load_balancer(
         "SELECT id FROM vmotter.jobs WHERE public_hostname = $1 AND deletion_state IS DISTINCT FROM 'deleted'",
         &[&hostname],
     )?.is_none(), "a hostname is reserved by an instance");
+    if private_enabled {
+        let label = hostname.split('.').next().expect("valid hostname");
+        ensure!(tx.query_opt(
+            "SELECT id FROM vmotter.jobs WHERE dns_alias = $1 AND deletion_state IS DISTINCT FROM 'deleted'",
+            &[&label],
+        )?.is_none(), "the private hostname is reserved by an instance");
+    }
     for target in &targets {
         ensure!(
             tx.query_opt(
@@ -228,9 +264,11 @@ pub(crate) fn save_load_balancer(
     desired
         .load_balancers
         .retain(|pool| pool.hostname != hostname);
-    desired
-        .load_balancers
-        .push(LoadBalancer { hostname, targets });
+    desired.load_balancers.push(LoadBalancer {
+        hostname,
+        targets,
+        public,
+    });
     desired
         .load_balancers
         .sort_unstable_by(|a, b| a.hostname.cmp(&b.hostname));
