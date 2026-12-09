@@ -88,6 +88,7 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/005_instance_deletion.sql"))?;
     transaction.batch_execute(include_str!("../migrations/006_worker_cpu_allocation.sql"))?;
     transaction.batch_execute(include_str!("../migrations/007_instance_domains.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/008_admin_password.sql"))?;
     transaction.commit()?;
     Ok(())
 }

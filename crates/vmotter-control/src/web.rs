@@ -239,6 +239,10 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 });
             }
             let api = Router::new()
+                .route(
+                    "/account/password",
+                    axum::routing::put(auth::change_password).with_state(auth.clone()),
+                )
                 .route("/workers", get(workers))
                 .route("/workers/capacity", get(worker_capacities))
                 .route(

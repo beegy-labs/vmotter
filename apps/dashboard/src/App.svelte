@@ -1,9 +1,25 @@
 <script>
   import { onMount, tick } from 'svelte';
+  import { initialLocale, locales, rememberLocale, translate } from './i18n.js';
   import otter from './assets/otter.png';
+
+  let locale = $state(initialLocale());
+  let t = $derived.by(() => {
+    const current = locale;
+    return (message, values) => translate(current, message, values);
+  });
+  $effect(() => {
+    document.documentElement.lang = locale;
+    document.title = t('VMOtter Admin');
+    rememberLocale(locale);
+  });
 
   let username = $state('admin');
   let password = $state('');
+  let currentPassword = $state('');
+  let newPassword = $state('');
+  let confirmPassword = $state('');
+  let notice = $state('');
   let workers = $state([]);
   let jobs = $state([]);
   let instances = $state([]);
@@ -37,6 +53,13 @@
   let connected = $state(false);
   let busy = $state(false);
   let refreshing = false;
+  $effect(() => {
+    if (page !== 'account') {
+      currentPassword = '';
+      newPassword = '';
+      confirmPassword = '';
+    }
+  });
   const statuses = { queued: 'Queued', running: 'Provisioning', succeeded: 'Ready', failed: 'Failed' };
   let images = $derived([...new Set(workers.flatMap((worker) => worker.images))].sort());
   let candidates = $derived(capacities.filter(({ name: workerName, capacity }) =>
@@ -59,8 +82,17 @@
       jobs = [];
       instances = [];
     }
-    if (!response.ok) throw new Error((await response.text()) || `Request failed (${response.status})`);
+    if (!response.ok) {
+      const message = await response.text();
+      const code = response.headers.get('content-type')?.includes('application/json')
+        ? parseErrorCode(message) : undefined;
+      throw new Error(code || message || t('Request failed ({status})', { status: response.status }));
+    }
     return response.status === 204 || response.status === 202 ? null : response.json();
+  }
+
+  function parseErrorCode(message) {
+    try { return JSON.parse(message)?.code; } catch { return undefined; }
   }
 
   async function connect(event) {
@@ -68,6 +100,7 @@
     if (busy) return;
     busy = true;
     error = '';
+    notice = '';
     try {
       await api('/api/login', {
         method: 'POST',
@@ -106,9 +139,39 @@
       nodeCpuDrafts = {};
       nodeCpuUpdates = {};
       capacityRequest += 1;
+      currentPassword = '';
+      newPassword = '';
+      confirmPassword = '';
     } catch (failure) {
       error = failure.message;
     } finally {
+      busy = false;
+    }
+  }
+
+  async function changePassword(event) {
+    event.preventDefault();
+    if (busy) return;
+    error = '';
+    if (newPassword !== confirmPassword) {
+      error = 'New passwords do not match.';
+      return;
+    }
+    busy = true;
+    try {
+      await api('/api/account/password', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current_password: currentPassword, new_password: newPassword })
+      });
+      connected = false;
+      page = 'instances';
+      notice = 'Password changed. Sign in with the new password.';
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      currentPassword = '';
+      newPassword = '';
+      confirmPassword = '';
       busy = false;
     }
   }
@@ -350,46 +413,46 @@
           {#if rows.length}
             <div class="table-scroll">
               <table>
-                <thead><tr><th>Virtual machine</th><th>Size</th><th>Placement</th><th>Status</th><th>Network</th><th>Actions</th></tr></thead>
+                <thead><tr><th>{t("Virtual machine")}</th><th>{t("Size")}</th><th>{t("Placement")}</th><th>{t("Status")}</th><th>{t("Network")}</th><th>{t("Actions")}</th></tr></thead>
                 <tbody>
                   {#each rows as job (job.id)}
                     <tr>
                       <td><strong>{job.name}</strong><small>{job.image}</small></td>
-                      <td><strong>{job.vcpus} vCPU · {job.memory_mib / 1024} GiB</strong><small>24 + 100 GiB disks</small></td>
-                      <td>{job.host === 'auto' && job.automatic ? 'Assigning…' : job.host}{#if job.lan}<small>LAN attached</small>{/if}</td>
+                      <td><strong>{job.vcpus} vCPU · {job.memory_mib / 1024} GiB</strong><small>{t("24 + 100 GiB disks")}</small></td>
+                      <td>{job.host === 'auto' && job.automatic ? t('Assigning…') : job.host}{#if job.lan}<small>{t("LAN attached")}</small>{/if}</td>
                       <td>
                         <span class="pill" class:green={job.status === 'succeeded' && !job.deletion_state} class:failed={job.status === 'failed' || job.deletion_state === 'failed'}>
-                          {job.deletion_state === 'deleted' ? 'Deleted' : job.deletion_state === 'failed' ? 'Deletion failed'
-                            : job.deletion_state ? 'Deleting' : statuses[job.status] ?? job.status}
+                          {t(job.deletion_state === 'deleted' ? 'Deleted' : job.deletion_state === 'failed' ? 'Deletion failed'
+                            : job.deletion_state ? 'Deleting' : statuses[job.status] ?? job.status)}
                         </span>
                         {#if job.deletion_error || job.error}<small class="job-error">{job.deletion_error ?? job.error}</small>{/if}
                       </td>
                       <td>
                         {#if job.private_ip}<strong class="mono">{job.private_ip}</strong>
-                        {:else}{job.can_edit_dns ? 'Waiting for DHCP' : '—'}{/if}
+                        {:else}{job.can_edit_dns ? t('Waiting for DHCP') : '—'}{/if}
                         {#if job.dns_alias_name ?? job.dns_name}<small class="dns-name">{job.dns_alias_name ?? job.dns_name}</small>{/if}
                         {#if job.public_hostname}
-                          <small class="dns-name">{job.public_hostname} · {job.public_http_port ? 'Public HTTPS' : 'Reserved'}</small>
+                          <small class="dns-name">{job.public_hostname} · {t(job.public_http_port ? 'Public HTTPS' : 'Reserved')}</small>
                         {/if}
                         {#if job.result?.id}<small class="mono">{job.result.id}</small>{/if}
                       </td>
                       <td>
                         {#if manage && !job.deletion_state}
-                          <button class="secondary" type="button" onclick={() => sshAccess(job)} disabled={!job.private_ip} title={job.private_ip ? undefined : 'A private DHCP address is required'}>Configure SSH forwarding</button>
+                          <button class="secondary" type="button" onclick={() => sshAccess(job)} disabled={!job.private_ip} title={job.private_ip ? undefined : t('A private DHCP address is required')}>{t("Configure SSH forwarding")}</button>
                           {#if job.can_edit_dns}<button class="secondary" type="button" onclick={() => { dnsJob = job.id; alias = job.dns_alias ?? ''; }}>DNS</button>{/if}
                         {/if}
                         {#if manage && (!job.deletion_state || job.deletion_state === 'failed')}
-                          <button class="secondary danger-text" type="button" onclick={() => askDelete(job)} disabled={busy}>{job.deletion_state === 'failed' ? 'Retry deletion' : 'Delete'}</button>
+                          <button class="secondary danger-text" type="button" onclick={() => askDelete(job)} disabled={busy}>{t(job.deletion_state === 'failed' ? 'Retry deletion' : 'Delete')}</button>
                         {/if}
-                        {#if !manage && ['queued', 'failed', 'running'].includes(job.status)}<button type="button" class="secondary" onclick={() => retry(job.id)} disabled={busy}>Retry</button>{/if}
+                        {#if !manage && ['queued', 'failed', 'running'].includes(job.status)}<button type="button" class="secondary" onclick={() => retry(job.id)} disabled={busy}>{t("Retry")}</button>{/if}
                       </td>
                     </tr>
                     {#if manage && !job.deletion_state && dnsJob === job.id}
                       <tr><td colspan="6">
                         <form class="inline-form" onsubmit={(event) => saveDns(event, job)}>
-                          <label>Private DNS alias <input bind:value={alias} maxlength="63" placeholder="web-01" /></label>
-                          <button type="submit" class="primary" disabled={busy}>Save</button>
-                          <button class="secondary" type="button" onclick={() => (dnsJob = '')}>Cancel</button>
+                          <label>{t("Private DNS alias")} <input bind:value={alias} maxlength="63" placeholder="web-01" /></label>
+                          <button type="submit" class="primary" disabled={busy}>{t("Save")}</button>
+                          <button class="secondary" type="button" onclick={() => (dnsJob = '')}>{t("Cancel")}</button>
                         </form>
                       </td></tr>
                     {/if}
@@ -397,28 +460,40 @@
                 </tbody>
               </table>
             </div>
-          {:else}<p class="empty muted">{manage ? 'No instances match this view.' : 'No provisioning tasks yet.'}</p>{/if}
+          {:else}<p class="empty muted">{t(manage ? 'No instances match this view.' : 'No provisioning tasks yet.')}</p>{/if}
 {/snippet}
 
 {#snippet brand()}
   <div class="brand"><span class="brand-mark" aria-hidden="true">V</span>VMOtter</div>
 {/snippet}
 
+{#snippet languagePicker()}
+  <label class="language-picker">{t('Language')}
+    <select bind:value={locale}>
+      {#each Object.entries(locales) as [code, label] (code)}
+        <option value={code} lang={code}>{label}</option>
+      {/each}
+    </select>
+  </label>
+{/snippet}
+
 {#if !connected}
   <main class="auth-shell">
     <section class="auth-art" aria-label="VMOtter">
       {@render brand()}
-      <img src={otter} alt="VMOtter's otter holding a server" width="540" height="540" />
-      <p>Virtual machines on your own hardware.</p>
+      <img src={otter} alt={t("VMOtter's otter holding a server")} width="540" height="540" />
+      <p>{t("Virtual machines on your own hardware.")}</p>
     </section>
     <section class="auth-form">
       <form onsubmit={connect}>
-        <h1>Administrator sign-in</h1>
-        <p class="muted">Sign in to manage virtual machines.</p>
-        {#if error}<p class="error" role="alert">{error}</p>{/if}
-        <label>Username <input bind:value={username} autocomplete="username" required /></label>
-        <label>Password <input type="password" bind:value={password} autocomplete="current-password" required /></label>
-        <button class="primary" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+        {@render languagePicker()}
+        <h1>{t("Administrator sign-in")}</h1>
+        <p class="muted">{t("Sign in to manage virtual machines.")}</p>
+        {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
+        {#if notice}<p class="notice" role="status">{t(notice)}</p>{/if}
+        <label>{t("Username")} <input bind:value={username} autocomplete="username" required /></label>
+        <label>{t("Password")} <input type="password" bind:value={password} autocomplete="current-password" required /></label>
+        <button class="primary" disabled={busy}>{t(busy ? 'Signing in…' : 'Sign in')}</button>
       </form>
     </section>
   </main>
@@ -426,117 +501,129 @@
   <div class="console">
     <aside class="sidebar">
       {@render brand()}
-      <nav aria-label="Management">
-        <span class="nav-group">Compute</span>
-        <button type="button" class:active={page === 'instances' || page === 'launch'} onclick={() => (page = 'instances')} aria-current={page === 'instances' ? 'page' : page === 'launch' ? 'location' : undefined}>Instances</button>
-        <button type="button" class:active={page === 'jobs'} onclick={() => (page = 'jobs')} aria-current={page === 'jobs' ? 'page' : undefined}>Tasks</button>
-        <button type="button" class:active={page === 'nodes'} onclick={() => { page = 'nodes'; void loadCapacity(); }} aria-current={page === 'nodes' ? 'page' : undefined}>Nodes</button>
-        <span class="nav-group">Networking</span>
-        <button type="button" class:active={page === 'access'} onclick={() => { routeGuest = ''; void openEdge(); }} aria-current={page === 'access' ? 'page' : undefined}>Access rules</button>
-        <button type="button" class:active={page === 'domains'} onclick={openDomains} aria-current={page === 'domains' ? 'page' : undefined}>Domains</button>
+      <nav aria-label={t("Management")}>
+        <span class="nav-group">{t("Compute")}</span>
+        <button type="button" class:active={page === 'instances' || page === 'launch'} onclick={() => (page = 'instances')} aria-current={page === 'instances' ? 'page' : page === 'launch' ? 'location' : undefined}>{t("Instances")}</button>
+        <button type="button" class:active={page === 'jobs'} onclick={() => (page = 'jobs')} aria-current={page === 'jobs' ? 'page' : undefined}>{t("Tasks")}</button>
+        <button type="button" class:active={page === 'nodes'} onclick={() => { page = 'nodes'; void loadCapacity(); }} aria-current={page === 'nodes' ? 'page' : undefined}>{t("Nodes")}</button>
+        <span class="nav-group">{t("Networking")}</span>
+        <button type="button" class:active={page === 'access'} onclick={() => { routeGuest = ''; void openEdge(); }} aria-current={page === 'access' ? 'page' : undefined}>{t("Access rules")}</button>
+        <button type="button" class:active={page === 'domains'} onclick={openDomains} aria-current={page === 'domains' ? 'page' : undefined}>{t("Domains")}</button>
+        <span class="nav-group">{t('Settings')}</span>
+        <button type="button" class:active={page === 'account'} onclick={() => { error = ''; page = 'account'; }} aria-current={page === 'account' ? 'page' : undefined}>{t("Account")}</button>
       </nav>
-      <button type="button" class="signout" onclick={signOut} disabled={busy}>Sign out</button>
+      <div class="sidebar-footer">
+        {@render languagePicker()}
+        <button type="button" class="signout" onclick={signOut} disabled={busy}>{t("Sign out")}</button>
+      </div>
     </aside>
     <main class="workspace">
-      {#if error}<p class="error" role="alert">{error}</p>{/if}
+      {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
       {#if page === 'instances'}
         <header class="page-title">
-          <div><h1>Instances</h1><p class="muted">Manage virtual machines and their access.</p></div>
-          <button type="button" class="primary" onclick={launch}>Launch instance</button>
+          <div><h1>{t("Instances")}</h1><p class="muted">{t("Manage virtual machines and their access.")}</p></div>
+          <button type="button" class="primary" onclick={launch}>{t("Launch instance")}</button>
         </header>
         <section class="panel">
           <div class="panel-heading">
-            <h2>All instances <span class="muted">({instances.length})</span></h2>
-            <input class="instance-search" type="search" aria-label="Search instances" placeholder="Search by name" bind:value={instanceSearch} />
+            <h2>{t("All instances")} <span class="muted">({instances.length})</span></h2>
+            <input class="instance-search" type="search" aria-label={t("Search instances")} placeholder={t("Search by name")} bind:value={instanceSearch} />
           </div>
           {@render instanceTable(visibleInstances, true)}
         </section>
       {:else if page === 'launch'}
         <header class="page-title">
-          <div><h1>Launch instance</h1><p class="muted">Choose an image and size. VMOtter selects a worker with available capacity.</p></div>
-          <button type="button" class="secondary" onclick={() => (page = 'instances')}>Back to instances</button>
+          <div><h1>{t("Launch instance")}</h1><p class="muted">{t("Choose an image and size. VMOtter selects a worker with available capacity.")}</p></div>
+          <button type="button" class="secondary" onclick={() => (page = 'instances')}>{t("Back to instances")}</button>
         </header>
         <section class="panel" id="create">
-          <div class="panel-heading"><h2>New virtual machine</h2><span class="pill green">Automatic placement</span></div>
+          <div class="panel-heading"><h2>{t("New virtual machine")}</h2><span class="pill green">{t("Automatic placement")}</span></div>
           <form class="create-form" onsubmit={create} oninput={() => (requestId = '')}>
             <div class="form-grid">
-              <label>VM name<input bind:value={name} maxlength="41" pattern={'[a-z](([a-z0-9]|-){0,39}[a-z0-9])?'} placeholder="web-01" required /></label>
-              <label>Image<select bind:value={image} required>
+              <label>{t("VM name")}<input bind:value={name} maxlength="41" pattern={'[a-z](([a-z0-9]|-){0,39}[a-z0-9])?'} placeholder="web-01" required /></label>
+              <label>{t("Image")}<select bind:value={image} required>
                 {#each images as option}<option value={option}>{option}</option>{/each}
               </select></label>
               <label>vCPU<input type="number" bind:value={vcpus} min="1" max={cpuMaximumAny || undefined} step="1" required />
-                <small>Up to {cpuMax} with the selected memory</small>
+                <small>{t('Up to {count} with the selected memory', { count: cpuMax })}</small>
               </label>
-              <label>Memory (GiB)<input type="number" bind:value={memory} min="1" max={ramMaximumAny || undefined} step="1" required />
-                <small>Up to {ramMax} GiB with the selected vCPU</small>
+              <label>{t("Memory (GiB)")}<input type="number" bind:value={memory} min="1" max={ramMaximumAny || undefined} step="1" required />
+                <small>{t('Up to {count} GiB with the selected vCPU', { count: ramMax })}</small>
               </label>
             </div>
             <div class="instance-details">
-              <div><strong>Private network</strong><p class="muted">VXLAN · DHCP</p></div>
-              <div><strong>Storage</strong><p class="muted">24 GiB root disk · 100 GiB thin data disk</p></div>
+              <div><strong>{t("Private network")}</strong><p class="muted">VXLAN · DHCP</p></div>
+              <div><strong>{t("Storage")}</strong><p class="muted">{t("24 GiB root disk · 100 GiB thin data disk")}</p></div>
               {#if domainSettings?.private_suffix}
-                <div><strong>Private hostname</strong><p class="muted dns-name">{name || 'web-01'}.private.{domainSettings.private_suffix}</p></div>
+                <div><strong>{t("Private hostname")}</strong><p class="muted dns-name">{name || 'web-01'}.private.{domainSettings.private_suffix}</p></div>
               {/if}
               {#if domainSettings?.cloudflare_enabled}
-                <div><strong>Cloudflare hostname</strong><p class="muted dns-name">vm-{name || 'web-01'}.{domainSettings.cloudflare_zone}</p></div>
+                <div><strong>{t("Cloudflare hostname")}</strong><p class="muted dns-name">vm-{name || 'web-01'}.{domainSettings.cloudflare_zone}</p></div>
               {/if}
             </div>
             {#if domainSettings?.cloudflare_enabled}
               <div class="public-web">
-                <label class="checkbox-label"><input type="checkbox" bind:checked={publishHttp} /> Publish a web service on HTTPS</label>
-                {#if publishHttp}<label>VM HTTP port<input type="number" bind:value={publicHttpPort} min="1" max="65535" required /></label>{/if}
+                <label class="checkbox-label"><input type="checkbox" bind:checked={publishHttp} /> {t("Publish a web service on HTTPS")}</label>
+                {#if publishHttp}<label>{t("VM HTTP port")}<input type="number" bind:value={publicHttpPort} min="1" max="65535" required /></label>{/if}
               </div>
             {/if}
             <div class="form-footer">
-              <p class="muted" aria-live="polite">{fits ? 'A worker has capacity for this size.' : 'No worker currently fits this size.'}</p>
-              <button class="primary" disabled={busy || !image || !fits}>Create VM</button>
+              <p class="muted" aria-live="polite">{t(fits ? 'A worker has capacity for this size.' : 'No worker currently fits this size.')}</p>
+              <button class="primary" disabled={busy || !image || !fits}>{t("Create VM")}</button>
             </div>
           </form>
         </section>
         <section class="panel">
-          <div class="panel-heading"><h2>Worker capacity</h2><button class="secondary" type="button" onclick={loadCapacity}>Refresh</button></div>
+          <div class="panel-heading"><h2>{t("Worker capacity")}</h2><button class="secondary" type="button" onclick={loadCapacity}>{t("Refresh")}</button></div>
           <div class="capacity-list">
             {#each capacities as worker (worker.name)}
               <div><strong>{worker.name}</strong>
                 {#if worker.capacity}
-                  <small>{worker.capacity.available_vcpus} / {worker.capacity.allocatable_vcpus} vCPU available · {worker.cpu_allocation_percent}% allocation</small>
-                  <small>{Math.floor(worker.capacity.available_memory_mib / 1024)} / {Math.round(worker.capacity.total_memory_mib / 1024)} GiB available</small>
-                {:else}<small>Capacity unavailable</small>{/if}
+                  <small>{t('{available} / {total} vCPU available · {percent}% allocation', {
+                    available: worker.capacity.available_vcpus,
+                    total: worker.capacity.allocatable_vcpus,
+                    percent: worker.cpu_allocation_percent
+                  })}</small>
+                  <small>{t('{available} / {total} GiB available', {
+                    available: Math.floor(worker.capacity.available_memory_mib / 1024),
+                    total: Math.round(worker.capacity.total_memory_mib / 1024)
+                  })}</small>
+                {:else}<small>{t("Capacity unavailable")}</small>{/if}
               </div>
-            {:else}<p class="muted">Reading worker capacity…</p>{/each}
+            {:else}<p class="muted">{t("Reading worker capacity…")}</p>{/each}
           </div>
         </section>
       {:else if page === 'jobs'}
         <header class="page-title">
-          <div><h1>Tasks</h1><p class="muted">Track instance creation and deletion.</p></div>
-          <button type="button" class="secondary" onclick={refresh}>Refresh</button>
+          <div><h1>{t("Tasks")}</h1><p class="muted">{t("Track instance creation and deletion.")}</p></div>
+          <button type="button" class="secondary" onclick={refresh}>{t("Refresh")}</button>
         </header>
         <section class="panel">
-          <div class="panel-heading"><h2>Recent tasks</h2><span class="muted">{jobs.length} recent jobs</span></div>
+          <div class="panel-heading"><h2>{t("Recent tasks")}</h2><span class="muted">{t('Recent jobs: {count}', { count: jobs.length })}</span></div>
           {@render instanceTable(jobs, false)}
         </section>
       {:else if page === 'nodes'}
         <header class="page-title">
-          <div><h1>Nodes</h1><p class="muted">Set the total vCPU allocation for each worker.</p></div>
-          <button type="button" class="secondary" onclick={loadCapacity}>Refresh</button>
+          <div><h1>{t("Nodes")}</h1><p class="muted">{t("Set the total vCPU allocation for each worker.")}</p></div>
+          <button type="button" class="secondary" onclick={loadCapacity}>{t("Refresh")}</button>
         </header>
-        <section class="node-list" aria-label="Registered nodes">
+        <section class="node-list" aria-label={t("Registered nodes")}>
           {#each capacities as worker (worker.name)}
             <section class="panel">
               <div class="panel-heading"><h2>{worker.name}</h2></div>
               <form class="create-form node-form" onsubmit={(event) => saveCpuAllocation(event, worker)}>
                 {#if worker.capacity}
                   <dl class="node-stats">
-                    <div><dt>Logical CPUs</dt><dd>{worker.capacity.total_vcpus}</dd></div>
-                    <div><dt>VM vCPU budget</dt><dd>{worker.capacity.allocatable_vcpus}</dd></div>
-                    <div><dt>Assigned vCPUs</dt><dd>{worker.capacity.allocated_vcpus}</dd></div>
-                    <div><dt>Available vCPUs</dt><dd>{worker.capacity.available_vcpus}</dd></div>
+                    <div><dt>{t("Logical CPUs")}</dt><dd>{worker.capacity.total_vcpus}</dd></div>
+                    <div><dt>{t("VM vCPU budget")}</dt><dd>{worker.capacity.allocatable_vcpus}</dd></div>
+                    <div><dt>{t("Assigned vCPUs")}</dt><dd>{worker.capacity.allocated_vcpus}</dd></div>
+                    <div><dt>{t("Available vCPUs")}</dt><dd>{worker.capacity.available_vcpus}</dd></div>
                   </dl>
                 {:else}
-                  <p class="muted">Capacity unavailable</p>
+                  <p class="muted">{t("Capacity unavailable")}</p>
                 {/if}
                 <div class="inline-form">
-                  <label>vCPU allocation (%)
+                  <label>{t("vCPU allocation (%)")}
                     <input type="number" min="100" max="200" step="1" required disabled={nodeCpuUpdates[worker.name]?.saving}
                       value={Object.hasOwn(nodeCpuDrafts, worker.name) ? nodeCpuDrafts[worker.name] ?? '' : worker.cpu_allocation_percent}
                       oninput={(event) => {
@@ -545,68 +632,81 @@
                       }} />
                   </label>
                   <button type="submit" class="primary"
-                    disabled={nodeCpuUpdates[worker.name]?.saving || !Number.isInteger(nodeCpuDrafts[worker.name]) || nodeCpuDrafts[worker.name] === worker.cpu_allocation_percent}>{nodeCpuUpdates[worker.name]?.saving ? 'Saving…' : 'Save'}</button>
+                    disabled={nodeCpuUpdates[worker.name]?.saving || !Number.isInteger(nodeCpuDrafts[worker.name]) || nodeCpuDrafts[worker.name] === worker.cpu_allocation_percent}>{t(nodeCpuUpdates[worker.name]?.saving ? 'Saving…' : 'Save')}</button>
                 </div>
                 {#if nodeCpuUpdates[worker.name]?.error}
-                  <p class="error" role="alert">{nodeCpuUpdates[worker.name].error}</p>
+                  <p class="error" role="alert">{t(nodeCpuUpdates[worker.name].error)}</p>
                 {:else if nodeCpuUpdates[worker.name]?.message}
-                  <p class="notice" role="status">{nodeCpuUpdates[worker.name].message}</p>
+                  <p class="notice" role="status">{t(nodeCpuUpdates[worker.name].message)}</p>
                 {/if}
               </form>
             </section>
-          {:else}<p class="muted">Reading worker capacity…</p>{/each}
+          {:else}<p class="muted">{t("Reading worker capacity…")}</p>{/each}
         </section>
       {:else if page === 'domains'}
-        <header class="page-title"><div><h1>Domains</h1><p class="muted">Default names for new instances.</p></div></header>
+        <header class="page-title"><div><h1>{t("Domains")}</h1><p class="muted">{t("Default names for new instances.")}</p></div></header>
         <section class="panel">
-          <div class="panel-heading"><h2>Instance DNS</h2></div>
+          <div class="panel-heading"><h2>{t("Instance DNS")}</h2></div>
           <form class="create-form domain-form" onsubmit={saveDomainSettings}>
-            <p>Private DNS: <strong>{domainSettings?.private_suffix ? 'private.' + domainSettings.private_suffix : 'Unconfigured'}</strong></p>
+            <p>{t('Private DNS')} <strong>{domainSettings?.private_suffix ? 'private.' + domainSettings.private_suffix : t('Unconfigured')}</strong></p>
             {#if domainSettings?.cloudflare_zone}
               <label class="checkbox-label"><input type="checkbox" bind:checked={cloudflareEnabled} disabled={busy} />
-                Assign Cloudflare hostnames under <strong>{domainSettings.cloudflare_zone}</strong></label>
-              <label>Default VM HTTP port<input type="number" min="1" max="65535" bind:value={defaultHttpPort} required disabled={busy} /></label>
-              <button type="submit" class="primary" disabled={busy || (cloudflareEnabled === domainSettings.cloudflare_enabled && defaultHttpPort === domainSettings.http_port)}>Save</button>
+                {t('Assign Cloudflare hostnames under {zone}', { zone: domainSettings.cloudflare_zone })}</label>
+              <label>{t("Default VM HTTP port")}<input type="number" min="1" max="65535" bind:value={defaultHttpPort} required disabled={busy} /></label>
+              <button type="submit" class="primary" disabled={busy || (cloudflareEnabled === domainSettings.cloudflare_enabled && defaultHttpPort === domainSettings.http_port)}>{t("Save")}</button>
             {:else}
-              <p class="muted">Set up a Cloudflare tunnel and its zone on the controller to enable public hostnames.</p>
+              <p class="muted">{t("Set up a Cloudflare tunnel and its zone on the controller to enable public hostnames.")}</p>
             {/if}
+          </form>
+        </section>
+      {:else if page === 'account'}
+        <header class="page-title"><div><h1>{t("Account")}</h1><p class="muted">{t("Administrator account")}</p></div></header>
+        <section class="panel account-panel">
+          <div class="panel-heading"><h2>{t("Change password")}</h2></div>
+          <form class="create-form account-form" onsubmit={changePassword}>
+            <label>{t("Username")}<input name="username" value="admin" autocomplete="username" readonly /></label>
+            <label>{t("Current password")}<input type="password" bind:value={currentPassword} autocomplete="current-password" maxlength="512" required /></label>
+            <label>{t("New password")}<input type="password" bind:value={newPassword} autocomplete="new-password" minlength="12" maxlength="512" required /></label>
+            <label>{t("Confirm new password")}<input type="password" bind:value={confirmPassword} autocomplete="new-password" minlength="12" maxlength="512" required /></label>
+            <small>{t("Use at least 12 characters. Saving signs you out of all browser sessions.")}</small>
+            <button class="primary" type="submit" disabled={busy}>{t("Change password")}</button>
           </form>
         </section>
       {:else}
         <header class="page-title">
-          <div><h1>Access rules</h1><p class="muted">Connect to VMs through a web hostname or a public TCP endpoint.</p></div>
-          <button type="button" class="secondary" onclick={openEdge}>Refresh status</button>
+          <div><h1>{t("Access rules")}</h1><p class="muted">{t("Connect to VMs through a web hostname or a public TCP endpoint.")}</p></div>
+          <button type="button" class="secondary" onclick={openEdge}>{t("Refresh status")}</button>
         </header>
         {#if edge}
           {#if routeGuest}
           <section class="panel">
-            <div class="panel-heading"><h2>Configure SSH forwarding</h2>
-              <span class="pill" class:green={edge.status?.applied} class:failed={edge.status && !edge.status.applied}>{edge.status?.applied ? 'Applied by edge' : edge.status ? 'Apply failed' : 'Awaiting edge'}</span>
+            <div class="panel-heading"><h2>{t("Configure SSH forwarding")}</h2>
+              <span class="pill" class:green={edge.status?.applied} class:failed={edge.status && !edge.status.applied}>{t(edge.status?.applied ? 'Applied by edge' : edge.status ? 'Apply failed' : 'Awaiting edge')}</span>
             </div>
             <form class="create-form" onsubmit={addRoute}>
               <div class="form-grid">
-                <label>Public IPv4 and port<input bind:value={routeAddress} placeholder="203.0.113.10:22" required /></label>
-                <label>Target VM<select bind:value={routeGuest} required><option value="" disabled>Select a VM</option>
+                <label>{t("Public IPv4 and port")}<input bind:value={routeAddress} placeholder="203.0.113.10:22" required /></label>
+                <label>{t("Target VM")}<select bind:value={routeGuest} required><option value="" disabled>{t("Select a VM")}</option>
                   {#each eligibleGuests as job (job.id)}<option value={job.result.id}>{job.name} · {job.private_ip}</option>{/each}
                 </select></label>
-                <label>Target port<input type="number" bind:value={routePort} min="1" max="65535" required /></label>
+                <label>{t("Target port")}<input type="number" bind:value={routePort} min="1" max="65535" required /></label>
               </div>
-              <div class="form-footer"><p class="muted">Public DNS and routed addresses are managed separately.</p><button type="submit" class="primary" disabled={busy || !eligibleGuests.length}>Add route</button></div>
+              <div class="form-footer"><p class="muted">{t("Public DNS and routed addresses are managed separately.")}</p><button type="submit" class="primary" disabled={busy || !eligibleGuests.length}>{t("Add route")}</button></div>
             </form>
           </section>
           {/if}
           <section class="panel">
-            <div class="panel-heading"><h2>Configured access rules</h2><span class="muted">{edge.policy.http.length + edge.policy.tcp.length} rules</span></div>
-            {#if !edge.policy.http.length && !edge.policy.tcp.length}<p class="empty muted">No traffic is published through this edge.</p>
+            <div class="panel-heading"><h2>{t("Configured access rules")}</h2><span class="muted">{t('Rules: {count}', { count: edge.policy.http.length + edge.policy.tcp.length })}</span></div>
+            {#if !edge.policy.http.length && !edge.policy.tcp.length}<p class="empty muted">{t("No traffic is published through this edge.")}</p>
             {:else}
               <div class="table-scroll"><table>
-                <thead><tr><th>Endpoint</th><th>Protocol</th><th>Target</th><th>Action</th></tr></thead>
+                <thead><tr><th>{t("Endpoint")}</th><th>{t("Protocol")}</th><th>{t("Target")}</th><th>{t("Action")}</th></tr></thead>
                 <tbody>
                   {#each edge.policy.http as route, index (route.hostname)}
-                    <tr><td><strong>{route.hostname}</strong></td><td>HTTP</td><td>{eligibleGuests.find((job) => job.result.id === route.vm)?.name ?? route.vm}:{route.port}</td><td>{#if route.managed}<small>Managed by instance</small>{:else}<button type="button" class="secondary" onclick={() => removeRoute('http', index)} disabled={busy}>Remove</button>{/if}</td></tr>
+                    <tr><td><strong>{route.hostname}</strong></td><td>HTTP</td><td>{eligibleGuests.find((job) => job.result.id === route.vm)?.name ?? route.vm}:{route.port}</td><td>{#if route.managed}<small>{t("Managed by instance")}</small>{:else}<button type="button" class="secondary" onclick={() => removeRoute('http', index)} disabled={busy}>{t("Remove")}</button>{/if}</td></tr>
                   {/each}
                   {#each edge.policy.tcp as route, index (route.public)}
-                    <tr><td><strong>{route.public}</strong></td><td>TCP</td><td>{eligibleGuests.find((job) => job.result.id === route.vm)?.name ?? route.vm}:{route.port}</td><td><button type="button" class="secondary" onclick={() => removeRoute('tcp', index)} disabled={busy}>Remove</button></td></tr>
+                    <tr><td><strong>{route.public}</strong></td><td>TCP</td><td>{eligibleGuests.find((job) => job.result.id === route.vm)?.name ?? route.vm}:{route.port}</td><td><button type="button" class="secondary" onclick={() => removeRoute('tcp', index)} disabled={busy}>{t("Remove")}</button></td></tr>
                   {/each}
                 </tbody>
               </table></div>
@@ -620,16 +720,17 @@
 
 <dialog bind:this={deleteDialog} aria-labelledby="delete-title" aria-describedby="delete-impact">
   {#if selectedInstance}
+    {@const [confirmBefore, confirmAfter] = t('Type {name} exactly to confirm.').split('{name}')}
     <form onsubmit={removeInstance}>
-      <h2 id="delete-title">Delete instance</h2>
-      <p id="delete-impact" class="muted">This permanently deletes the instance, its managed disks, and its access rules.</p>
+      <h2 id="delete-title">{t("Delete instance")}</h2>
+      <p id="delete-impact" class="muted">{t("This permanently deletes the instance, its managed disks, and its access rules.")}</p>
       <label>
-        <span>Type <strong class="delete-name">{selectedInstance.name}</strong> exactly to confirm.</span>
+        <span>{confirmBefore}<strong class="delete-name">{selectedInstance.name}</strong>{confirmAfter}</span>
         <input bind:this={confirmationInput} bind:value={confirmation} autocomplete="off" autocapitalize="none" spellcheck="false" disabled={busy} required />
       </label>
       <div class="dialog-actions">
-        <button type="button" class="secondary" onclick={() => deleteDialog.close()} disabled={busy}>Cancel</button>
-        <button type="submit" class="danger" disabled={busy || confirmation !== selectedInstance.name}>Delete instance</button>
+        <button type="button" class="secondary" onclick={() => deleteDialog.close()} disabled={busy}>{t("Cancel")}</button>
+        <button type="submit" class="danger" disabled={busy || confirmation !== selectedInstance.name}>{t("Delete instance")}</button>
       </div>
     </form>
   {/if}
@@ -671,7 +772,10 @@
   .dialog-actions { display: flex; justify-content: end; gap: .6rem; }
   .sidebar button { width: 100%; border: 0; background: transparent; color: #c0d5c8; text-align: left; }
   .sidebar button:hover, .sidebar button.active { background: #29493b; color: #edf8ed; }
-  .signout { margin-top: auto; }
+  .sidebar-footer { display: grid; gap: .55rem; margin-top: auto; }
+  .language-picker { font-size: .78rem; }
+  .auth-form .language-picker { justify-self: end; min-width: 8rem; }
+  .sidebar .language-picker select { color: #eaf7ec; background: #29493b; border-color: #547263; }
   .workspace { width: min(100%, 88rem); margin-inline: auto; padding: clamp(1.2rem, 3vw, 3rem); }
   .page-title, .panel-heading, .form-footer { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
   .page-title { margin-bottom: 1.7rem; }
@@ -720,6 +824,9 @@
   .inline-form { display: flex; align-items: end; gap: .6rem; }
   .error { margin-bottom: .7rem; padding: .7rem .85rem; border: 1px solid #f1c9c1; border-radius: .5rem; background: #fff2ee; color: #832f20; }
   .notice { padding: .7rem .85rem; border-radius: .5rem; background: #e6f4df; color: #24523b; }
+  .account-panel { max-width: 35rem; }
+  .account-form { display: grid; gap: .85rem; }
+  .account-form button { justify-self: start; }
   .empty { padding: 1.3rem; }
   @media (max-width: 740px) {
     .auth-shell, .console { grid-template-columns: minmax(0, 1fr); }
@@ -731,7 +838,8 @@
     .sidebar { position: static; height: auto; flex-flow: row wrap; align-items: center; gap: .65rem; padding: .85rem; }
     nav { order: 3; grid-template-columns: 1fr 1fr; width: 100%; }
     .nav-group { grid-column: 1 / -1; }
-    .sidebar .signout { width: auto; margin: 0 0 0 auto; }
+    .sidebar-footer { display: flex; align-items: end; gap: .65rem; margin: 0 0 0 auto; }
+    .sidebar .signout { width: auto; }
   }
   @media (max-width: 420px) {
     .form-grid { grid-template-columns: 1fr; }

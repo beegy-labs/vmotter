@@ -30,6 +30,11 @@ token, or set `VMOTTER_ADMIN_PASSWORD_HASH` to use a separate Argon2id
 password hash. Set a separate password before exposing the dashboard
 through an HTTPS proxy.
 
+Change the administrator password under **Settings → Account**. The change
+revokes browser sessions and stores the Argon2id hash in PostgreSQL. The
+dashboard uses the browser language by default and remembers its language
+selector between visits.
+
 ```sh
 target/debug/vmotter serve --config /path/to/controller.json
 ```

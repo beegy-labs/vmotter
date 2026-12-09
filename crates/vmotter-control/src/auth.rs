@@ -1,5 +1,6 @@
+use crate::jobs;
 use anyhow::{Context, Result, ensure};
-use argon2::{Argon2, PasswordHash, PasswordVerifier};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
     Json,
     extract::{Request, State},
@@ -8,10 +9,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
+use serde_json::json;
 use std::{
     collections::HashMap,
     env,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -24,18 +26,27 @@ const SESSION_SECONDS: u64 = 8 * 60 * 60;
 struct SessionState {
     active: HashMap<Uuid, Instant>,
     last_login_attempt: Option<Instant>,
+    last_password_attempt: Option<Instant>,
 }
 
 pub(crate) struct Auth {
     token: String,
     password_hash: Option<String>,
     sessions: Mutex<SessionState>,
+    credential_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct Login {
     username: String,
     password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChangePassword {
+    current_password: String,
+    new_password: String,
 }
 
 impl Auth {
@@ -58,6 +69,7 @@ impl Auth {
             token,
             password_hash,
             sessions: Mutex::default(),
+            credential_gate: Arc::default(),
         })
     }
 
@@ -79,6 +91,17 @@ impl Auth {
             .active
             .get(&session)
             .is_some_and(|expiry| *expiry > Instant::now())
+    }
+
+    fn verify_password(&self, password: &str, stored: Option<&str>) -> bool {
+        match stored.or(self.password_hash.as_deref()) {
+            Some(hash) => PasswordHash::new(hash).ok().is_some_and(|hash| {
+                Argon2::default()
+                    .verify_password(password.as_bytes(), &hash)
+                    .is_ok()
+            }),
+            None => bool::from(password.as_bytes().ct_eq(self.token.as_bytes())),
+        }
     }
 }
 
@@ -143,7 +166,7 @@ pub(crate) async fn authenticate(
 }
 
 pub(crate) async fn login(
-    State(auth): State<std::sync::Arc<Auth>>,
+    State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
     Json(input): Json<Login>,
 ) -> Response {
@@ -168,20 +191,21 @@ pub(crate) async fn login(
         }
         sessions.last_login_attempt = Some(now);
     }
+    let _gate = auth.credential_gate.lock().await;
     let verifier = auth.clone();
-    let verified = tokio::task::spawn_blocking(move || {
-        let password_matches = match &verifier.password_hash {
-            Some(hash) => PasswordHash::new(hash).ok().is_some_and(|hash| {
-                Argon2::default()
-                    .verify_password(input.password.as_bytes(), &hash)
-                    .is_ok()
-            }),
-            None => bool::from(input.password.as_bytes().ct_eq(verifier.token.as_bytes())),
-        };
-        password_matches && input.username == "admin"
+    let verified = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let row = jobs::connect()?.query_one(
+            "SELECT password_hash FROM vmotter.admin_password WHERE id",
+            &[],
+        )?;
+        let hash: Option<&str> = row.get(0);
+        Ok(verifier.verify_password(&input.password, hash) && input.username == "admin")
     })
-    .await
-    .unwrap_or(false);
+    .await;
+    let verified = match verified {
+        Ok(Ok(verified)) => verified,
+        _ => return credential_error(StatusCode::SERVICE_UNAVAILABLE, "account_unavailable"),
+    };
     if !verified {
         return (StatusCode::UNAUTHORIZED, "Incorrect username or password.").into_response();
     }
@@ -207,6 +231,82 @@ pub(crate) async fn login(
         .active
         .insert(id, now + Duration::from_secs(SESSION_SECONDS));
     session_response(Some(id))
+}
+
+pub(crate) async fn change_password(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Json(input): Json<ChangePassword>,
+) -> Response {
+    if !same_origin(&headers) {
+        return credential_error(StatusCode::FORBIDDEN, "invalid_origin");
+    }
+    let gate = auth.credential_gate.clone().lock_owned().await;
+    if !auth.accepts_session(&headers) {
+        return credential_error(StatusCode::UNAUTHORIZED, "sign_in_required");
+    }
+    if input.current_password.is_empty()
+        || input.current_password.len() > 512
+        || input.new_password.chars().count() < 12
+        || input.new_password.len() > 512
+    {
+        return credential_error(StatusCode::BAD_REQUEST, "invalid_password_length");
+    }
+    if input.new_password == input.current_password {
+        return credential_error(StatusCode::BAD_REQUEST, "password_unchanged");
+    }
+    {
+        let mut sessions = auth.sessions.lock().expect("session state");
+        let now = Instant::now();
+        if sessions
+            .last_password_attempt
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return credential_error(StatusCode::TOO_MANY_REQUESTS, "password_rate_limited");
+        }
+        sessions.last_password_attempt = Some(now);
+    }
+    let verifier = auth.clone();
+    let updated = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let _gate = gate;
+        let mut db = jobs::connect()?;
+        let mut tx = db.transaction()?;
+        let row = tx.query_one(
+            "SELECT password_hash FROM vmotter.admin_password WHERE id FOR UPDATE",
+            &[],
+        )?;
+        if !verifier.verify_password(&input.current_password, row.get(0)) {
+            return Ok(false);
+        }
+        let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
+            .map_err(|_| anyhow::anyhow!("could not encode password salt"))?;
+        let hash = Argon2::default()
+            .hash_password(input.new_password.as_bytes(), &salt)
+            .map_err(|_| anyhow::anyhow!("could not hash admin password"))?
+            .to_string();
+        tx.execute(
+            "UPDATE vmotter.admin_password SET password_hash = $1 WHERE id",
+            &[&hash],
+        )?;
+        tx.commit()?;
+        verifier
+            .sessions
+            .lock()
+            .expect("session state")
+            .active
+            .clear();
+        Ok(true)
+    })
+    .await;
+    match updated {
+        Ok(Ok(true)) => session_response(None),
+        Ok(Ok(false)) => credential_error(StatusCode::BAD_REQUEST, "incorrect_current_password"),
+        _ => credential_error(StatusCode::SERVICE_UNAVAILABLE, "account_unavailable"),
+    }
+}
+
+fn credential_error(status: StatusCode, code: &'static str) -> Response {
+    (status, Json(json!({ "code": code }))).into_response()
 }
 
 pub(crate) async fn logout(
