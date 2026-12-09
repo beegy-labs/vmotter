@@ -1,5 +1,6 @@
 use crate::{
     auth::{self, Auth},
+    cloudflare,
     dns::DnsConfig,
     edge,
     jobs::{self, Job},
@@ -22,7 +23,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     env, fs,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path as FilePath, PathBuf},
     sync::Arc,
     time::Duration,
@@ -67,6 +68,8 @@ struct Config {
     #[serde(default)]
     cloudflare_zone: Option<String>,
     #[serde(default)]
+    public_vm_https: bool,
+    #[serde(default)]
     dashboard_hosts: Option<DashboardHosts>,
     #[serde(default)]
     ssh_user_ca: Option<PathBuf>,
@@ -98,6 +101,7 @@ struct App {
     slots: Arc<Semaphore>,
     edge_token: Option<Arc<str>>,
     managed_ssh: Option<Arc<ssh::Access>>,
+    cloudflare: Option<Arc<cloudflare::Integration>>,
     auth: Arc<Auth>,
 }
 
@@ -132,7 +136,10 @@ struct CreateRequest {
 struct DomainSettings {
     private_suffix: Option<String>,
     cloudflare_zone: Option<String>,
+    public_zone: Option<String>,
+    default_dns_region: Option<String>,
     cloudflare_enabled: bool,
+    public_vm_https: bool,
     http_port: u16,
     private_load_balancers: bool,
 }
@@ -219,12 +226,16 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         ensure!(
             config.dns.is_some()
                 && edge_token.is_some()
-                && zone.len() <= 208
+                && zone.len() <= 182
                 && zone.contains('.')
                 && vmotter_edge::valid_hostname(zone),
             "Cloudflare publishing requires a valid zone, private DNS, and an edge agent"
         );
     }
+    ensure!(
+        !config.public_vm_https || config.cloudflare_zone.is_some(),
+        "VM HTTPS requires an ingress zone"
+    );
     let managed_ssh = config
         .ssh_user_ca
         .clone()
@@ -242,6 +253,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         slots: Arc::new(Semaphore::new(1)),
         edge_token: edge_token.map(Arc::from),
         managed_ssh,
+        cloudflare: cloudflare::Integration::from_env()?.map(Arc::new),
         auth: auth.clone(),
     };
     runtime::Builder::new_multi_thread()
@@ -295,6 +307,23 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                     }
                 });
             }
+            if let Some(cloudflare) = app.cloudflare.clone() {
+                let config = app.config.clone();
+                task::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(30));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        interval.tick().await;
+                        let cloudflare = cloudflare.clone();
+                        let config = config.clone();
+                        match task::spawn_blocking(move || cloudflare.sync(config.dns.as_ref())).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => eprintln!("VMOtter could not sync Cloudflare DNS: {error:#}"),
+                            Err(error) => eprintln!("VMOtter Cloudflare task failed: {error}"),
+                        }
+                    }
+                });
+            }
             let shared = Router::new()
                 .route("/workers", get(workers))
                 .route("/workers/capacity", get(worker_capacities))
@@ -308,7 +337,11 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                     "/workers/{name}/cpu-allocation",
                     axum::routing::put(set_cpu_allocation),
                 )
-                .route("/settings/domains", axum::routing::put(save_domain_settings));
+                .route("/settings/domains", axum::routing::put(save_domain_settings))
+                .route("/settings/cloudflare", get(cloudflare_settings).put(save_cloudflare))
+                .route("/settings/cloudflare/zones", post(cloudflare_zones))
+                .route("/settings/domains/region", axum::routing::put(save_dns_region))
+                .route("/settings/domains/regions/{region}", axum::routing::put(save_regional_ingress));
             let workloads = Router::new()
                 .route("/jobs", get(list_jobs).post(create_job))
                 .route("/instances", get(list_instances))
@@ -547,18 +580,145 @@ async fn workers(State(app): State<App>) -> Json<Vec<WorkerSummary>> {
     )
 }
 
+fn public_zone(config: &Config) -> Result<Option<String>> {
+    Ok(cloudflare::selected_zone()?.or_else(|| config.cloudflare_zone.clone()))
+}
+
+async fn cloudflare_settings(
+    State(app): State<App>,
+) -> Result<Json<cloudflare::Settings>, ApiError> {
+    task::spawn_blocking(move || cloudflare::Integration::view(app.cloudflare.as_deref()))
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(internal)
+}
+
+async fn cloudflare_zones(
+    State(app): State<App>,
+    Json(input): Json<cloudflare::VerifyRequest>,
+) -> Result<Json<Vec<cloudflare::Zone>>, ApiError> {
+    let integration = app.cloudflare.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Cloudflare DNS is disabled.",
+    ))?;
+    task::spawn_blocking(move || integration.verify(input))
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(|error| {
+            eprintln!("VMOtter could not list Cloudflare zones: {error:#}");
+            (
+                StatusCode::BAD_REQUEST,
+                "Check the Cloudflare token and Zone Read permission.",
+            )
+        })
+}
+
+async fn save_cloudflare(
+    State(app): State<App>,
+    Json(input): Json<cloudflare::SaveRequest>,
+) -> Result<StatusCode, ApiError> {
+    let integration = app.cloudflare.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Cloudflare DNS is disabled.",
+    ))?;
+    let reconciler = integration.clone();
+    task::spawn_blocking(move || integration.save(input))
+        .await
+        .map_err(internal)?
+        .map_err(|error| {
+            eprintln!("VMOtter could not save Cloudflare DNS settings: {error:#}");
+            (
+                StatusCode::BAD_REQUEST,
+                "Could not save Cloudflare DNS settings. Check the zone and token permissions.",
+            )
+        })?;
+    task::spawn_blocking(move || {
+        if let Err(error) = reconciler.sync(app.config.dns.as_ref()) {
+            eprintln!("VMOtter could not sync Cloudflare DNS: {error:#}");
+        }
+    });
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn domain_settings(State(app): State<App>) -> Result<Json<DomainSettings>, ApiError> {
-    let (enabled, http_port) = task::spawn_blocking(jobs::domain_settings)
+    task::spawn_blocking(move || -> Result<DomainSettings> {
+        let (enabled, http_port) = jobs::domain_settings()?;
+        let public_zone = public_zone(&app.config)?;
+        Ok(DomainSettings {
+            private_suffix: app.config.dns.as_ref().map(|dns| dns.suffix.clone()),
+            cloudflare_zone: app.config.cloudflare_zone.clone(),
+            cloudflare_enabled: enabled && app.config.cloudflare_zone.is_some(),
+            public_vm_https: app.config.public_vm_https
+                && public_zone == app.config.cloudflare_zone,
+            public_zone,
+            default_dns_region: jobs::default_dns_region()?,
+            http_port,
+            private_load_balancers: private_balancer_suffix(&app.config).is_some(),
+        })
+    })
+    .await
+    .map_err(internal)?
+    .map(Json)
+    .map_err(internal)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegionSettings {
+    region: String,
+}
+
+async fn save_dns_region(Json(input): Json<RegionSettings>) -> Result<StatusCode, ApiError> {
+    let region = input.region.trim().to_owned();
+    if !crate::dns::valid_region(&region) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Use a lowercase DNS label for the region.",
+        ));
+    }
+    task::spawn_blocking(move || jobs::save_dns_region(&region))
         .await
         .map_err(internal)?
         .map_err(internal)?;
-    Ok(Json(DomainSettings {
-        private_suffix: app.config.dns.as_ref().map(|dns| dns.suffix.clone()),
-        cloudflare_zone: app.config.cloudflare_zone.clone(),
-        cloudflare_enabled: enabled && app.config.cloudflare_zone.is_some(),
-        http_port,
-        private_load_balancers: private_balancer_suffix(&app.config).is_some(),
-    }))
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegionIngress {
+    address: Option<IpAddr>,
+}
+
+async fn save_regional_ingress(
+    State(app): State<App>,
+    Path(region): Path<String>,
+    Json(input): Json<RegionIngress>,
+) -> Result<StatusCode, ApiError> {
+    if !crate::dns::valid_region(&region)
+        || input
+            .address
+            .is_some_and(|ip| !cloudflare::valid_ingress(ip))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Enter a valid region and a public IP address.",
+        ));
+    }
+    task::spawn_blocking(move || -> Result<()> {
+        jobs::save_regional_ingress(&region, input.address)?;
+        if let Some(integration) = &app.cloudflare
+            && let Err(error) = integration.sync(app.config.dns.as_ref())
+        {
+            eprintln!("VMOtter could not sync Cloudflare DNS: {error:#}");
+        }
+        Ok(())
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn save_domain_settings(
@@ -722,6 +882,9 @@ struct JobView {
     job: Job,
     dns_name: Option<String>,
     dns_alias_name: Option<String>,
+    public_dns_name: Option<String>,
+    public_dns_linked: bool,
+    public_dns_wildcard: bool,
     can_edit_dns: bool,
     private_ip: Option<std::net::Ipv4Addr>,
     managed_ssh: bool,
@@ -742,14 +905,29 @@ async fn job_views(
     let views = task::spawn_blocking(move || -> Result<Vec<JobView>> {
         let dns = app.config.dns.as_ref();
         let published = dns.and_then(|dns| dns.published().ok()).unwrap_or_default();
+        let public_zone = public_zone(&app.config)?;
+        let linked = app
+            .cloudflare
+            .as_ref()
+            .map(|integration| integration.linked())
+            .unwrap_or_default();
+        let wildcards = app
+            .cloudflare
+            .as_ref()
+            .map(|integration| integration.wildcards())
+            .unwrap_or_default();
         Ok(load()?
             .into_iter()
             .map(|job| {
-                let dns_name = dns.and_then(|dns| {
-                    let instance = job.result.as_ref()?;
-                    let id = Uuid::parse_str(instance["id"].as_str()?).ok()?;
-                    let name = format!("cloud.private.{id}.{}", dns.suffix);
-                    published.contains_key(&name).then_some(name)
+                let dns_name = dns.map(|dns| {
+                    crate::dns::private_name(
+                        &job.private_dns_label,
+                        job.dns_region.as_deref(),
+                        &dns.suffix,
+                    )
+                });
+                let public_dns_name = public_zone.as_ref().map(|zone| {
+                    crate::dns::public_name(&job.public_dns_label, job.dns_region.as_deref(), zone)
                 });
                 let private_ip = dns_name
                     .as_ref()
@@ -772,12 +950,21 @@ async fn job_views(
                         .as_ref()
                         .is_some_and(|result| result["ssh_host_key"].is_string());
                 JobView {
-                    job,
                     managed_ssh,
                     can_edit_dns,
                     dns_alias_name,
                     dns_name,
+                    public_dns_linked: public_dns_name
+                        .as_ref()
+                        .is_some_and(|name| linked.contains(name)),
+                    public_dns_wildcard: public_zone.as_ref().is_some_and(|zone| {
+                        job.dns_region.as_deref().is_some_and(|region| {
+                            wildcards.contains(&crate::dns::public_name("*", Some(region), zone))
+                        })
+                    }),
+                    public_dns_name,
                     private_ip,
+                    job,
                 }
             })
             .collect())
@@ -883,7 +1070,7 @@ async fn create_job(
             .name
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
-    if !known || !valid_name || (private_dns && !vmotter_edge::valid_hostname(&input.name)) {
+    if !known || !valid_name {
         return Err((
             StatusCode::BAD_REQUEST,
             "Select a configured worker and image, and enter a valid VM name.",
@@ -895,25 +1082,27 @@ async fn create_job(
             "Enter an HTTP port between 1 and 65535.",
         ));
     }
-    let (enabled, default_port) = task::spawn_blocking(jobs::domain_settings)
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
-    let public_hostname = app
-        .config
-        .cloudflare_zone
-        .as_ref()
-        .filter(|_| enabled)
-        .map(|zone| format!("vm-{}.{zone}", input.name));
-    if input.publish_http && public_hostname.is_none() {
+    let config = app.config.clone();
+    let (enabled, default_port, public_zone) = task::spawn_blocking(move || -> Result<_> {
+        let (enabled, default_port) = jobs::domain_settings()?;
+        Ok((enabled, default_port, public_zone(&config)?))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    if input.publish_http
+        && (!enabled
+            || public_zone.is_none()
+            || public_zone != app.config.cloudflare_zone
+            || !app.config.public_vm_https)
+    {
         return Err((
             StatusCode::CONFLICT,
-            "Enable the Cloudflare domain under Domains before publishing.",
+            "Configure HTTPS for the public VM namespace before publishing.",
         ));
     }
     let domains = jobs::LaunchDomains {
-        private_alias: private_dns.then(|| input.name.clone()),
-        public_hostname,
+        public_zone,
         public_http_port: input
             .publish_http
             .then_some(input.public_http_port.unwrap_or(default_port)),

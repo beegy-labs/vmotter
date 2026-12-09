@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::{Ipv4Addr, SocketAddrV4},
 };
 use uuid::Uuid;
@@ -164,6 +164,40 @@ impl Desired {
                 .collect(),
         }
     }
+}
+
+pub(crate) fn public_ssh_routes() -> Result<Option<BTreeMap<Uuid, Ipv4Addr>>> {
+    let row = jobs::connect()?.query_one(
+        "SELECT policy, COALESCE(status->>'applied' = 'true', false)
+         FROM vmotter.edge_policy WHERE id",
+        &[],
+    )?;
+    let desired: Desired = serde_json::from_value(row.get(0))?;
+    let mut routes = BTreeMap::new();
+    for route in desired.tcp {
+        let address = *route.public.ip();
+        if route.public.port() == 22 && route.port == 22 && public_address(address) {
+            routes
+                .entry(route.vm)
+                .and_modify(|ip: &mut Ipv4Addr| *ip = (*ip).min(address))
+                .or_insert(address);
+        }
+    }
+    let applied: bool = row.get(1);
+    Ok((routes.is_empty() || applied).then_some(routes))
+}
+
+pub(crate) fn public_address(address: Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    !(a == 0
+        || a >= 224
+        || address.is_private()
+        || address.is_loopback()
+        || address.is_link_local()
+        || address.is_documentation()
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 198 && (18..=19).contains(&b))
+        || (a == 192 && b == 0 && c == 0))
 }
 
 pub(crate) fn state() -> Result<Value> {

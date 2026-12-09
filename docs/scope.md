@@ -68,7 +68,8 @@ can live in a shared crate when both sides have a working protocol.
   and firewall policy.
 - On the management node, associate the VM UUID with its VXLAN NIC MAC
   address. Resolve the active lease on that guest network from DHCP
-  and publish `cloud.private.<vm-uuid>.example.com` in internal DNS.
+  and publish `<private-id>.private.example.com` in internal DNS. Reserve
+  `<public-id>.public.example.com` with an independently generated label.
   Keep the name stable and replace its A record on a lease change.
   Remove stale records when a lease expires or an instance is deleted.
   Use the internal NIC identity for this record when a VM has two NICs.

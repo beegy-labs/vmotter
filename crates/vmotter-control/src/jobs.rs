@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use postgres::{Client, Config, NoTls, Row, config::Host};
 use serde::Serialize;
-use std::{collections::BTreeMap, env, time::Duration};
+use std::{collections::BTreeMap, env, net::IpAddr, time::Duration};
 use uuid::Uuid;
 use vmotter_worker::VmSize;
 
@@ -18,7 +18,9 @@ pub struct Job {
     pub(crate) automatic: bool,
     pub(crate) lan: bool,
     pub(crate) dns_alias: Option<String>,
-    launch_dns_alias: Option<String>,
+    pub(crate) private_dns_label: String,
+    pub(crate) public_dns_label: String,
+    pub(crate) dns_region: Option<String>,
     pub(crate) public_hostname: Option<String>,
     public_http_port: Option<i32>,
     pub(crate) deletion_state: Option<String>,
@@ -31,6 +33,8 @@ pub struct Job {
 
 impl From<Row> for Job {
     fn from(row: Row) -> Self {
+        let dns_alias: Option<String> = row.get("dns_alias");
+        let legacy_alias: Option<String> = row.get("launch_dns_alias");
         Self {
             id: row.get("id"),
             request_id: row.get("request_id"),
@@ -40,8 +44,10 @@ impl From<Row> for Job {
             status: row.get("status"),
             automatic: row.get("automatic"),
             lan: row.get("lan"),
-            dns_alias: row.get("dns_alias"),
-            launch_dns_alias: row.get("launch_dns_alias"),
+            dns_alias: dns_alias.filter(|alias| Some(alias) != legacy_alias.as_ref()),
+            private_dns_label: row.get("private_dns_label"),
+            public_dns_label: row.get("public_dns_label"),
+            dns_region: row.get("dns_region"),
             public_hostname: row.get("public_hostname"),
             public_http_port: row.get("public_http_port"),
             deletion_state: row.get("deletion_state"),
@@ -90,7 +96,46 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/007_instance_domains.sql"))?;
     transaction.batch_execute(include_str!("../migrations/008_admin_password.sql"))?;
     transaction.batch_execute(include_str!("../migrations/009_admin_sessions.sql"))?;
+    transaction.batch_execute(include_str!(
+        "../migrations/010_instance_endpoint_labels.sql"
+    ))?;
+    transaction.batch_execute(include_str!("../migrations/011_separate_dns_labels.sql"))?;
+    backfill_dns_labels(&mut transaction)?;
+    transaction.batch_execute(include_str!("../migrations/012_cloudflare_dns.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/013_dns_regions.sql"))?;
     transaction.commit()?;
+    Ok(())
+}
+
+fn backfill_dns_labels(transaction: &mut postgres::Transaction<'_>) -> Result<()> {
+    for row in transaction.query(
+        "SELECT id, name, endpoint_label, public_hostname, public_http_port
+         FROM vmotter.jobs WHERE private_dns_label IS NULL OR public_dns_label IS NULL",
+        &[],
+    )? {
+        let id: Uuid = row.get("id");
+        let old_label: &str = row.get("endpoint_label");
+        let name: &str = row.get("name");
+        let old_public: Option<&str> = row.get("public_hostname");
+        let public_http_port: Option<i32> = row.get("public_http_port");
+        let (private, public) = crate::dns::new_labels();
+        let public_hostname = old_public.map(|old| {
+            if public_http_port.is_none() {
+                let zone = old
+                    .strip_prefix(&format!("{old_label}.public."))
+                    .or_else(|| old.strip_prefix(&format!("vm-{name}.")));
+                if let Some(zone) = zone {
+                    return crate::dns::public_name(&public, None, zone);
+                }
+            }
+            old.to_owned()
+        });
+        transaction.execute(
+            "UPDATE vmotter.jobs SET private_dns_label = $2, public_dns_label = $3,
+             public_hostname = $4 WHERE id = $1",
+            &[&id, &private, &public, &public_hostname],
+        )?;
+    }
     Ok(())
 }
 
@@ -100,6 +145,68 @@ pub(crate) fn domain_settings() -> Result<(bool, u16)> {
         &[],
     )?;
     Ok((row.get(0), row.get::<_, i32>(1) as u16))
+}
+
+pub(crate) fn default_dns_region() -> Result<Option<String>> {
+    Ok(connect()?
+        .query_one(
+            "SELECT default_dns_region FROM vmotter.domain_settings WHERE id",
+            &[],
+        )?
+        .get(0))
+}
+
+pub(crate) fn save_dns_region(region: &str) -> Result<()> {
+    let mut client = connect()?;
+    let mut tx = client.transaction()?;
+    tx.execute(
+        "UPDATE vmotter.domain_settings SET default_dns_region = $1 WHERE id",
+        &[&region],
+    )?;
+    tx.execute(
+        "UPDATE vmotter.jobs SET dns_region = $1, public_hostname = CASE
+           WHEN public_http_port IS NULL AND public_hostname LIKE public_dns_label || '.public.%'
+           THEN public_dns_label || '.' || $1 || substring(public_hostname from length(public_dns_label) + 1)
+           ELSE public_hostname END
+         WHERE dns_region IS NULL AND deletion_state IS DISTINCT FROM 'deleted'",
+        &[&region],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn regional_ingress() -> Result<BTreeMap<String, IpAddr>> {
+    connect()?
+        .query(
+            "SELECT region, address FROM vmotter.dns_region_ingress",
+            &[],
+        )?
+        .into_iter()
+        .map(|row| {
+            let address: &str = row.get(1);
+            Ok((
+                row.get(0),
+                address.parse().context("invalid stored region address")?,
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn save_regional_ingress(region: &str, address: Option<IpAddr>) -> Result<()> {
+    let mut db = connect()?;
+    if let Some(address) = address {
+        db.execute(
+            "INSERT INTO vmotter.dns_region_ingress (region, address) VALUES ($1, $2)
+             ON CONFLICT (region) DO UPDATE SET address = excluded.address",
+            &[&region, &address.to_string()],
+        )?;
+    } else {
+        db.execute(
+            "DELETE FROM vmotter.dns_region_ingress WHERE region = $1",
+            &[&region],
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn save_domain_settings(enabled: bool, port: Option<u16>) -> Result<()> {
@@ -162,8 +269,7 @@ pub fn queue_create(request_id: Uuid, host: &str, name: &str, image: &str) -> Re
 
 #[derive(Default)]
 pub(crate) struct LaunchDomains {
-    pub(crate) private_alias: Option<String>,
-    pub(crate) public_hostname: Option<String>,
+    pub(crate) public_zone: Option<String>,
     pub(crate) public_http_port: Option<u16>,
 }
 
@@ -187,22 +293,26 @@ pub(crate) fn queue_sized(
     );
     let mut client = connect()?;
     let mut transaction = client.transaction()?;
-    if let Some(hostname) = &domains.public_hostname {
-        crate::edge::reserve_hostname(
-            &mut transaction,
-            hostname,
-            request_id,
-            domains.public_http_port.is_some(),
-        )?;
-    }
+    let id = Uuid::new_v4();
+    let (private_dns_label, public_dns_label) = crate::dns::new_labels();
+    let region: Option<String> = transaction
+        .query_one(
+            "SELECT default_dns_region FROM vmotter.domain_settings WHERE id FOR SHARE",
+            &[],
+        )?
+        .get(0);
+    let public_hostname = domains
+        .public_zone
+        .as_ref()
+        .map(|zone| crate::dns::public_name(&public_dns_label, region.as_deref(), zone));
     let public_http_port = domains.public_http_port.map(i32::from);
-    transaction.execute(
+    let inserted = transaction.execute(
         "INSERT INTO vmotter.jobs (id, request_id, host, name, image, vcpus, memory_mib, automatic, lan,
-         dns_alias, launch_dns_alias, public_hostname, public_http_port)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)
+         private_dns_label, public_dns_label, public_hostname, public_http_port, dns_region)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (request_id) DO NOTHING",
         &[
-            &Uuid::new_v4(),
+            &id,
             &request_id,
             &host,
             &name,
@@ -211,11 +321,23 @@ pub(crate) fn queue_sized(
             &(size.memory_mib as i32),
             &automatic,
             &lan,
-            &domains.private_alias,
-            &domains.public_hostname,
+            &private_dns_label,
+            &public_dns_label,
+            &public_hostname,
             &public_http_port,
+            &region,
         ],
     )?;
+    if inserted != 0
+        && let Some(hostname) = &public_hostname
+    {
+        crate::edge::reserve_hostname(
+            &mut transaction,
+            hostname,
+            request_id,
+            public_http_port.is_some(),
+        )?;
+    }
     let job = Job::from(transaction.query_one(
         "SELECT * FROM vmotter.jobs WHERE request_id = $1",
         &[&request_id],
@@ -227,8 +349,7 @@ pub(crate) fn queue_sized(
             && job.image == image
             && job.size == size
             && job.lan == lan
-            && job.launch_dns_alias == domains.private_alias
-            && job.public_hostname == domains.public_hostname
+            && job.public_hostname.is_some() == domains.public_zone.is_some()
             && job.public_http_port == public_http_port,
         "request ID already identifies a different create request"
     );
@@ -430,10 +551,25 @@ pub(crate) fn dispatch_deletion(id: Uuid, execute: impl FnOnce(&Job) -> Result<(
     Ok(())
 }
 
+pub(crate) fn dns_targets() -> Result<Vec<(Uuid, String, Option<String>)>> {
+    Ok(connect()?
+        .query(
+            "SELECT (result->>'id')::uuid, public_dns_label, dns_region FROM vmotter.jobs
+         WHERE status = 'succeeded' AND deletion_state IS NULL AND result ? 'id'",
+            &[],
+        )?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect())
+}
+
 pub(crate) fn created_instances() -> Result<Vec<serde_json::Value>> {
     Ok(connect()?
         .query(
-            "SELECT result || jsonb_build_object('dns_alias', dns_alias) FROM vmotter.jobs WHERE status = 'succeeded' AND deletion_state IS NULL AND result IS NOT NULL",
+            "SELECT result || jsonb_build_object(
+              'dns_alias', CASE WHEN dns_alias IS DISTINCT FROM launch_dns_alias THEN dns_alias END,
+              'private_dns_label', private_dns_label, 'dns_region', dns_region
+            ) FROM vmotter.jobs WHERE status = 'succeeded' AND deletion_state IS NULL AND result IS NOT NULL",
             &[],
         )?
         .into_iter()

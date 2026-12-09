@@ -145,25 +145,92 @@ fn active_addresses(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid
         .collect()
 }
 
-fn records(suffix: &str, leases: &str, instances: &[Value], now: u64) -> String {
-    let entries: BTreeMap<_, _> = active_addresses(leases, instances, now)
-        .into_iter()
-        .collect();
-    let mut output = String::from("# Managed by VMOtter\n");
-    for (id, address) in &entries {
-        output.push_str(&format!("{address} cloud.private.{id}.{suffix}\n"));
+fn random_label() -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let random = Uuid::new_v4();
+    let bytes = random.as_bytes();
+    let mut label = String::with_capacity(16);
+    // Both slices exclude the UUID version and variant, leaving 80 random bits.
+    for chunk in [&bytes[..5], &bytes[9..14]] {
+        let bits = chunk
+            .iter()
+            .fold(0u64, |bits, &byte| (bits << 8) | u64::from(byte));
+        for shift in (0..40).step_by(5).rev() {
+            label.push(char::from(ALPHABET[((bits >> shift) & 31) as usize]));
+        }
     }
+    label
+}
+
+pub(crate) fn new_labels() -> (String, String) {
+    let private = random_label();
+    loop {
+        let public = random_label();
+        if public != private {
+            return (private, public);
+        }
+    }
+}
+
+pub(crate) fn valid_region(region: &str) -> bool {
+    (1..=32).contains(&region.len())
+        && region
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && region
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && region
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+pub(crate) fn private_name(label: &str, region: Option<&str>, suffix: &str) -> String {
+    match region {
+        Some(region) => format!("{label}.{region}.private.{suffix}"),
+        None => format!("{label}.private.{suffix}"),
+    }
+}
+
+pub(crate) fn public_name(label: &str, region: Option<&str>, zone: &str) -> String {
+    match region {
+        Some(region) => format!("{label}.{region}.public.{zone}"),
+        None => format!("{label}.public.{zone}"),
+    }
+}
+
+fn records(suffix: &str, leases: &str, instances: &[Value], now: u64) -> String {
+    let entries = active_addresses(leases, instances, now);
+    let mut records = BTreeMap::new();
     for instance in instances {
-        let Some(alias) = instance["dns_alias"].as_str() else {
+        let Some(id) = instance["id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
             continue;
         };
-        let Some(id) = instance["id"].as_str() else {
+        let Some(address) = entries.get(&id) else {
             continue;
         };
-        let Some((_, address)) = entries.iter().find(|(uuid, _)| uuid.to_string() == id) else {
-            continue;
-        };
-        output.push_str(&format!("{address} {alias}.private.{suffix}\n"));
+        if let Some(label) = instance["private_dns_label"].as_str() {
+            let region = instance["dns_region"].as_str();
+            records.insert(private_name(label, region, suffix), address);
+            if region.is_some() {
+                records.insert(private_name(label, None, suffix), address);
+            }
+        }
+        if let Some(legacy_alias) = instance["dns_alias"].as_str() {
+            records
+                .entry(private_name(legacy_alias, None, suffix))
+                .or_insert(address);
+        }
+    }
+
+    let mut output = String::from("# Managed by VMOtter\n");
+    for (name, address) in records {
+        output.push_str(&format!("{address} {name}\n"));
     }
     output
 }
@@ -176,11 +243,14 @@ mod tests {
     #[test]
     fn tracks_a_changed_lease_and_removes_expired_addresses() {
         let id = "12c59dd2-0797-4dc6-b86a-216bb9101528";
-        let instances = [json!({"id": id, "private_mac": "52:54:00:AA:BB:CC"})];
+        let label = "c1f44ecc339a4eec";
+        let instances = [json!({
+            "id": id, "private_dns_label": label, "dns_region": "seoul", "private_mac": "52:54:00:AA:BB:CC"
+        })];
         let leases = "100 52:54:00:aa:bb:cc 192.0.2.10 worker *";
         assert!(
             records("example.com", leases, &instances, 99)
-                .contains(&format!("192.0.2.10 cloud.private.{id}.example.com"))
+                .contains(&format!("192.0.2.10 {label}.seoul.private.example.com"))
         );
         assert!(
             records(

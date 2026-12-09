@@ -1,4 +1,5 @@
 mod auth;
+mod cloudflare;
 mod dns;
 mod edge;
 mod jobs;

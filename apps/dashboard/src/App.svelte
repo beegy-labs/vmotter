@@ -1,6 +1,7 @@
 <script>
   import { onMount, tick } from 'svelte';
   import { initialLocale, locales, rememberLocale, translate } from './i18n.js';
+  import CloudflareDns from './CloudflareDns.svelte';
   import otter from './assets/otter.png';
 
   let locale = $state(initialLocale());
@@ -41,13 +42,12 @@
   let edge = $state(null);
   let balancer = $state(null);
   let domainSettings = $state(null);
+  let region = $state('');
   let cloudflareEnabled = $state(false);
   let publishHttp = $state(false);
   let publicHttpPort = $state(80);
   let sshInstance = $state(null);
   let SshTerminal = $state(null);
-  let dnsJob = $state('');
-  let alias = $state('');
   let image = $state('');
   let name = $state('');
   let requestId = $state('');
@@ -205,14 +205,15 @@
     busy = true;
     error = '';
     requestId ||= crypto.randomUUID();
+    const publish = publishHttp && domainSettings?.cloudflare_enabled && domainSettings.public_vm_https;
     try {
       await api('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           request_id: requestId, image, name, vcpus, memory_mib: memory * 1024,
-          publish_http: publishHttp,
-          public_http_port: publishHttp ? publicHttpPort : undefined
+          publish_http: Boolean(publish),
+          public_http_port: publish ? publicHttpPort : undefined
         })
       });
       requestId = '';
@@ -340,7 +341,32 @@
 
   function openDomains() {
     cloudflareEnabled = domainSettings?.cloudflare_enabled ?? false;
+    region = domainSettings?.default_dns_region ?? '';
     page = 'domains';
+  }
+
+  async function saveRegion(event) {
+    event.preventDefault();
+    if (busy) return;
+    busy = true;
+    error = '';
+    try {
+      await api('/api/settings/domains/region', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ region: region.trim() })
+      });
+      domainSettings = await api('/api/settings/domains');
+      region = domainSettings.default_dns_region;
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+    }
+  }
+
+  function dnsNamespace(kind, suffix) {
+    return [domainSettings?.default_dns_region, kind, suffix].filter(Boolean).join('.');
   }
 
   async function saveDomainSettings(event) {
@@ -454,21 +480,6 @@
     void writeEdge(policy);
   }
 
-  async function saveDns(event, job) {
-    event.preventDefault();
-    busy = true;
-    error = '';
-    try {
-      await api(`/api/jobs/${job.id}/dns`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ alias }) });
-      dnsJob = '';
-    } catch (failure) {
-      error = failure.message;
-    } finally {
-      busy = false;
-      await refresh();
-    }
-  }
-
   onMount(() => {
     api('/ui/config').then((config) => {
       ui = config;
@@ -502,9 +513,12 @@
                       <td>
                         {#if job.private_ip}<strong class="mono">{job.private_ip}</strong>
                         {:else}{job.can_edit_dns ? t('Waiting for DHCP') : '—'}{/if}
-                        {#if job.dns_alias_name ?? job.dns_name}<small class="dns-name">{job.dns_alias_name ?? job.dns_name}</small>{/if}
-                        {#if job.public_hostname}
-                          <small class="dns-name">{job.public_hostname} · {t(job.public_http_port ? 'Public HTTPS' : 'Reserved')}</small>
+                        {#if job.dns_name}<small class="dns-name">{job.dns_name}</small>{/if}
+                        {#if job.public_dns_name}
+                          <small class="dns-name">{job.public_dns_name} · {t(job.public_http_port && job.public_hostname === job.public_dns_name ? 'Public HTTPS' : job.public_dns_linked ? 'DNS published' : job.public_dns_wildcard ? 'Regional wildcard' : 'Reserved')}</small>
+                        {/if}
+                        {#if job.public_http_port && job.public_hostname && job.public_hostname !== job.public_dns_name}
+                          <small class="dns-name">{job.public_hostname} · {t('Existing HTTPS endpoint')}</small>
                         {/if}
                         {#if job.result?.id}<small class="mono">{job.result.id}</small>{/if}
                       </td>
@@ -515,7 +529,6 @@
                           {:else}
                             <small>{t('Managed SSH was not configured for this VM.')}</small>
                           {/if}
-                          {#if job.can_edit_dns}<button class="secondary" type="button" onclick={() => { dnsJob = job.id; alias = job.dns_alias ?? ''; }}>DNS</button>{/if}
                         {/if}
                         {#if manage && (!job.deletion_state || job.deletion_state === 'failed')}
                           <button class="secondary danger-text" type="button" onclick={() => askDelete(job)} disabled={busy}>{t(job.deletion_state === 'failed' ? 'Retry deletion' : 'Delete')}</button>
@@ -523,15 +536,6 @@
                         {#if !manage && ['queued', 'failed', 'running'].includes(job.status)}<button type="button" class="secondary" onclick={() => retry(job.id)} disabled={busy}>{t("Retry")}</button>{/if}
                       </td>
                     </tr>
-                    {#if manage && !job.deletion_state && dnsJob === job.id}
-                      <tr><td colspan="6">
-                        <form class="inline-form" onsubmit={(event) => saveDns(event, job)}>
-                          <label>{t("Private DNS alias")} <input bind:value={alias} maxlength="63" placeholder="web-01" /></label>
-                          <button type="submit" class="primary" disabled={busy}>{t("Save")}</button>
-                          <button class="secondary" type="button" onclick={() => (dnsJob = '')}>{t("Cancel")}</button>
-                        </form>
-                      </td></tr>
-                    {/if}
                   {/each}
                 </tbody>
               </table>
@@ -646,13 +650,13 @@
               <div><strong>{t("Private network")}</strong><p class="muted">VXLAN · DHCP</p></div>
               <div><strong>{t("Storage")}</strong><p class="muted">{t("24 GiB root disk · 100 GiB thin data disk")}</p></div>
               {#if domainSettings?.private_suffix}
-                <div><strong>{t("Private hostname")}</strong><p class="muted dns-name">{name || 'web-01'}.private.{domainSettings.private_suffix}</p></div>
+                <div><strong>{t("Private hostname")}</strong><p class="muted dns-name">{t('private-id')}.{dnsNamespace('private', domainSettings.private_suffix)}</p></div>
               {/if}
-              {#if domainSettings?.cloudflare_enabled}
-                <div><strong>{t("Cloudflare hostname")}</strong><p class="muted dns-name">vm-{name || 'web-01'}.{domainSettings.cloudflare_zone}</p></div>
+              {#if domainSettings?.public_zone}
+                <div><strong>{t("Public hostname")}</strong><p class="muted dns-name">{t('public-id')}.{dnsNamespace('public', domainSettings.public_zone)}</p></div>
               {/if}
             </div>
-            {#if domainSettings?.cloudflare_enabled}
+            {#if domainSettings?.cloudflare_enabled && domainSettings.public_vm_https}
               <div class="public-web">
                 <label class="checkbox-label"><input type="checkbox" bind:checked={publishHttp} /> {t("Publish a web service on HTTPS")}</label>
                 {#if publishHttp}<label>{t("VM HTTP port")}<input type="number" bind:value={publicHttpPort} min="1" max="65535" required /></label>{/if}
@@ -827,16 +831,31 @@
         <section class="panel">
           <div class="panel-heading"><h2>{t("Instance DNS")}</h2></div>
           <form class="create-form domain-form" onsubmit={saveDomainSettings}>
-            <p>{t('Private DNS')} <strong>{domainSettings?.private_suffix ? 'private.' + domainSettings.private_suffix : t('Unconfigured')}</strong></p>
+            <p>{t('Private DNS')} <strong>{domainSettings?.private_suffix ? dnsNamespace('private', domainSettings.private_suffix) : t('Unconfigured')}</strong></p>
             {#if domainSettings?.cloudflare_zone}
               <label class="checkbox-label"><input type="checkbox" bind:checked={cloudflareEnabled} disabled={busy} />
-                {t('Assign Cloudflare hostnames under {zone}', { zone: domainSettings.cloudflare_zone })}</label>
+                {t('Enable Cloudflare web publishing')}</label>
+              {#if !domainSettings.public_vm_https}
+                <p class="muted">{t('Public hostnames are reserved. Configure TLS for the public namespace to publish HTTPS.')}</p>
+              {/if}
               <button type="submit" class="primary" disabled={busy || cloudflareEnabled === domainSettings.cloudflare_enabled}>{t("Save")}</button>
             {:else}
               <p class="muted">{t("Set up a Cloudflare tunnel and its zone on the controller to enable public hostnames.")}</p>
             {/if}
           </form>
         </section>
+        <section class="panel">
+          <div class="panel-heading"><h2>{t('DNS region')}</h2></div>
+          <form class="create-form domain-form" onsubmit={saveRegion}>
+            <label>{t('Default region')}
+              <input bind:value={region} placeholder="seoul" spellcheck="false" maxlength="32" required
+                pattern="[a-z0-9]([a-z0-9\-]{0,30}[a-z0-9])?" disabled={busy} />
+            </label>
+            <p class="muted">{t('Applies to new VMs and VMs without a region.')}</p>
+            <button class="primary" type="submit" disabled={busy || region === domainSettings?.default_dns_region}>{t('Save region')}</button>
+          </form>
+        </section>
+        <CloudflareDns {api} {t} changed={async () => { domainSettings = await api('/api/settings/domains'); }} />
       {:else if page === 'account'}
         <header class="page-title"><div><h1>{t("Account")}</h1><p class="muted">{t("Administrator account")}</p></div></header>
         <section class="panel account-panel">
