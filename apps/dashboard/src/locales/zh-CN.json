@@ -230,5 +230,13 @@
   "A public IP creates a DNS-only wildcard for the region. Clear the address to remove it.": "保存公网 IP 后将为该区域创建仅 DNS 的通配符。清空地址可删除该记录。",
   "Save regional address": "保存区域地址",
   "Enter a valid region and a public IP address.": "请输入有效的区域和公网 IP 地址。",
-  "Regional wildcard": "区域通配符"
+  "Regional wildcard": "区域通配符",
+  "Set the public gateway address for each region.": "为每个区域设置接收外部请求的公网网关 IP。",
+  "DNS record": "DNS 记录",
+  "DNS-only record": "仅 DNS 记录",
+  "Pending DNS sync": "等待 DNS 同步",
+  "Regional address saved.": "区域地址已保存。",
+  "Regional address removed.": "区域地址已移除。",
+  "Remove regional address": "移除区域地址",
+  "DNS integration saved.": "DNS 集成已保存。"
 }

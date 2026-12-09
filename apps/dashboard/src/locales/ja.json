@@ -230,5 +230,13 @@
   "A public IP creates a DNS-only wildcard for the region. Clear the address to remove it.": "パブリック IP を設定するとリージョンの DNS 専用ワイルドカードが作成されます。削除するにはアドレスを空にしてください。",
   "Save regional address": "リージョンアドレスを保存",
   "Enter a valid region and a public IP address.": "有効なリージョンとパブリック IP アドレスを入力してください。",
-  "Regional wildcard": "リージョンワイルドカード"
+  "Regional wildcard": "リージョンワイルドカード",
+  "Set the public gateway address for each region.": "リージョンごとに公開ゲートウェイの IP を設定してください。",
+  "DNS record": "DNS レコード",
+  "DNS-only record": "DNS 専用レコード",
+  "Pending DNS sync": "DNS 同期待ち",
+  "Regional address saved.": "リージョンアドレスを保存しました。",
+  "Regional address removed.": "リージョンアドレスを削除しました。",
+  "Remove regional address": "リージョンアドレスを削除",
+  "DNS integration saved.": "DNS 連携を保存しました。"
 }

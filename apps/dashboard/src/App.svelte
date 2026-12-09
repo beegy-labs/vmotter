@@ -849,13 +849,13 @@
           <form class="create-form domain-form" onsubmit={saveRegion}>
             <label>{t('Default region')}
               <input bind:value={region} placeholder="seoul" spellcheck="false" maxlength="32" required
-                pattern="[a-z0-9]([a-z0-9\-]{0,30}[a-z0-9])?" disabled={busy} />
+                pattern={'[a-z0-9](?:(?:[a-z0-9]|-){0,30}[a-z0-9])?'} disabled={busy} />
             </label>
             <p class="muted">{t('Applies to new VMs and VMs without a region.')}</p>
             <button class="primary" type="submit" disabled={busy || region === domainSettings?.default_dns_region}>{t('Save region')}</button>
           </form>
         </section>
-        <CloudflareDns {api} {t} changed={async () => { domainSettings = await api('/api/settings/domains'); }} />
+        <CloudflareDns {api} {t} defaultRegion={domainSettings?.default_dns_region} changed={async () => { domainSettings = await api('/api/settings/domains'); }} />
       {:else if page === 'account'}
         <header class="page-title"><div><h1>{t("Account")}</h1><p class="muted">{t("Administrator account")}</p></div></header>
         <section class="panel account-panel">

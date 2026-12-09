@@ -230,5 +230,13 @@
   "A public IP creates a DNS-only wildcard for the region. Clear the address to remove it.": "공인 IP를 저장하면 리전의 DNS 전용 와일드카드가 생성됩니다. 주소를 비우면 레코드가 제거됩니다.",
   "Save regional address": "리전 주소 저장",
   "Enter a valid region and a public IP address.": "유효한 리전과 공인 IP 주소를 입력하세요.",
-  "Regional wildcard": "리전 와일드카드"
+  "Regional wildcard": "리전 와일드카드",
+  "Set the public gateway address for each region.": "리전별로 외부 요청을 받을 게이트웨이 IP를 설정하세요.",
+  "DNS record": "DNS 레코드",
+  "DNS-only record": "DNS 전용 레코드",
+  "Pending DNS sync": "DNS 동기화 대기",
+  "Regional address saved.": "리전 주소를 저장했습니다.",
+  "Regional address removed.": "리전 주소를 제거했습니다.",
+  "Remove regional address": "리전 주소 제거",
+  "DNS integration saved.": "DNS 연동을 저장했습니다."
 }
