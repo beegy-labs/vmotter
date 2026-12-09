@@ -36,6 +36,7 @@
   let memory = $state(4);
   let page = $state('instances');
   let edge = $state(null);
+  let balancer = $state(null);
   let domainSettings = $state(null);
   let cloudflareEnabled = $state(false);
   let defaultHttpPort = $state(80);
@@ -72,6 +73,7 @@
   let fits = $derived(candidates.some(({ capacity }) => capacity.available_instance_vcpus >= vcpus && capacity.available_memory_mib >= memory * 1024));
   let visibleInstances = $derived(instances.filter((instance) => instance.name.toLowerCase().includes(instanceSearch.trim().toLowerCase())));
   let eligibleGuests = $derived(instances.filter((job) => !job.deletion_state && job.private_ip && job.result?.id));
+  let balancerGuests = $derived(instances.filter((job) => !job.deletion_state && job.result?.private_mac));
   let cpuMaximumAny = $derived(Math.max(0, ...candidates.map(({ capacity }) => capacity.available_instance_vcpus)));
   let ramMaximumAny = $derived(Math.max(0, ...candidates.map(({ capacity }) => Math.floor(capacity.available_memory_mib / 1024))));
 
@@ -352,11 +354,73 @@
 
   async function openEdge() {
     page = 'access';
+    await loadEdge();
+  }
+
+  async function loadEdge() {
     error = '';
     try {
       edge = await api('/api/edge');
     } catch (failure) {
       error = failure.message;
+    }
+  }
+
+  function openLoadBalancers() {
+    page = 'load-balancers';
+    balancer = null;
+    void loadEdge();
+  }
+
+  function balancerName(hostname) {
+    return hostname.slice(3, -domainSettings.cloudflare_zone.length - 1);
+  }
+
+  function editBalancer(pool) {
+    balancer = pool ? {
+      name: balancerName(pool.hostname), editing: true,
+      targets: pool.targets.map((target) => ({ ...target, key: crypto.randomUUID() }))
+    } : { name: '', editing: false, targets: [] };
+    if (!balancer.targets.length) addBalancerTarget();
+  }
+
+  function addBalancerTarget() {
+    balancer.targets.push({ key: crypto.randomUUID(), vm: '', port: domainSettings.http_port });
+  }
+
+  async function saveBalancer(event) {
+    event.preventDefault();
+    if (busy) return;
+    busy = true;
+    error = '';
+    try {
+      const targets = balancer.targets.map(({ vm, port }) => ({ vm, port }));
+      await api(`/api/load-balancers/${encodeURIComponent(balancer.name)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targets, create_only: !balancer.editing })
+      });
+      balancer = null;
+      await loadEdge();
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function deleteBalancer(hostname) {
+    if (busy || !window.confirm(t('Remove the load balancer {name}?', { name: hostname }))) return;
+    busy = true;
+    error = '';
+    try {
+      await api(`/api/load-balancers/${encodeURIComponent(balancerName(hostname))}`, { method: 'DELETE' });
+      balancer = null;
+      await loadEdge();
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
     }
   }
 
@@ -508,6 +572,7 @@
         <button type="button" class:active={page === 'nodes'} onclick={() => { page = 'nodes'; void loadCapacity(); }} aria-current={page === 'nodes' ? 'page' : undefined}>{t("Nodes")}</button>
         <span class="nav-group">{t("Networking")}</span>
         <button type="button" class:active={page === 'access'} onclick={() => { routeGuest = ''; void openEdge(); }} aria-current={page === 'access' ? 'page' : undefined}>{t("Access rules")}</button>
+        <button type="button" class:active={page === 'load-balancers'} onclick={openLoadBalancers} aria-current={page === 'load-balancers' ? 'page' : undefined}>{t('Load balancers')}</button>
         <button type="button" class:active={page === 'domains'} onclick={openDomains} aria-current={page === 'domains' ? 'page' : undefined}>{t("Domains")}</button>
         <span class="nav-group">{t('Settings')}</span>
         <button type="button" class:active={page === 'account'} onclick={() => { error = ''; page = 'account'; }} aria-current={page === 'account' ? 'page' : undefined}>{t("Account")}</button>
@@ -643,6 +708,80 @@
             </section>
           {:else}<p class="muted">{t("Reading worker capacity…")}</p>{/each}
         </section>
+      {:else if page === 'load-balancers'}
+        <header class="page-title">
+          <div><h1>{t('Load balancers')}</h1><p class="muted">{t('Distribute HTTPS traffic across multiple VMs.')}</p></div>
+          <button class="primary" type="button" onclick={() => editBalancer()} disabled={busy || !domainSettings?.cloudflare_zone || !edge}>{t('Create load balancer')}</button>
+        </header>
+        {#if !domainSettings?.cloudflare_zone}
+          <p class="muted">{t('Configure a Cloudflare zone before adding a load balancer.')}</p>
+        {:else if balancer}
+          <section class="panel">
+            <div class="panel-heading"><h2>{t(balancer.editing ? 'Edit load balancer' : 'New load balancer')}</h2></div>
+            <form class="create-form balancer-form" onsubmit={saveBalancer}>
+              <label>{t('Load balancer name')}
+                <input bind:value={balancer.name} maxlength="41" pattern={'[a-z0-9](([a-z0-9]|-){0,39}[a-z0-9])?'}
+                  placeholder="web" required readonly={balancer.editing} disabled={busy} />
+                <small>lb-{balancer.name || 'web'}.{domainSettings.cloudflare_zone}</small>
+              </label>
+              <div class="balancer-targets">
+                {#each balancer.targets as target (target.key)}
+                  <div class="balancer-target">
+                    <label>{t('Target VM')}
+                      <select bind:value={target.vm} required disabled={busy}>
+                        <option value="" disabled>{t('Select a VM')}</option>
+                        {#each balancerGuests as job (job.id)}
+                          <option value={job.result.id} disabled={balancer.targets.some((other) => other.key !== target.key && other.vm === job.result.id)}>
+                            {job.name} · {job.host}
+                          </option>
+                        {/each}
+                      </select>
+                    </label>
+                    <label>{t('VM HTTP port')}<input type="number" bind:value={target.port} min="1" max="65535" required disabled={busy} /></label>
+                    <button class="secondary" type="button" disabled={busy || balancer.targets.length === 1} onclick={() => {
+                      balancer.targets = balancer.targets.filter((other) => other.key !== target.key);
+                    }}>{t('Remove')}</button>
+                  </div>
+                {/each}
+              </div>
+              <div class="inline-form">
+                <button class="secondary" type="button" onclick={addBalancerTarget} disabled={busy || balancer.targets.length >= Math.min(16, balancerGuests.length)}>{t('Add target')}</button>
+                <button class="secondary" type="button" onclick={() => { balancer = null; }} disabled={busy}>{t('Cancel')}</button>
+                <button class="primary" type="submit" disabled={busy || !balancerGuests.length}>{t('Save')}</button>
+              </div>
+            </form>
+          </section>
+        {/if}
+        {#if domainSettings?.cloudflare_zone && edge}
+          <section class="panel">
+            <div class="panel-heading">
+              <h2>{t('Configured load balancers')}</h2>
+              <button class="secondary" type="button" onclick={loadEdge}>{t('Refresh status')}</button>
+            </div>
+            {#if edge.policy.load_balancers?.length}
+              <div class="table-scroll"><table>
+                <thead><tr><th>{t('Endpoint')}</th><th>{t('Targets')}</th><th>{t('Actions')}</th></tr></thead>
+                <tbody>
+                  {#each edge.policy.load_balancers as pool (pool.hostname)}
+                    <tr>
+                      <td><a href={`https://${pool.hostname}/`}>{pool.hostname}</a></td>
+                      <td>
+                        {#each pool.targets as target (target.vm)}
+                          {@const guest = balancerGuests.find((job) => job.result.id === target.vm)}
+                          <small>{guest?.name ?? target.vm}:{target.port}{#if !guest?.private_ip} · {t('Waiting for DHCP')}{/if}</small>
+                        {:else}<small>{t('No targets')}</small>{/each}
+                      </td>
+                      <td>
+                        <button class="secondary" type="button" disabled={busy} onclick={() => editBalancer(pool)}>{t('Edit')}</button>
+                        <button class="secondary danger-text" type="button" disabled={busy} onclick={() => deleteBalancer(pool.hostname)}>{t('Remove')}</button>
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table></div>
+            {:else}<p class="empty muted">{t('No load balancers yet.')}</p>{/if}
+          </section>
+        {/if}
       {:else if page === 'domains'}
         <header class="page-title"><div><h1>{t("Domains")}</h1><p class="muted">{t("Default names for new instances.")}</p></div></header>
         <section class="panel">
@@ -827,6 +966,9 @@
   .account-panel { max-width: 35rem; }
   .account-form { display: grid; gap: .85rem; }
   .account-form button { justify-self: start; }
+  .balancer-form, .balancer-targets { display: grid; gap: .85rem; }
+  .balancer-form > label { max-width: 22rem; }
+  .balancer-target { display: grid; grid-template-columns: minmax(8rem, 2fr) minmax(6rem, 1fr) auto; align-items: end; gap: .6rem; }
   .empty { padding: 1.3rem; }
   @media (max-width: 740px) {
     .auth-shell, .console { grid-template-columns: minmax(0, 1fr); }
@@ -842,6 +984,7 @@
     .sidebar .signout { width: auto; }
   }
   @media (max-width: 420px) {
+    .balancer-target { grid-template-columns: 1fr; }
     .form-grid { grid-template-columns: 1fr; }
     .instance-details { grid-template-columns: 1fr; }
     .page-title { align-items: start; }

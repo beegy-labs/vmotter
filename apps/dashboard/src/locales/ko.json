@@ -161,5 +161,22 @@
   "Saving…": "저장 중…",
   "Saved": "저장되었습니다.",
   "Could not refresh node capacity.": "노드 용량을 갱신하지 못했습니다.",
-  "Could not confirm the vCPU update. Refresh and try again.": "vCPU 변경 결과를 확인하지 못했습니다. 새로고침한 뒤 다시 시도하세요."
+  "Could not confirm the vCPU update. Refresh and try again.": "vCPU 변경 결과를 확인하지 못했습니다. 새로고침한 뒤 다시 시도하세요.",
+  "Load balancers": "로드 밸런서",
+  "Distribute HTTPS traffic across multiple VMs.": "HTTPS 트래픽을 여러 VM에 분산합니다.",
+  "Create load balancer": "로드 밸런서 만들기",
+  "Configure a Cloudflare zone before adding a load balancer.": "로드 밸런서를 추가하려면 Cloudflare 영역을 먼저 설정하세요.",
+  "Edit load balancer": "로드 밸런서 편집",
+  "New load balancer": "새 로드 밸런서",
+  "Load balancer name": "로드 밸런서 이름",
+  "Add target": "대상 추가",
+  "Configured load balancers": "설정된 로드 밸런서",
+  "Targets": "대상",
+  "No targets": "대상 없음",
+  "Edit": "편집",
+  "No load balancers yet.": "아직 로드 밸런서가 없습니다.",
+  "Remove the load balancer {name}?": "로드 밸런서 {name}을 삭제하시겠습니까?",
+  "Enter a valid load balancer name.": "올바른 로드 밸런서 이름을 입력하세요.",
+  "Choose 1 to 16 different VMs and enter a valid port for each.": "서로 다른 VM을 1~16개 선택하고 각각 유효한 포트를 입력하세요.",
+  "Could not save the load balancer. Check its name and targets.": "로드 밸런서를 저장하지 못했습니다. 이름과 대상을 확인하세요."
 }

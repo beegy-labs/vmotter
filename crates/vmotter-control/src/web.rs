@@ -257,6 +257,10 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 )
                 .route("/instances/{id}", axum::routing::delete(delete_instance))
                 .route("/edge", get(edge_state).put(save_edge_policy))
+                .route(
+                    "/load-balancers/{name}",
+                    axum::routing::put(save_load_balancer).delete(delete_load_balancer),
+                )
                 .route("/jobs/{id}/run", post(retry_job))
                 .route("/jobs/{id}/dns", axum::routing::put(set_dns_alias))
                 .layer(from_fn_with_state(auth.clone(), auth::authenticate))
@@ -302,6 +306,65 @@ async fn save_edge_policy(Json(policy): Json<edge::Desired>) -> Result<StatusCod
         .validate()
         .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid or duplicate edge route."))?;
     task::spawn_blocking(move || edge::save(policy))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoadBalancerRequest {
+    targets: Vec<edge::BalancerTarget>,
+    #[serde(default)]
+    create_only: bool,
+}
+
+fn load_balancer_hostname(config: &Config, name: &str) -> Result<String, ApiError> {
+    let zone = config.cloudflare_zone.as_deref().ok_or((
+        StatusCode::CONFLICT,
+        "Configure a Cloudflare zone before adding a load balancer.",
+    ))?;
+    let hostname = format!("lb-{name}.{zone}");
+    if name.len() > 41 || name.contains('.') || !vmotter_edge::valid_hostname(name) {
+        return Err((StatusCode::BAD_REQUEST, "Enter a valid load balancer name."));
+    }
+    Ok(hostname)
+}
+
+async fn save_load_balancer(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    Json(input): Json<LoadBalancerRequest>,
+) -> Result<StatusCode, ApiError> {
+    let hostname = load_balancer_hostname(&app.config, &name)?;
+    if input.targets.is_empty() || !edge::valid_balancer_targets(&input.targets) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Choose 1 to 16 different VMs and enter a valid port for each.",
+        ));
+    }
+    task::spawn_blocking(move || {
+        edge::save_load_balancer(hostname, input.targets, input.create_only)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| {
+        eprintln!("VMOtter load balancer: {error:#}");
+        (
+            StatusCode::CONFLICT,
+            "Could not save the load balancer. Check its name and targets.",
+        )
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_load_balancer(
+    State(app): State<App>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let hostname = load_balancer_hostname(&app.config, &name)?;
+    task::spawn_blocking(move || edge::delete_load_balancer(&hostname))
         .await
         .map_err(internal)?
         .map_err(internal)?;

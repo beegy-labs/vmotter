@@ -10,13 +10,23 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAX_ROUTES: usize = 256;
+pub const MAX_ROUTES: usize = 256;
+pub const MAX_BALANCER_TARGETS: usize = 16;
 
 #[derive(Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub http: Vec<HttpRoute>,
     pub tcp: Vec<TcpRoute>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub load_balancers: Vec<HttpLoadBalancer>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpLoadBalancer {
+    pub hostname: String,
+    pub targets: Vec<SocketAddrV4>,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -134,25 +144,40 @@ impl Config {
             && !matches!(ip & !mask, 0)
             && ip & !mask != !mask
     }
+
+    fn allows_hostname(&self, hostname: &str) -> bool {
+        valid_hostname(hostname) && hostname.ends_with(&format!(".{}", self.hostname_suffix))
+    }
 }
 
 impl Policy {
     fn validate(&self, config: &Config) -> Result<()> {
         ensure!(
-            self.http.len() + self.tcp.len() <= MAX_ROUTES,
+            self.http.len() + self.tcp.len() + self.load_balancers.len() <= MAX_ROUTES,
             "too many edge routes"
         );
         let mut hostnames = BTreeSet::new();
         for http in &self.http {
             ensure!(
-                valid_hostname(&http.hostname)
-                    && http
-                        .hostname
-                        .ends_with(&format!(".{}", config.hostname_suffix))
+                config.allows_hostname(&http.hostname)
                     && hostnames.insert(&http.hostname)
                     && config.allows_guest(http.target),
                 "invalid or duplicate HTTP route for {}",
                 http.hostname
+            );
+        }
+        for pool in &self.load_balancers {
+            let mut sockets = BTreeSet::new();
+            ensure!(
+                config.allows_hostname(&pool.hostname)
+                    && hostnames.insert(&pool.hostname)
+                    && pool.targets.len() <= MAX_BALANCER_TARGETS
+                    && pool
+                        .targets
+                        .iter()
+                        .all(|target| config.allows_guest(*target) && sockets.insert(*target)),
+                "invalid or duplicate HTTP load balancer for {}",
+                pool.hostname
             );
         }
         let mut bindings = BTreeSet::new();
@@ -178,6 +203,28 @@ impl Policy {
             result.push_str(&format!(
                 "  server {{ listen {}; server_name {}; location / {{ proxy_set_header Host $host; proxy_pass http://{}; }} }}\n",
                 config.listen, route.hostname, route.target
+            ));
+        }
+        for (index, pool) in self.load_balancers.iter().enumerate() {
+            if pool.targets.is_empty() {
+                result.push_str(&format!(
+                    "  server {{ listen {}; server_name {}; return 503; }}\n",
+                    config.listen, pool.hostname
+                ));
+                continue;
+            }
+            let upstream = format!("vmotter_pool_{index}");
+            result.push_str(&format!(
+                "  upstream {upstream} {{\n    zone {upstream} 64k;\n"
+            ));
+            for target in &pool.targets {
+                result.push_str(&format!(
+                    "    server {target} max_fails=1 fail_timeout=10s;\n"
+                ));
+            }
+            result.push_str(&format!(
+                "  }}\n  server {{ listen {}; server_name {}; location / {{ proxy_set_header Host $host; proxy_connect_timeout 2s; proxy_next_upstream error timeout http_502 http_503 http_504; proxy_pass http://{upstream}; }} }}\n",
+                config.listen, pool.hostname
             ));
         }
         result.push_str("}\n");
@@ -355,7 +402,7 @@ pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
     let status = Status {
         generation: snapshot.generation,
         applied: outcome.is_ok(),
-        http_routes: policy.http.len(),
+        http_routes: policy.http.len() + policy.load_balancers.len(),
         tcp_routes: policy.tcp.len(),
     };
     let reported = controller_request(&config, token, "/edge/status", Some(&status));
@@ -394,6 +441,7 @@ mod tests {
                 public: "192.0.2.21:22".parse().unwrap(),
                 target: "10.72.0.14:22".parse().unwrap(),
             }],
+            load_balancers: Vec::new(),
         };
         policy.validate(&config).unwrap();
         assert!(
@@ -413,6 +461,35 @@ mod tests {
         assert!(policy.validate(&config).is_err());
         policy.http[0].hostname = "public.web.alice.example.net".into();
         policy.http[0].target = "10.73.0.14:8080".parse().unwrap();
+        assert!(policy.validate(&config).is_err());
+    }
+
+    #[test]
+    fn renders_balanced_and_empty_hosts_and_rejects_targets_outside_the_guest_network() {
+        let config = config();
+        let mut policy = Policy {
+            load_balancers: vec![
+                HttpLoadBalancer {
+                    hostname: "lb-web.example.net".into(),
+                    targets: vec![
+                        "10.72.0.14:8080".parse().unwrap(),
+                        "10.72.0.15:8081".parse().unwrap(),
+                    ],
+                },
+                HttpLoadBalancer {
+                    hostname: "lb-empty.example.net".into(),
+                    targets: Vec::new(),
+                },
+            ],
+            ..Policy::default()
+        };
+        policy.validate(&config).unwrap();
+        let nginx = policy.nginx(&config);
+        assert!(nginx.contains("server 10.72.0.14:8080 max_fails=1"));
+        assert!(nginx.contains("server 10.72.0.15:8081 max_fails=1"));
+        assert!(nginx.contains("proxy_pass http://vmotter_pool_0;"));
+        assert!(nginx.contains("server_name lb-empty.example.net; return 503;"));
+        policy.load_balancers[0].targets[1] = "10.73.0.15:8081".parse().unwrap();
         assert!(policy.validate(&config).is_err());
     }
 }

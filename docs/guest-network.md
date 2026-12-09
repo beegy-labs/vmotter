@@ -45,3 +45,15 @@ Choose **Publish a web service on HTTPS** at launch and enter the guest's
 HTTP port to install the route. The forwarding target follows the active
 DHCP address. Deleting the instance removes its route. Hostnames without
 an active route return HTTP 404 from the shared edge.
+
+## Load balance a web service
+
+Under **Networking → Load balancers**, create a name and select VMs with
+their HTTP ports. The same Cloudflare tunnel serves `lb-<name>.<zone>`.
+The Edge Agent generates an Nginx upstream and distributes requests
+round-robin. Connection errors, timeouts, and gateway errors temporarily
+exclude a target. Each backend uses its current private DHCP address.
+
+Deleting a VM removes it from the load balancer. If none of its targets has
+a private DHCP address, the load balancer returns HTTP 503. The edge ingress
+still runs at a single point in the deployment.

@@ -161,5 +161,22 @@
   "Saving…": "正在保存…",
   "Saved": "已保存。",
   "Could not refresh node capacity.": "无法刷新节点容量。",
-  "Could not confirm the vCPU update. Refresh and try again.": "无法确认 vCPU 更新结果。请刷新后重试。"
+  "Could not confirm the vCPU update. Refresh and try again.": "无法确认 vCPU 更新结果。请刷新后重试。",
+  "Load balancers": "负载均衡器",
+  "Distribute HTTPS traffic across multiple VMs.": "将 HTTPS 流量分配到多台虚拟机。",
+  "Create load balancer": "创建负载均衡器",
+  "Configure a Cloudflare zone before adding a load balancer.": "添加负载均衡器前，请先配置 Cloudflare 域区。",
+  "Edit load balancer": "编辑负载均衡器",
+  "New load balancer": "新建负载均衡器",
+  "Load balancer name": "负载均衡器名称",
+  "Add target": "添加目标",
+  "Configured load balancers": "已配置的负载均衡器",
+  "Targets": "目标",
+  "No targets": "没有目标",
+  "Edit": "编辑",
+  "No load balancers yet.": "暂无负载均衡器。",
+  "Remove the load balancer {name}?": "是否移除负载均衡器 {name}？",
+  "Enter a valid load balancer name.": "请输入有效的负载均衡器名称。",
+  "Choose 1 to 16 different VMs and enter a valid port for each.": "请选择 1 到 16 台不同的虚拟机，并为每台输入有效端口。",
+  "Could not save the load balancer. Check its name and targets.": "未能保存负载均衡器。请检查名称和目标。"
 }

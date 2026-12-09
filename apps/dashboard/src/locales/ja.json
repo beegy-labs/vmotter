@@ -161,5 +161,22 @@
   "Saving…": "保存中…",
   "Saved": "保存しました。",
   "Could not refresh node capacity.": "ノード容量を更新できませんでした。",
-  "Could not confirm the vCPU update. Refresh and try again.": "vCPU の変更を確認できませんでした。画面を更新して再試行してください。"
+  "Could not confirm the vCPU update. Refresh and try again.": "vCPU の変更を確認できませんでした。画面を更新して再試行してください。",
+  "Load balancers": "ロードバランサー",
+  "Distribute HTTPS traffic across multiple VMs.": "HTTPS トラフィックを複数の VM に分散します。",
+  "Create load balancer": "ロードバランサーを作成",
+  "Configure a Cloudflare zone before adding a load balancer.": "ロードバランサーを追加する前に Cloudflare ゾーンを設定してください。",
+  "Edit load balancer": "ロードバランサーを編集",
+  "New load balancer": "新しいロードバランサー",
+  "Load balancer name": "ロードバランサー名",
+  "Add target": "宛先を追加",
+  "Configured load balancers": "設定済みロードバランサー",
+  "Targets": "宛先",
+  "No targets": "宛先なし",
+  "Edit": "編集",
+  "No load balancers yet.": "ロードバランサーはまだありません。",
+  "Remove the load balancer {name}?": "ロードバランサー {name} を削除しますか？",
+  "Enter a valid load balancer name.": "有効なロードバランサー名を入力してください。",
+  "Choose 1 to 16 different VMs and enter a valid port for each.": "異なる VM を 1～16 台選び、それぞれに有効なポートを入力してください。",
+  "Could not save the load balancer. Check its name and targets.": "ロードバランサーを保存できませんでした。名前と宛先を確認してください。"
 }
