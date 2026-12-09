@@ -12,3 +12,4 @@ serde_json.workspace = true
 uuid.workspace = true
 vmotter-control = { path = "../vmotter-control" }
 vmotter-worker = { path = "../vmotter-worker" }
+vmotter-edge = { path = "../vmotter-edge" }

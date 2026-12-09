@@ -1,11 +1,23 @@
 <script>
   import { onMount } from 'svelte';
+  import otter from './assets/otter.png';
 
   let username = $state('admin');
   let password = $state('');
   let workers = $state([]);
   let jobs = $state([]);
-  let host = $state('');
+  let capacities = $state([]);
+  let vcpus = $state(2);
+  let memory = $state(4);
+  let lan = $state(false);
+  let page = $state('compute');
+  let edge = $state(null);
+  let routeKind = $state('http');
+  let routeGuest = $state('');
+  let routeAddress = $state('');
+  let routePort = $state(8080);
+  let dnsJob = $state('');
+  let alias = $state('');
   let image = $state('');
   let name = $state('');
   let requestId = $state('');
@@ -13,7 +25,23 @@
   let connected = $state(false);
   let busy = $state(false);
   let refreshing = false;
-  let images = $derived(workers.find((worker) => worker.name === host)?.images ?? []);
+  const statuses = { queued: 'Queued', running: 'Provisioning', succeeded: 'Ready', failed: 'Failed' };
+  let images = $derived([...new Set(workers.flatMap((worker) => worker.images))].sort());
+  let candidates = $derived(capacities.filter(({ name: workerName, capacity }) =>
+    capacity && workers.some((worker) => worker.name === workerName && worker.images.includes(image) &&
+      (!lan || worker.lan_available))
+  ));
+  let cpuMax = $derived(Math.max(0, ...candidates.filter(({ capacity }) => capacity.available_memory_mib >= (memory ?? 1) * 1024)
+    .map(({ capacity }) => capacity.available_vcpus)));
+  let ramMax = $derived(Math.max(0, ...candidates.filter(({ capacity }) => capacity.available_vcpus >= (vcpus ?? 1))
+    .map(({ capacity }) => Math.floor(capacity.available_memory_mib / 1024))));
+  let fits = $derived(candidates.some(({ capacity }) => capacity.available_vcpus >= vcpus && capacity.available_memory_mib >= memory * 1024));
+  let ready = $derived(jobs.filter((job) => job.status === 'succeeded').length);
+  let inProgress = $derived(jobs.filter((job) => job.status === 'queued' || job.status === 'running').length);
+  let eligibleGuests = $derived(jobs.filter((job) => job.private_ip && job.result?.id));
+  let cpuMaximumAny = $derived(Math.max(0, ...candidates.map(({ capacity }) => capacity.available_vcpus)));
+  let ramMaximumAny = $derived(Math.max(0, ...candidates.map(({ capacity }) => Math.floor(capacity.available_memory_mib / 1024))));
+  let lanAvailable = $derived(workers.some((worker) => worker.images.includes(image) && worker.lan_available));
 
   async function api(path, options = {}) {
     const response = await fetch(path, options);
@@ -22,7 +50,7 @@
       jobs = [];
     }
     if (!response.ok) throw new Error((await response.text()) || `Request failed (${response.status})`);
-    return response.json();
+    return response.status === 204 ? null : response.json();
   }
 
   async function connect(event) {
@@ -49,9 +77,9 @@
     const [nextWorkers, nextJobs] = await Promise.all([api('/api/workers'), api('/api/jobs')]);
     workers = nextWorkers;
     jobs = nextJobs;
-    host = workers[0]?.name ?? '';
-    image = workers[0]?.images[0] ?? '';
+    image = [...new Set(nextWorkers.flatMap((worker) => worker.images))].sort()[0] ?? '';
     connected = true;
+    await loadCapacity();
   }
 
   async function signOut() {
@@ -91,7 +119,7 @@
       await api('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ request_id: requestId, host, image, name })
+        body: JSON.stringify({ request_id: requestId, image, name, vcpus, memory_mib: memory * 1024, lan })
       });
       requestId = '';
       name = '';
@@ -100,6 +128,7 @@
     } finally {
       busy = false;
       await refresh();
+      await loadCapacity();
     }
   }
 
@@ -117,82 +146,323 @@
     }
   }
 
+  async function loadCapacity() {
+    if (!connected) return;
+    try {
+      capacities = await api('/api/workers/capacity');
+    } catch (failure) {
+      error = failure.message;
+    }
+  }
+
+  async function openEdge() {
+    page = 'edge';
+    error = '';
+    try {
+      edge = await api('/api/edge');
+    } catch (failure) {
+      error = failure.message;
+    }
+  }
+
+  async function writeEdge(policy) {
+    busy = true;
+    error = '';
+    try {
+      await api('/api/edge', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(policy) });
+      await openEdge();
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+    }
+  }
+
+  function addRoute(event) {
+    event.preventDefault();
+    const policy = structuredClone($state.snapshot(edge.policy));
+    const binding = routeKind === 'http' ? { hostname: routeAddress.trim() } : { public: routeAddress.trim() };
+    policy[routeKind].push({ ...binding, vm: routeGuest, port: routePort });
+    void writeEdge(policy);
+  }
+
+  function removeRoute(kind, index) {
+    const policy = structuredClone($state.snapshot(edge.policy));
+    policy[kind].splice(index, 1);
+    void writeEdge(policy);
+  }
+
+  async function saveDns(event, job) {
+    event.preventDefault();
+    busy = true;
+    error = '';
+    try {
+      await api(`/api/jobs/${job.id}/dns`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ alias }) });
+      dnsJob = '';
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+      await refresh();
+    }
+  }
+
   onMount(() => {
     loadDashboard().catch(() => {});
     const timer = setInterval(refresh, 2500);
-    return () => clearInterval(timer);
+    const capacityTimer = setInterval(loadCapacity, 30000);
+    return () => { clearInterval(timer); clearInterval(capacityTimer); };
   });
 </script>
 
-<main>
-  <header>
-    <h1>VMOtter Admin</h1>
-    {#if connected}<button type="button" onclick={signOut} disabled={busy}>Sign out</button>{/if}
-  </header>
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
-  {#if !connected}
-    <form onsubmit={connect}>
-      <label>Username <input bind:value={username} autocomplete="username" required /></label>
-      <label>Password <input type="password" bind:value={password} autocomplete="current-password" required /></label>
-      <button disabled={busy}>Sign in</button>
-    </form>
-  {:else}
-    <section>
-      <h2>Create VM</h2>
-      <form onsubmit={create}>
-        <label>Worker
-          <select bind:value={host} onchange={() => { image = images[0] ?? ''; requestId = ''; }} required>
-            {#each workers as worker}<option value={worker.name}>{worker.name}</option>{/each}
-          </select>
-        </label>
-        <label>Image
-          <select bind:value={image} onchange={() => (requestId = '')} required>
-            {#each images as option}<option value={option}>{option}</option>{/each}
-          </select>
-        </label>
-        <label>Name <input bind:value={name} oninput={() => (requestId = '')} maxlength="41" required /></label>
-        <button disabled={busy || !host || !image}>Create</button>
+{#snippet brand()}
+  <div class="brand"><span class="brand-mark" aria-hidden="true">V</span>VMOtter</div>
+{/snippet}
+
+{#if !connected}
+  <main class="auth-shell">
+    <section class="auth-art" aria-label="VMOtter">
+      {@render brand()}
+      <img src={otter} alt="VMOtter's otter holding a server" width="540" height="540" />
+      <p>Virtual machines on your own hardware.</p>
+    </section>
+    <section class="auth-form">
+      <form onsubmit={connect}>
+        <h1>Administrator sign-in</h1>
+        <p class="muted">Sign in to manage virtual machines.</p>
+        {#if error}<p class="error" role="alert">{error}</p>{/if}
+        <label>Username <input bind:value={username} autocomplete="username" required /></label>
+        <label>Password <input type="password" bind:value={password} autocomplete="current-password" required /></label>
+        <button class="primary" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
       </form>
     </section>
-    <section>
-      <h2>Jobs</h2>
-      {#if jobs.length === 0}<p>No VM creation requests yet.</p>{:else}
-        <div class="table">
-          <table>
-            <thead><tr><th>VM</th><th>Worker</th><th>Image</th><th>Status</th><th>VM UUID</th><th>Private DNS</th><th>Action</th></tr></thead>
-            <tbody>
-              {#each jobs as job (job.id)}
-                <tr>
-                  <td>{job.name}</td><td>{job.host}</td><td>{job.image}</td><td>{job.status}</td>
-                  <td><code>{job.result?.id ?? '—'}</code></td>
-                  <td><code>{job.dns_name ?? '—'}</code>{#if job.private_ip}<br />{job.private_ip}{/if}</td>
-                  <td>{#if ['queued', 'failed', 'running'].includes(job.status)}<button type="button" onclick={() => retry(job.id)} disabled={busy}>Retry</button>{/if}</td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
+  </main>
+{:else}
+  <div class="console">
+    <aside class="sidebar">
+      {@render brand()}
+      <nav aria-label="Management">
+        <button type="button" class:active={page === 'compute'} onclick={() => (page = 'compute')} aria-current={page === 'compute' ? 'page' : undefined}>Virtual machines</button>
+        <button type="button" class:active={page === 'edge'} onclick={openEdge} aria-current={page === 'edge' ? 'page' : undefined}>Edge routes</button>
+      </nav>
+      <button type="button" class="signout" onclick={signOut} disabled={busy}>Sign out</button>
+    </aside>
+    <main class="workspace">
+      {#if error}<p class="error" role="alert">{error}</p>{/if}
+      {#if page === 'compute'}
+        <header class="page-title">
+          <div><h1>Virtual machines</h1><p class="muted">Create a VM or check its provisioning and network details.</p></div>
+          <a class="primary button" href="#create">Create VM</a>
+        </header>
+        <div class="metrics" aria-label="Recent job summary">
+          <div><small>Configured workers</small><strong>{workers.length}</strong></div>
+          <div><small>Provisioned VMs</small><strong>{ready}</strong></div>
+          <div><small>Queued or provisioning</small><strong>{inProgress}</strong></div>
         </div>
+        <section class="panel" id="create">
+          <div class="panel-heading"><h2>New virtual machine</h2><span class="pill green">Automatic placement</span></div>
+          <form class="create-form" onsubmit={create} oninput={() => (requestId = '')}>
+            <div class="form-grid">
+              <label>VM name<input bind:value={name} maxlength="41" pattern="[a-z][a-z0-9\-]{0,40}" placeholder="web-01" required /></label>
+              <label>Image<select bind:value={image} onchange={() => { if (!lanAvailable) lan = false; }} required>
+                {#each images as option}<option value={option}>{option}</option>{/each}
+              </select></label>
+              <label>vCPU<input type="number" bind:value={vcpus} min="1" max={cpuMaximumAny || undefined} step="1" required />
+                <small>Up to {cpuMax} with the selected memory</small>
+              </label>
+              <label>Memory (GiB)<input type="number" bind:value={memory} min="1" max={ramMaximumAny || undefined} step="1" required />
+                <small>Up to {ramMax} GiB with the selected vCPU</small>
+              </label>
+            </div>
+            <div class="network-line">
+              <div><strong>Private network</strong><p class="muted">DHCP · 24 GiB root disk · 100 GiB thin data disk</p></div>
+              {#if lanAvailable}<label class="check"><input type="checkbox" bind:checked={lan} /> Also attach LAN DHCP</label>{/if}
+            </div>
+            <div class="form-footer">
+              <p class="muted" aria-live="polite">{fits ? 'A worker has capacity for this size.' : 'No worker currently fits this size.'}</p>
+              <button class="primary" disabled={busy || !image || !fits}>Create VM</button>
+            </div>
+          </form>
+        </section>
+        <section class="panel">
+          <div class="panel-heading"><h2>Worker capacity</h2><button class="secondary" type="button" onclick={loadCapacity}>Refresh</button></div>
+          <div class="capacity-list">
+            {#each capacities as worker (worker.name)}
+              <div><strong>{worker.name}</strong>
+                {#if worker.capacity}
+                  <small>{worker.capacity.available_vcpus} / {worker.capacity.total_vcpus} vCPU available</small>
+                  <small>{Math.floor(worker.capacity.available_memory_mib / 1024)} / {Math.round(worker.capacity.total_memory_mib / 1024)} GiB available</small>
+                {:else}<small>Capacity unavailable</small>{/if}
+              </div>
+            {:else}<p class="muted">Reading worker capacity…</p>{/each}
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-heading"><h2>Provisioning history</h2><span class="muted">{jobs.length} recent jobs</span></div>
+          {#if jobs.length}
+            <div class="table-scroll">
+              <table>
+                <thead><tr><th>Virtual machine</th><th>Size</th><th>Placement</th><th>Status</th><th>Private network</th><th>Actions</th></tr></thead>
+                <tbody>
+                  {#each jobs as job (job.id)}
+                    <tr>
+                      <td><strong>{job.name}</strong><small>{job.image}</small></td>
+                      <td><strong>{job.vcpus} vCPU · {job.memory_mib / 1024} GiB</strong><small>24 + 100 GiB disks</small></td>
+                      <td>{job.host === 'auto' && job.automatic ? 'Assigning…' : job.host}{#if job.lan}<small>LAN attached</small>{/if}</td>
+                      <td><span class="pill" class:green={job.status === 'succeeded'} class:failed={job.status === 'failed'}>{statuses[job.status] ?? job.status}</span>{#if job.error}<small class="job-error">{job.error}</small>{/if}</td>
+                      <td>
+                        {#if job.private_ip}<strong class="mono">{job.private_ip}</strong><small class="dns-name">{job.dns_alias_name ?? job.dns_name}</small>
+                        {:else}{job.can_edit_dns ? 'Waiting for DHCP' : '—'}{/if}
+                        {#if job.result?.id}<small class="mono">{job.result.id}</small>{/if}
+                      </td>
+                      <td>
+                        {#if job.can_edit_dns}<button class="secondary" type="button" onclick={() => { dnsJob = job.id; alias = job.dns_alias ?? ''; }}>DNS</button>{/if}
+                        {#if ['queued', 'failed', 'running'].includes(job.status)}<button class="secondary" type="button" onclick={() => retry(job.id)} disabled={busy}>Retry</button>{/if}
+                      </td>
+                    </tr>
+                    {#if dnsJob === job.id}
+                      <tr><td colspan="6">
+                        <form class="inline-form" onsubmit={(event) => saveDns(event, job)}>
+                          <label>Private DNS alias <input bind:value={alias} maxlength="63" placeholder="web-01" /></label>
+                          <button type="submit" class="primary" disabled={busy}>Save</button>
+                          <button class="secondary" type="button" onclick={() => (dnsJob = '')}>Cancel</button>
+                        </form>
+                      </td></tr>
+                    {/if}
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {:else}<p class="empty muted">No VM creation requests yet.</p>{/if}
+        </section>
+      {:else}
+        <header class="page-title">
+          <div><h1>Edge routes</h1><p class="muted">Send traffic for a hostname or public TCP socket to a VM.</p></div>
+          <button type="button" class="secondary" onclick={openEdge}>Refresh status</button>
+        </header>
+        {#if edge}
+          <section class="panel">
+            <div class="panel-heading"><h2>Route policy</h2>
+              <span class="pill" class:green={edge.status?.applied} class:failed={edge.status && !edge.status.applied}>{edge.status?.applied ? 'Applied by edge' : edge.status ? 'Apply failed' : 'Awaiting edge'}</span>
+            </div>
+            <form class="create-form" onsubmit={addRoute}>
+              <div class="form-grid">
+                <label>Protocol<select bind:value={routeKind} onchange={() => { routeAddress = ''; routePort = routeKind === 'http' ? 8080 : 22; }}><option value="http">HTTP hostname</option><option value="tcp">TCP socket</option></select></label>
+                <label>{routeKind === 'http' ? 'Hostname' : 'Public IPv4 and port'}<input bind:value={routeAddress} placeholder={routeKind === 'http' ? 'public.web.alice.example.com' : '203.0.113.10:22'} required /></label>
+                <label>Target VM<select bind:value={routeGuest} required><option value="" disabled>Select a VM</option>
+                  {#each eligibleGuests as job (job.id)}<option value={job.result.id}>{job.name} · {job.private_ip}</option>{/each}
+                </select></label>
+                <label>Target port<input type="number" bind:value={routePort} min="1" max="65535" required /></label>
+              </div>
+              <div class="form-footer"><p class="muted">Public DNS and routed addresses are managed separately.</p><button type="submit" class="primary" disabled={busy || !eligibleGuests.length}>Add route</button></div>
+            </form>
+          </section>
+          <section class="panel">
+            <div class="panel-heading"><h2>Configured routes</h2><span class="muted">{edge.policy.http.length + edge.policy.tcp.length} rules</span></div>
+            {#if !edge.policy.http.length && !edge.policy.tcp.length}<p class="empty muted">No traffic is published through this edge.</p>
+            {:else}
+              <div class="table-scroll"><table>
+                <thead><tr><th>Endpoint</th><th>Protocol</th><th>Target</th><th>Action</th></tr></thead>
+                <tbody>
+                  {#each edge.policy.http as route, index (route.hostname)}
+                    <tr><td><strong>{route.hostname}</strong></td><td>HTTP</td><td>{eligibleGuests.find((job) => job.result.id === route.vm)?.name ?? route.vm}:{route.port}</td><td><button type="button" class="secondary" onclick={() => removeRoute('http', index)} disabled={busy}>Remove</button></td></tr>
+                  {/each}
+                  {#each edge.policy.tcp as route, index (route.public)}
+                    <tr><td><strong>{route.public}</strong></td><td>TCP</td><td>{eligibleGuests.find((job) => job.result.id === route.vm)?.name ?? route.vm}:{route.port}</td><td><button type="button" class="secondary" onclick={() => removeRoute('tcp', index)} disabled={busy}>Remove</button></td></tr>
+                  {/each}
+                </tbody>
+              </table></div>
+            {/if}
+          </section>
+        {/if}
       {/if}
-    </section>
-  {/if}
-</main>
+    </main>
+  </div>
+{/if}
 
 <style>
   :global(*) { box-sizing: border-box; }
-  :global(body) { margin: 0; background: #f4f7f8; color: #13242c; font: 16px/1.5 system-ui, sans-serif; }
-  main { max-width: 72rem; margin: auto; padding: 2rem clamp(1rem, 4vw, 3rem); }
-  header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
-  h1 { font-size: 2rem; letter-spacing: -.04em; }
-  h2 { margin-top: 0; font-size: 1.2rem; }
-  section, form { border: 1px solid #cbd8dd; border-radius: .7rem; padding: 1rem; margin: 1rem 0; background: white; }
-  form { display: flex; flex-wrap: wrap; align-items: end; gap: .8rem; }
-  section form { padding: 0; margin: 0; border: none; }
-  label { display: grid; gap: .3rem; font-size: .9rem; font-weight: 600; }
-  input, select, button { min-height: 2.4rem; border: 1px solid #91a4ad; border-radius: .35rem; padding: .35rem .65rem; font: inherit; }
-  button { background: #123b44; color: white; cursor: pointer; }
+  :global(body) { margin: 0; background: #f3f6f2; color: #142820; font: 15px/1.5 system-ui, sans-serif; }
+  :global(a:focus-visible), button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #398467; outline-offset: 2px; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(1.9rem, 4vw, 2.8rem); letter-spacing: -.065em; line-height: 1.07; }
+  h2 { font-size: 1.13rem; letter-spacing: -.025em; }
+  small { color: #586e63; font-size: .77rem; font-weight: 450; }
+  .muted { color: #576c62; font-size: .88rem; }
+  .brand { display: flex; align-items: center; gap: .7rem; font-size: 1.35rem; font-weight: 760; letter-spacing: -.045em; }
+  .brand-mark { display: grid; place-items: center; width: 2.15rem; height: 2.15rem; border-radius: .55rem; background: #cceab2; color: #173a2c; font-family: ui-monospace, monospace; }
+  .auth-shell { display: grid; grid-template-columns: 1fr 1fr; min-height: 100svh; }
+  .auth-art { display: grid; position: relative; align-content: space-between; min-height: 38rem; overflow: hidden; padding: clamp(1.4rem, 4vw, 3.5rem); background: radial-gradient(ellipse at 50% 55%, #28594a, #122c24 65%); color: #ecf6ea; }
+  .auth-art::after { position: absolute; inset: 18% 12% 15%; border: 1px solid #c7e7b32b; border-radius: 50%; content: ''; pointer-events: none; }
+  .auth-art img { position: relative; z-index: 1; width: min(100%, 34rem); height: auto; place-self: center; }
+  .auth-art p { align-self: end; color: #c4dbcb; font-size: clamp(.9rem, 2vw, 1.07rem); }
+  .auth-form { display: grid; place-items: center; padding: 2rem; }
+  .auth-form form { display: grid; gap: 1.15rem; width: min(100%, 23rem); }
+  .auth-form h1 { font-size: clamp(1.8rem, 4vw, 2.45rem); }
+  .console { display: grid; grid-template-columns: 13.5rem minmax(0, 1fr); min-height: 100svh; }
+  .sidebar { display: flex; flex-direction: column; position: sticky; top: 0; align-self: start; gap: 2.35rem; height: 100svh; padding: 1.55rem 1rem; background: #152e25; color: #eaf7ec; }
+  .sidebar .brand { padding: 0 .25rem; }
+  nav { display: grid; gap: .4rem; }
+  .sidebar button { width: 100%; border: 0; background: transparent; color: #c0d5c8; text-align: left; }
+  .sidebar button:hover, .sidebar button.active { background: #29493b; color: #edf8ed; }
+  .signout { margin-top: auto; }
+  .workspace { width: min(100%, 88rem); margin-inline: auto; padding: clamp(1.2rem, 3vw, 3rem); }
+  .page-title, .panel-heading, .form-footer, .network-line { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+  .page-title { margin-bottom: 1.7rem; }
+  .page-title p { margin-top: .52rem; }
+  .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; margin-bottom: 1.15rem; }
+  .metrics div, .panel { overflow: hidden; border: 1px solid #d8e4da; border-radius: .85rem; background: white; }
+  .metrics div { padding: .9rem 1.15rem; }
+  .metrics strong { display: block; margin-top: .15rem; font-size: 1.7rem; font-variant-numeric: tabular-nums; }
+  .panel { margin-bottom: 1rem; scroll-margin: 1rem; }
+  .panel-heading { padding: .95rem 1.2rem; border-bottom: 1px solid #e5ece5; }
+  .create-form { padding: 1.15rem 1.2rem; }
+  .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem 1rem; }
+  label { display: grid; gap: .4rem; font-size: .86rem; font-weight: 650; }
+  input, select, button, .button { min-height: 2.55rem; border: 1px solid #ccdacf; border-radius: .45rem; padding: .45rem .7rem; background: #fff; color: inherit; font: inherit; }
+  input, select { width: 100%; min-width: 0; }
+  button, .button { cursor: pointer; font-size: .85rem; font-weight: 680; white-space: nowrap; }
+  .button { display: inline-flex; align-items: center; text-decoration: none; }
+  .primary { border-color: #20513c; background: #20513c; color: #f3fbf4; }
+  .primary:hover { background: #153b2d; }
+  .secondary:hover { background: #eff6ef; }
   button:disabled { opacity: .55; cursor: default; }
-  .error { padding: .65rem 1rem; background: #fee8e7; color: #790f12; border-radius: .4rem; }
-  .table { overflow: auto; }
-  table { border-collapse: collapse; width: 100%; text-align: left; }
-  th, td { padding: .6rem .45rem; border-bottom: 1px solid #e3eaee; }
+  .network-line { margin-top: 1rem; padding: .7rem .85rem; border-radius: .5rem; background: #f1f7ef; }
+  .check { display: flex; align-items: center; }
+  .check input { width: 1rem; min-height: 1rem; accent-color: #286245; }
+  .form-footer { margin-top: 1rem; }
+  .capacity-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .7rem; padding: .85rem 1.2rem; }
+  .capacity-list div { display: grid; gap: .2rem; padding: .65rem .8rem; background: #f3f7f1; border-radius: .45rem; }
+  .pill { display: inline-block; padding: .2rem .52rem; border-radius: 1rem; background: #eef2f0; color: #465a51; font-size: .75rem; font-weight: 650; white-space: nowrap; }
+  .pill.green { background: #e6f4df; color: #24523b; }
+  .pill.failed { background: #feece9; color: #853526; }
+  .table-scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; text-align: left; font-size: .84rem; }
+  th, td { padding: .75rem 1rem; vertical-align: top; }
+  th { background: #f5f8f4; color: #53675d; font-size: .73rem; white-space: nowrap; }
+  td { border-bottom: 1px solid #edf2ec; }
+  td small { display: block; margin-top: .15rem; }
+  td .secondary { min-height: 1.95rem; padding: .2rem .5rem; }
+  .mono { font-family: ui-monospace, monospace; font-size: .72rem; overflow-wrap: anywhere; }
+  .dns-name, .job-error { min-width: 8rem; max-width: 19rem; overflow-wrap: anywhere; }
+  .inline-form { display: flex; align-items: end; gap: .6rem; }
+  .error { margin-bottom: .7rem; padding: .7rem .85rem; border: 1px solid #f1c9c1; border-radius: .5rem; background: #fff2ee; color: #832f20; }
+  .empty { padding: 1.3rem; }
+  @media (max-width: 740px) {
+    .auth-shell, .console { grid-template-columns: minmax(0, 1fr); }
+    .auth-art { min-height: 11rem; grid-template-columns: 1fr 7rem; gap: .55rem; padding: 1.2rem; }
+    .auth-art img { grid-column: 2; grid-row: 1 / 3; width: 100%; }
+    .auth-art p { align-self: start; }
+    .auth-art::after { display: none; }
+    .auth-form { align-items: start; padding-top: 2.2rem; }
+    .sidebar { position: static; height: auto; flex-flow: row wrap; align-items: center; gap: .65rem; padding: .85rem; }
+    nav { order: 3; grid-template-columns: 1fr 1fr; width: 100%; }
+    .sidebar .signout { width: auto; margin: 0 0 0 auto; }
+    .metrics div { padding: .65rem; }
+  }
+  @media (max-width: 420px) {
+    .form-grid { grid-template-columns: 1fr; }
+    .network-line { align-items: start; flex-direction: column; }
+    .page-title { align-items: start; }
+  }
 </style>

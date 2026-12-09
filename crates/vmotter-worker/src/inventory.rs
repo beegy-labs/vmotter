@@ -10,6 +10,8 @@ pub struct Instance {
     pub(crate) state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) private_mac: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) lan_mac: Option<String>,
 }
 
 pub(crate) fn run(duration: &str, program: &str, args: &[&str]) -> Result<String> {
@@ -58,23 +60,34 @@ pub(crate) fn instance_info(id: Uuid) -> Result<Instance> {
         name: field("Name")?.into(),
         state: field("State")?.into(),
         private_mac: None,
+        lan_mac: None,
     })
 }
 
-pub(crate) fn with_network(mut instance: Instance, network: Option<&str>) -> Result<Instance> {
-    if let Some(network) = network {
-        let interfaces = virsh(&["domiflist", &instance.id.to_string()])?;
-        instance.private_mac = interfaces.lines().find_map(|line| {
-            let columns: Vec<_> = line.split_whitespace().collect();
-            match columns.as_slice() {
-                [_, "network", source, _, mac] if *source == network => Some(mac.to_string()),
-                _ => None,
-            }
-        });
-        ensure!(
-            instance.private_mac.is_some(),
-            "libvirt did not report a MAC address on {network}"
-        );
+pub(crate) fn with_network(
+    mut instance: Instance,
+    network: Option<&str>,
+    lan_network: Option<&str>,
+) -> Result<Instance> {
+    if network.is_none() && lan_network.is_none() {
+        return Ok(instance);
     }
+    // A managed bridge appears as type "bridge" in live XML and as the
+    // configured libvirt network in the persistent definition.
+    let interfaces = virsh(&["domiflist", &instance.id.to_string(), "--inactive"])?;
+    let mac = |network: &str| {
+        interfaces
+            .lines()
+            .find_map(|line| {
+                let columns: Vec<_> = line.split_whitespace().collect();
+                match columns.as_slice() {
+                    [_, "network", source, _, mac] if *source == network => Some(mac.to_string()),
+                    _ => None,
+                }
+            })
+            .with_context(|| format!("libvirt did not report a MAC address on {network}"))
+    };
+    instance.private_mac = network.map(mac).transpose()?;
+    instance.lan_mac = lan_network.map(mac).transpose()?;
     Ok(instance)
 }

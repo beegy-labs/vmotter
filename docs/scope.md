@@ -13,7 +13,7 @@ reads and creates VMs without the central node.
 
 ## Minimum for our first deployment
 
-- Use one management node and explicitly pick a registered KVM worker.
+- Use one management node and automatically pick a registered KVM worker with sufficient capacity.
   Deliver a queued create request to that worker and record a terminal
   result without provisioning a duplicate when a request is retried.
 - Provision an Ubuntu guest with local disks, inspect it, and use the
@@ -37,8 +37,7 @@ can live in a shared crate when both sides have a working protocol.
 
 ## VM lifecycle
 
-- List hosts and their available CPU, memory, and local storage. Select a
-  host explicitly for the first release.
+- List hosts and their available CPU, memory, and local storage. Select a host automatically when the request does not pin a worker.
 - Import a verified Ubuntu cloud image by path. Record its release and
   checksum with the instance. Use the generic hardware profile by default.
 - Create, list, inspect, start, stop, and reboot owned instances. Scope
@@ -64,8 +63,8 @@ can live in a shared crate when both sides have a working protocol.
 - Use a separate uplink for external access. An internal-only VM can use
   the guest gateway for outbound access when needed. VMs that must join an
   upstream LAN can opt in to a second NIC attached to an approved bridge.
-  That NIC takes a lease from the upstream DHCP server and supplies the
-  default route when both NICs are present. The router owns public ingress
+  That NIC takes a lease from the upstream DHCP server. The private route has
+  higher priority by default when both NICs are present. The router owns public ingress
   and firewall policy.
 - On the management node, associate the VM UUID with its VXLAN NIC MAC
   address. Resolve the active lease on that guest network from DHCP
@@ -81,6 +80,20 @@ can live in a shared crate when both sides have a working protocol.
 - Give applications a stable service alias when a VM might be replaced.
   The UUID hostname follows an instance across reboots and lease changes.
   Replacing the instance creates a new UUID and can reuse the service alias.
+
+## Edge Agent
+
+Run `vmotter edge` on the ingress host. The controller stores desired HTTP and
+TCP routes by VM UUID. It resolves active DHCP leases before issuing an edge
+snapshot. The agent receives that snapshot using a scoped credential, validates
+destinations, and updates its own Nginx instance and nftables table. It reports
+the applied revision to the controller. Jobs with no active private lease
+are omitted from forwarding rules.
+
+Public DNS entries and routed ingress addresses are provisioned separately.
+TCP rules require an explicitly allowed ingress address. A dedicated ingress
+address can map its default SSH port to one VM. Browser operators can list,
+add and remove edge routes without changing unrelated host forwarding rules.
 
 ## Persistence and service deployment
 

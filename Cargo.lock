@@ -1175,6 +1175,7 @@ dependencies = [
  "serde_json",
  "uuid",
  "vmotter-control",
+ "vmotter-edge",
  "vmotter-worker",
 ]
 
@@ -1191,6 +1192,18 @@ dependencies = [
  "subtle",
  "tokio",
  "tower-http",
+ "uuid",
+ "vmotter-edge",
+ "vmotter-worker",
+]
+
+[[package]]
+name = "vmotter-edge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 

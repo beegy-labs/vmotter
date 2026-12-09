@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use std::{net::SocketAddr, path::PathBuf};
 use uuid::Uuid;
-use vmotter_worker::PowerAction;
+use vmotter_worker::{PowerAction, VmSize};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -31,6 +31,17 @@ enum Command {
     },
     /// Read local libvirt inventory without a database
     Instances,
+    /// Report local capacity for new virtual machines
+    Capacity,
+    /// Reconcile Nginx and nftables rules from the VMOtter controller
+    Edge {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, conflicts_with = "initialize")]
+        token_file: Option<PathBuf>,
+        #[arg(long, required_unless_present = "token_file")]
+        initialize: bool,
+    },
     /// Provision a VM on this KVM host
     Create {
         name: String,
@@ -43,6 +54,13 @@ enum Command {
         /// Attach the VM to an active libvirt network
         #[arg(long)]
         network: Option<String>,
+        /// Optionally attach the guest to the physical LAN DHCP network
+        #[arg(long)]
+        lan_network: Option<String>,
+        #[arg(long, default_value_t = VmSize::default().vcpus)]
+        vcpus: u32,
+        #[arg(long, default_value_t = VmSize::default().memory_mib)]
+        memory_mib: u32,
     },
     /// Start a locally managed VM
     Start(InstanceTarget),
@@ -77,18 +95,34 @@ fn main() -> Result<()> {
             return vmotter_control::serve(bind, &config, &dashboard);
         }
         Command::Instances => serde_json::to_value(vmotter_worker::instances()?)?,
+        Command::Capacity => serde_json::to_value(vmotter_worker::capacity()?)?,
+        Command::Edge {
+            config,
+            token_file,
+            initialize,
+        } => {
+            if initialize {
+                return vmotter_edge::initialize(&config);
+            }
+            return vmotter_edge::reconcile(&config, &token_file.expect("token file required"));
+        }
         Command::Create {
             name,
             image,
             storage,
             os_profile,
             network,
-        } => serde_json::to_value(vmotter_worker::create(
+            lan_network,
+            vcpus,
+            memory_mib,
+        } => serde_json::to_value(vmotter_worker::create_with_size(
             &name,
             &image,
             &storage,
             &os_profile,
             network.as_deref(),
+            VmSize { vcpus, memory_mib },
+            lan_network.as_deref(),
         )?)?,
         Command::Start(target) => run_power(target, PowerAction::Start)?,
         Command::Stop(target) => run_power(target, PowerAction::Stop)?,

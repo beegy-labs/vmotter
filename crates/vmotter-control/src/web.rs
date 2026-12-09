@@ -1,13 +1,14 @@
 use crate::{
     auth::{self, Auth},
     dns::DnsConfig,
+    edge,
     jobs::{self, Job},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     middleware::from_fn_with_state,
     routing::{get, post},
 };
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    fs,
+    env, fs,
     net::SocketAddr,
     path::{Path as FilePath, PathBuf},
     sync::Arc,
@@ -24,6 +25,7 @@ use std::{
 use tokio::{net::TcpListener, process::Command, runtime, sync::Semaphore, task, time::timeout};
 use tower_http::services::ServeDir;
 use uuid::Uuid;
+use vmotter_worker::{Capacity, VmSize};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +37,8 @@ struct Worker {
     storage: PathBuf,
     #[serde(default)]
     network: Option<String>,
+    #[serde(default)]
+    lan_network: Option<String>,
     images: BTreeMap<String, PathBuf>,
 }
 
@@ -52,21 +56,30 @@ struct Config {
 struct App {
     config: Arc<Config>,
     slots: Arc<Semaphore>,
+    edge_token: Option<Arc<str>>,
 }
 
 #[derive(Serialize)]
 struct WorkerSummary {
     name: String,
     images: Vec<String>,
+    lan_available: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateRequest {
     request_id: Uuid,
-    host: String,
+    #[serde(default)]
+    host: Option<String>,
     name: String,
     image: String,
+    #[serde(default)]
+    vcpus: Option<u32>,
+    #[serde(default)]
+    memory_mib: Option<u32>,
+    #[serde(default)]
+    lan: bool,
 }
 
 type ApiError = (StatusCode, &'static str);
@@ -89,9 +102,23 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         "build the dashboard before starting the server"
     );
     let auth = Arc::new(Auth::from_env()?);
+    let edge_token = env::var("VMOTTER_EDGE_TOKEN").ok();
+    if let Some(token) = &edge_token {
+        ensure!(
+            token.len() >= 32
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+            "invalid edge credential"
+        );
+    }
     let config: Config =
         serde_json::from_slice(&fs::read(config)?).context("read the worker configuration")?;
     ensure!(!config.workers.is_empty(), "configure at least one worker");
+    ensure!(
+        !config.workers.contains_key(jobs::UNASSIGNED_WORKER),
+        "auto is reserved for unassigned jobs"
+    );
     for worker in config.workers.values() {
         ensure!(
             !worker.ssh_target.starts_with('-')
@@ -117,6 +144,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
     let app = App {
         config: Arc::new(config),
         slots: Arc::new(Semaphore::new(1)),
+        edge_token: edge_token.map(Arc::from),
     };
     runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -160,12 +188,17 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             }
             let api = Router::new()
                 .route("/workers", get(workers))
+                .route("/workers/capacity", get(worker_capacities))
                 .route("/jobs", get(list_jobs).post(create_job))
+                .route("/edge", get(edge_state).put(save_edge_policy))
                 .route("/jobs/{id}/run", post(retry_job))
+                .route("/jobs/{id}/dns", axum::routing::put(set_dns_alias))
                 .layer(from_fn_with_state(auth.clone(), auth::authenticate))
-                .with_state(app);
+                .with_state(app.clone());
             let router = Router::new()
                 .nest("/api", api)
+                .route("/edge/policy", get(edge_policy).with_state(app.clone()))
+                .route("/edge/status", post(edge_report).with_state(app))
                 .route("/api/login", post(auth::login).with_state(auth.clone()))
                 .route("/api/logout", post(auth::logout).with_state(auth))
                 .fallback_service(ServeDir::new(dashboard));
@@ -173,6 +206,84 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             axum::serve(TcpListener::bind(bind).await?, router).await?;
             Ok(())
         })
+}
+
+fn require_edge_token(app: &App, headers: &HeaderMap) -> Result<(), ApiError> {
+    use subtle::ConstantTimeEq;
+    let valid = app.edge_token.as_ref().is_some_and(|token| {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes())))
+    });
+    if !valid {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid edge credential."));
+    }
+    Ok(())
+}
+
+async fn edge_state() -> Result<([(&'static str, &'static str); 1], Json<Value>), ApiError> {
+    let value = task::spawn_blocking(edge::state)
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(([("cache-control", "no-store")], Json(value)))
+}
+
+async fn save_edge_policy(Json(policy): Json<edge::Desired>) -> Result<StatusCode, ApiError> {
+    policy
+        .validate()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid or duplicate edge route."))?;
+    task::spawn_blocking(move || edge::save(policy))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn edge_policy(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<
+    (
+        [(&'static str, &'static str); 1],
+        Json<vmotter_edge::Snapshot>,
+    ),
+    ApiError,
+> {
+    require_edge_token(&app, &headers)?;
+    let policy = task::spawn_blocking(move || -> Result<_> {
+        let (generation, desired) = edge::policy()?;
+        let addresses = app
+            .config
+            .dns
+            .as_ref()
+            .map(DnsConfig::active_addresses)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(vmotter_edge::Snapshot {
+            generation,
+            policy: desired.resolve(&addresses),
+        })
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    Ok(([("cache-control", "no-store")], Json(policy)))
+}
+
+async fn edge_report(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(status): Json<vmotter_edge::Status>,
+) -> Result<StatusCode, ApiError> {
+    require_edge_token(&app, &headers)?;
+    task::spawn_blocking(move || edge::report(status))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn workers(State(app): State<App>) -> Json<Vec<WorkerSummary>> {
@@ -183,9 +294,85 @@ async fn workers(State(app): State<App>) -> Json<Vec<WorkerSummary>> {
             .map(|(name, worker)| WorkerSummary {
                 name: name.clone(),
                 images: worker.images.keys().cloned().collect(),
+                lan_available: worker.lan_network.is_some() && worker.network.is_some(),
             })
             .collect(),
     )
+}
+
+#[derive(Serialize)]
+struct WorkerCapacity {
+    name: String,
+    capacity: Option<Capacity>,
+}
+
+async fn worker_capacities(State(app): State<App>) -> Json<Vec<WorkerCapacity>> {
+    Json(read_capacities(app.config, None, false).await)
+}
+
+async fn read_capacities(
+    config: Arc<Config>,
+    image: Option<&str>,
+    lan: bool,
+) -> Vec<WorkerCapacity> {
+    let mut probes = tokio::task::JoinSet::new();
+    for (name, worker) in &config.workers {
+        if image.is_some_and(|image| !worker.images.contains_key(image))
+            || (lan && !(worker.lan_network.is_some() && worker.network.is_some()))
+        {
+            continue;
+        }
+        let name = name.clone();
+        let config = config.clone();
+        probes.spawn(async move {
+            let worker = &config.workers[&name];
+            let capacity = match worker_command(&config, worker, &["capacity"], 12)
+                .await
+                .and_then(|output| {
+                    serde_json::from_slice(&output).context("decode worker capacity")
+                }) {
+                Ok(capacity) => Some(capacity),
+                Err(error) => {
+                    eprintln!("VMOtter capacity for {name}: {error:#}");
+                    None
+                }
+            };
+            WorkerCapacity { name, capacity }
+        });
+    }
+    let mut capacities = Vec::new();
+    while let Some(Ok(capacity)) = probes.join_next().await {
+        capacities.push(capacity);
+    }
+    capacities.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    capacities
+}
+
+async fn choose_worker(
+    config: Arc<Config>,
+    image: &str,
+    size: VmSize,
+    lan: bool,
+) -> Result<String> {
+    read_capacities(config, Some(image), lan)
+        .await
+        .into_iter()
+        .filter_map(|worker| worker.capacity.map(|capacity| (worker.name, capacity)))
+        .filter(|(_, capacity)| capacity.fits(size))
+        .max_by(|(name_a, a), (name_b, b)| {
+            (
+                a.available_memory_mib,
+                a.available_vcpus,
+                std::cmp::Reverse(name_a),
+            )
+                .cmp(&(
+                    b.available_memory_mib,
+                    b.available_vcpus,
+                    std::cmp::Reverse(name_b),
+                ))
+        })
+        .map(|(name, _)| name)
+        .context("No reachable worker has the selected image and enough available vCPU and memory.")
 }
 
 #[derive(Serialize)]
@@ -193,6 +380,8 @@ struct JobView {
     #[serde(flatten)]
     job: Job,
     dns_name: Option<String>,
+    dns_alias_name: Option<String>,
+    can_edit_dns: bool,
     private_ip: Option<std::net::Ipv4Addr>,
 }
 
@@ -213,8 +402,20 @@ async fn list_jobs(State(app): State<App>) -> Result<Json<Vec<JobView>>, ApiErro
                     .as_ref()
                     .and_then(|name| published.get(name))
                     .copied();
+                let can_edit_dns = dns.is_some()
+                    && job
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result["private_mac"].is_string());
+                let dns_alias_name = dns.and_then(|dns| {
+                    job.dns_alias
+                        .as_ref()
+                        .map(|alias| format!("{alias}.private.{}", dns.suffix))
+                });
                 JobView {
                     job,
+                    can_edit_dns,
+                    dns_alias_name,
                     dns_name,
                     private_ip,
                 }
@@ -227,15 +428,79 @@ async fn list_jobs(State(app): State<App>) -> Result<Json<Vec<JobView>>, ApiErro
     Ok(Json(views))
 }
 
+#[derive(Deserialize)]
+struct DnsAlias {
+    alias: Option<String>,
+}
+
+async fn set_dns_alias(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<DnsAlias>,
+) -> Result<StatusCode, ApiError> {
+    if app.config.dns.is_none() {
+        return Err((StatusCode::CONFLICT, "Private DNS is not configured."));
+    }
+    let alias = input
+        .alias
+        .map(|alias| alias.trim().to_owned())
+        .filter(|alias| !alias.is_empty());
+    if alias
+        .as_ref()
+        .is_some_and(|label| label.contains('.') || !vmotter_edge::valid_hostname(label))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Enter a single lowercase DNS label.",
+        ));
+    }
+    let changed = task::spawn_blocking(move || jobs::set_dns_alias(id, alias))
+        .await
+        .map_err(internal)?
+        .map_err(|error| {
+            if error
+                .downcast_ref::<postgres::Error>()
+                .and_then(postgres::Error::code)
+                == Some(&postgres::error::SqlState::UNIQUE_VIOLATION)
+            {
+                (StatusCode::CONFLICT, "This DNS name is already assigned.")
+            } else {
+                internal(error)
+            }
+        })?;
+    if changed {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            "No private NIC was found for that VM.",
+        ))
+    }
+}
+
 async fn create_job(
     State(app): State<App>,
     Json(input): Json<CreateRequest>,
 ) -> Result<Json<Job>, ApiError> {
-    let known = app
-        .config
-        .workers
-        .get(&input.host)
-        .is_some_and(|worker| worker.images.contains_key(&input.image));
+    let supports = |worker: &Worker| {
+        worker.images.contains_key(&input.image)
+            && (!input.lan || (worker.network.is_some() && worker.lan_network.is_some()))
+    };
+    let known = match &input.host {
+        Some(host) => app.config.workers.get(host).is_some_and(supports),
+        None => app.config.workers.values().any(supports),
+    };
+    let defaults = VmSize::default();
+    let size = VmSize {
+        vcpus: input.vcpus.unwrap_or(defaults.vcpus),
+        memory_mib: input.memory_mib.unwrap_or(defaults.memory_mib),
+    };
+    size.validate().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Request at least 1 vCPU and 1 GiB of memory.",
+        )
+    })?;
     let valid_name = input.name.starts_with(|c: char| c.is_ascii_lowercase())
         && input.name.len() <= 41
         && input
@@ -249,7 +514,14 @@ async fn create_job(
         ));
     }
     let job = task::spawn_blocking(move || {
-        jobs::queue_create(input.request_id, &input.host, &input.name, &input.image)
+        jobs::queue_sized(
+            input.request_id,
+            input.host.as_deref(),
+            &input.name,
+            &input.image,
+            size,
+            input.lan,
+        )
     })
     .await
     .map_err(internal)?
@@ -278,9 +550,18 @@ fn enqueue(app: App, job: &Job) {
         let runtime = runtime::Handle::current();
         task::spawn_blocking(move || {
             let _permit = permit;
-            if let Err(error) =
-                jobs::dispatch(id, |job| runtime.block_on(execute(&app.config, job)))
-            {
+            if let Err(error) = jobs::dispatch(id, |client, job| {
+                if job.automatic && job.host == jobs::UNASSIGNED_WORKER {
+                    let worker = runtime.block_on(choose_worker(
+                        app.config.clone(),
+                        &job.image,
+                        job.size,
+                        job.lan,
+                    ))?;
+                    jobs::assign_worker(client, job, worker)?;
+                }
+                runtime.block_on(execute(&app.config, job))
+            }) {
                 eprintln!("VMOtter could not dispatch job {id}: {error:#}");
             }
         });
@@ -296,11 +577,9 @@ async fn execute(config: &Config, job: &Job) -> Result<Value> {
         .images
         .get(&job.image)
         .context("image no longer configured")?;
+    let vcpus = job.size.vcpus.to_string();
+    let memory_mib = job.size.memory_mib.to_string();
     let mut args = vec![
-        worker
-            .binary
-            .to_str()
-            .context("invalid worker binary path")?,
         "create",
         &job.name,
         "--image",
@@ -310,14 +589,49 @@ async fn execute(config: &Config, job: &Job) -> Result<Value> {
             .storage
             .to_str()
             .context("invalid worker storage path")?,
+        "--vcpus",
+        &vcpus,
+        "--memory-mib",
+        &memory_mib,
     ];
-    if worker.sudo {
-        args.splice(0..0, ["sudo", "-n", "--"]);
-    }
     if let Some(network) = &worker.network {
         args.extend(["--network", network]);
     }
-    let command = args
+    if job.lan {
+        let lan = worker
+            .lan_network
+            .as_deref()
+            .context("worker has no configured LAN network")?;
+        args.extend(["--lan-network", lan]);
+    }
+    let output = worker_command(config, worker, &args, 180).await?;
+    let result: Value = serde_json::from_slice(&output).context("decode worker VM result")?;
+    ensure!(
+        result["id"]
+            .as_str()
+            .is_some_and(|id| Uuid::parse_str(id).is_ok()),
+        "worker did not return a VM UUID"
+    );
+    Ok(result)
+}
+
+async fn worker_command(
+    config: &Config,
+    worker: &Worker,
+    args: &[&str],
+    seconds: u64,
+) -> Result<Vec<u8>> {
+    let binary = worker
+        .binary
+        .to_str()
+        .context("invalid worker binary path")?;
+    let mut argv = if worker.sudo {
+        vec!["sudo", "-n", "--", binary]
+    } else {
+        vec![binary]
+    };
+    argv.extend_from_slice(args);
+    let command = argv
         .into_iter()
         .map(|value| format!("'{}'", value.replace('\'', "'\"'\"'")))
         .collect::<Vec<_>>()
@@ -327,7 +641,7 @@ async fn execute(config: &Config, job: &Job) -> Result<Value> {
         ssh.arg("-F").arg(path);
     }
     let output = timeout(
-        Duration::from_secs(180),
+        Duration::from_secs(seconds),
         ssh.args([
             "-o",
             "BatchMode=yes",
@@ -350,13 +664,5 @@ async fn execute(config: &Config, job: &Job) -> Result<Value> {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    let result: Value =
-        serde_json::from_slice(&output.stdout).context("decode worker VM result")?;
-    ensure!(
-        result["id"]
-            .as_str()
-            .is_some_and(|id| Uuid::parse_str(id).is_ok()),
-        "worker did not return a VM UUID"
-    );
-    Ok(result)
+    Ok(output.stdout)
 }

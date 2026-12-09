@@ -59,6 +59,12 @@ impl DnsConfig {
         }
     }
 
+    pub(crate) fn active_addresses(&self) -> Result<HashMap<Uuid, Ipv4Addr>> {
+        let leases = fs::read_to_string(&self.leases).context("read the DHCP lease file")?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        Ok(active_addresses(&leases, &jobs::created_instances()?, now))
+    }
+
     pub(crate) fn reconcile(&self) -> Result<()> {
         let leases = fs::read_to_string(&self.leases).context("read the DHCP lease file")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -89,28 +95,62 @@ impl DnsConfig {
     }
 }
 
-fn records(suffix: &str, leases: &str, instances: &[Value], now: u64) -> String {
-    let leases: HashMap<_, _> = leases
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let expiry: u64 = fields.next()?.parse().ok()?;
-            let mac = fields.next()?.to_ascii_lowercase();
-            let address: Ipv4Addr = fields.next()?.parse().ok()?;
-            (expiry > now || expiry == 0).then_some((mac, address))
-        })
-        .collect();
-    let entries: BTreeMap<_, _> = instances
+fn active_addresses(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid, Ipv4Addr> {
+    let mut active = HashMap::new();
+    for line in leases.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(expiry), Some(mac), Some(address)) = (
+            fields.next().and_then(|field| field.parse::<u64>().ok()),
+            fields.next(),
+            fields
+                .next()
+                .and_then(|field| field.parse::<Ipv4Addr>().ok()),
+        ) else {
+            continue;
+        };
+        if expiry != 0 && expiry <= now {
+            continue;
+        }
+        // dnsmasq may retain an older client ID for the same interface MAC.
+        // This deployment offers a uniform lease duration. The latest
+        // expiry corresponds to the most recently acquired dynamic lease.
+        let order = if expiry == 0 { u64::MAX } else { expiry };
+        let entry = active
+            .entry(mac.to_ascii_lowercase())
+            .or_insert((order, address));
+        if entry.0 < order {
+            *entry = (order, address);
+        }
+    }
+    instances
         .iter()
         .filter_map(|instance| {
             let id = Uuid::parse_str(instance["id"].as_str()?).ok()?;
             let mac = instance["private_mac"].as_str()?.to_ascii_lowercase();
-            Some((id, leases.get(&mac)?))
+            Some((id, active.get(&mac)?.1))
         })
+        .collect()
+}
+
+fn records(suffix: &str, leases: &str, instances: &[Value], now: u64) -> String {
+    let entries: BTreeMap<_, _> = active_addresses(leases, instances, now)
+        .into_iter()
         .collect();
     let mut output = String::from("# Managed by VMOtter\n");
-    for (id, address) in entries {
+    for (id, address) in &entries {
         output.push_str(&format!("{address} cloud.private.{id}.{suffix}\n"));
+    }
+    for instance in instances {
+        let Some(alias) = instance["dns_alias"].as_str() else {
+            continue;
+        };
+        let Some(id) = instance["id"].as_str() else {
+            continue;
+        };
+        let Some((_, address)) = entries.iter().find(|(uuid, _)| uuid.to_string() == id) else {
+            continue;
+        };
+        output.push_str(&format!("{address} {alias}.private.{suffix}\n"));
     }
     output
 }
@@ -141,6 +181,17 @@ mod tests {
         assert_eq!(
             records("example.com", leases, &instances, 100),
             "# Managed by VMOtter\n"
+        );
+    }
+    #[test]
+    fn prefers_the_newer_lease_when_a_guest_changes_dhcp_client_id() {
+        let id = Uuid::new_v4();
+        let instances = [json!({"id": id, "private_mac": "52:54:00:aa:bb:cc"})];
+        let leases =
+            "110 52:54:00:aa:bb:cc 192.0.2.11 worker new\n100 52:54:00:aa:bb:cc 192.0.2.10 * old";
+        assert_eq!(
+            active_addresses(leases, &instances, 99)[&id],
+            Ipv4Addr::new(192, 0, 2, 11)
         );
     }
 }

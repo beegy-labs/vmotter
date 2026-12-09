@@ -1,3 +1,4 @@
+use crate::capacity::{VmSize, capacity};
 use crate::inventory::{Instance, instance_info, instances, run, virsh, with_network};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,10 @@ struct Reservation {
     os_profile: String,
     #[serde(default)]
     network: Option<String>,
+    #[serde(default)]
+    size: VmSize,
+    #[serde(default)]
+    lan_network: Option<String>,
 }
 
 fn legacy_profile() -> String {
@@ -73,8 +78,29 @@ pub fn create(
     os_profile: &str,
     network: Option<&str>,
 ) -> Result<Instance> {
+    create_with_size(
+        name,
+        image,
+        storage,
+        os_profile,
+        network,
+        VmSize::default(),
+        None,
+    )
+}
+
+pub fn create_with_size(
+    name: &str,
+    image: &Path,
+    storage: &Path,
+    os_profile: &str,
+    network: Option<&str>,
+    size: VmSize,
+    lan_network: Option<&str>,
+) -> Result<Instance> {
     validate_name(name)?;
-    if let Some(network) = network {
+    size.validate()?;
+    for network in [network, lan_network].into_iter().flatten() {
         ensure!(
             !network.is_empty()
                 && network
@@ -83,6 +109,10 @@ pub fn create(
             "use a valid libvirt network name"
         );
     }
+    ensure!(
+        lan_network.is_none() || (network.is_some() && lan_network != network),
+        "a LAN interface requires a separate private network"
+    );
     let image = image
         .canonicalize()
         .context("locate the verified Ubuntu image")?;
@@ -119,6 +149,8 @@ pub fn create(
                 image: image.clone(),
                 os_profile: os_profile.into(),
                 network: network.map(str::to_owned),
+                size,
+                lan_network: lan_network.map(str::to_owned),
             },
             true,
         ),
@@ -127,8 +159,10 @@ pub fn create(
     ensure!(
         reserved.image == image
             && reserved.os_profile == os_profile
-            && reserved.network.as_deref() == network,
-        "instance already reserved with a different image, OS profile, or network"
+            && reserved.network.as_deref() == network
+            && reserved.size == size
+            && reserved.lan_network.as_deref() == lan_network,
+        "instance already reserved with a different image, OS profile, network, or size"
     );
 
     let id = reserved.id;
@@ -140,20 +174,43 @@ pub fn create(
             existing.id == id && existing.name == domain,
             "libvirt domain conflicts with the reserved name or UUID"
         );
-        return with_network(existing, network);
+        return with_network(existing, network, lan_network);
     }
 
-    let network_arg = match network {
-        Some(name) => {
-            let active = virsh(&["net-list", "--name"])?;
+    let host_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(storage.join(".provision.lock"))?;
+    host_lock.lock().context("lock worker capacity")?;
+    ensure!(
+        capacity()?.fits(size),
+        "worker no longer has enough available vCPU or memory"
+    );
+
+    if network.is_some() {
+        let active = virsh(&["net-list", "--name"])?;
+        for name in [network, lan_network].into_iter().flatten() {
             ensure!(
                 active.lines().any(|item| item.trim() == name),
                 "libvirt network {name} is not active"
             );
-            format!("network={name},model=virtio")
         }
-        None => "none".into(),
-    };
+    }
+    let mut private_interface = network.map_or_else(
+        || "none".into(),
+        |name| format!("network={name},model=virtio"),
+    );
+    let mut lan_interface = String::new();
+    let mut seed_arg = String::new();
+    if let Some(lan) = lan_network {
+        let private_mac = guest_mac(id, 0x02);
+        let lan_mac = guest_mac(id, 0x06);
+        private_interface.push_str(&format!(",mac={private_mac}"));
+        lan_interface = format!("network={lan},model=virtio,mac={lan_mac}");
+        let seed = configure_guest_nics(&directory, id, &private_mac, &lan_mac)?;
+        seed_arg = format!("path={},device=cdrom,readonly=on", path_argument(&seed)?);
+    }
     if new_reservation {
         let staging = directory.join("instance.tmp");
         fs::write(&staging, serde_json::to_vec(&reserved)?)?;
@@ -164,45 +221,95 @@ pub fn create(
     let data = directory.join("data.qcow2");
     initialize_root(&root, &image)?;
     initialize_data(&data)?;
-    run(
-        "90s",
-        "virt-install",
-        &[
-            "--connect",
-            "qemu:///system",
-            "--name",
-            &domain,
-            "--uuid",
-            &id.to_string(),
-            "--vcpus",
-            "2",
-            "--memory",
-            "4096",
-            "--osinfo",
-            os_profile,
-            "--import",
-            "--disk",
-            &format!("path={},format=qcow2,bus=virtio", path_argument(&root)?),
-            "--disk",
-            &format!("path={},format=qcow2,bus=virtio", path_argument(&data)?),
-            "--network",
-            &network_arg,
-            "--graphics",
-            "none",
-            "--noautoconsole",
-            "--serial",
-            &format!(
-                "file,path={}",
-                path_argument(&directory.join("console.log"))?
-            ),
-        ],
-    )?;
+    let vcpus = size.vcpus.to_string();
+    let memory = size.memory_mib.to_string();
+    let root_arg = format!("path={},format=qcow2,bus=virtio", path_argument(&root)?);
+    let data_arg = format!("path={},format=qcow2,bus=virtio", path_argument(&data)?);
+    let console_arg = format!(
+        "file,path={}",
+        path_argument(&directory.join("console.log"))?
+    );
+    let uuid = id.to_string();
+    let mut args = vec![
+        "--connect",
+        "qemu:///system",
+        "--name",
+        &domain,
+        "--uuid",
+        &uuid,
+        "--vcpus",
+        &vcpus,
+        "--memory",
+        &memory,
+        "--osinfo",
+        os_profile,
+        "--import",
+        "--disk",
+        &root_arg,
+        "--disk",
+        &data_arg,
+        "--network",
+        &private_interface,
+        "--graphics",
+        "none",
+        "--noautoconsole",
+        "--serial",
+        &console_arg,
+    ];
+    if lan_network.is_some() {
+        args.extend(["--network", &lan_interface, "--disk", &seed_arg]);
+    }
+    run("90s", "virt-install", &args)?;
     let instance = instance_info(id).context("libvirt did not report the newly created VM")?;
     ensure!(
         instance.name == domain,
         "libvirt name does not match the reserved VM"
     );
-    with_network(instance, network)
+    with_network(instance, network, lan_network)
+}
+
+fn guest_mac(id: Uuid, prefix: u8) -> String {
+    let value = id.as_bytes();
+    format!(
+        "{prefix:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        value[0], value[1], value[2], value[3], value[4]
+    )
+}
+
+fn configure_guest_nics(
+    directory: &Path,
+    id: Uuid,
+    private_mac: &str,
+    lan_mac: &str,
+) -> Result<PathBuf> {
+    let seed = directory.join("network-seed.iso");
+    if !seed.is_file() {
+        let users = directory.join("seed-user-data");
+        let meta = directory.join("seed-meta-data");
+        let network = directory.join("seed-network-config");
+        fs::write(&users, "#cloud-config\n")?;
+        fs::write(&meta, format!("instance-id: {id}\n"))?;
+        fs::write(
+            &network,
+            format!(
+                "version: 2\nethernets:\n  private:\n    match: {{macaddress: '{private_mac}'}}\n    dhcp4: true\n    dhcp4-overrides: {{route-metric: 100}}\n  lan:\n    match: {{macaddress: '{lan_mac}'}}\n    dhcp4: true\n    dhcp4-overrides: {{route-metric: 200, use-dns: false}}\n",
+            ),
+        )?;
+        let staging = seed.with_extension("tmp");
+        run(
+            "15s",
+            "cloud-localds",
+            &[
+                "--network-config",
+                path_argument(&network)?,
+                path_argument(&staging)?,
+                path_argument(&users)?,
+                path_argument(&meta)?,
+            ],
+        )?;
+        fs::rename(staging, &seed)?;
+    }
+    Ok(seed)
 }
 
 fn validate_name(name: &str) -> Result<()> {

@@ -2,6 +2,7 @@
 members = [
     "crates/vmotter-cli",
     "crates/vmotter-control",
+    "crates/vmotter-edge",
     "crates/vmotter-worker",
 ]
 default-members = ["crates/vmotter-cli"]
