@@ -13,6 +13,9 @@
   let confirmationInput = $state(null);
   let confirmation = $state('');
   let capacities = $state([]);
+  let capacityRequest = 0;
+  let nodeCpuDrafts = $state({});
+  let nodeCpuUpdates = $state({});
   let vcpus = $state(2);
   let memory = $state(4);
   let lan = $state(false);
@@ -38,13 +41,13 @@
       (!lan || worker.lan_available))
   ));
   let cpuMax = $derived(Math.max(0, ...candidates.filter(({ capacity }) => capacity.available_memory_mib >= (memory ?? 1) * 1024)
-    .map(({ capacity }) => capacity.available_vcpus)));
-  let ramMax = $derived(Math.max(0, ...candidates.filter(({ capacity }) => capacity.available_vcpus >= (vcpus ?? 1))
+    .map(({ capacity }) => capacity.available_instance_vcpus)));
+  let ramMax = $derived(Math.max(0, ...candidates.filter(({ capacity }) => capacity.available_instance_vcpus >= (vcpus ?? 1))
     .map(({ capacity }) => Math.floor(capacity.available_memory_mib / 1024))));
-  let fits = $derived(candidates.some(({ capacity }) => capacity.available_vcpus >= vcpus && capacity.available_memory_mib >= memory * 1024));
+  let fits = $derived(candidates.some(({ capacity }) => capacity.available_instance_vcpus >= vcpus && capacity.available_memory_mib >= memory * 1024));
   let visibleInstances = $derived(instances.filter((instance) => instance.name.toLowerCase().includes(instanceSearch.trim().toLowerCase())));
   let eligibleGuests = $derived(instances.filter((job) => !job.deletion_state && job.private_ip && job.result?.id));
-  let cpuMaximumAny = $derived(Math.max(0, ...candidates.map(({ capacity }) => capacity.available_vcpus)));
+  let cpuMaximumAny = $derived(Math.max(0, ...candidates.map(({ capacity }) => capacity.available_instance_vcpus)));
   let ramMaximumAny = $derived(Math.max(0, ...candidates.map(({ capacity }) => Math.floor(capacity.available_memory_mib / 1024))));
   let lanAvailable = $derived(workers.some((worker) => worker.images.includes(image) && worker.lan_available));
 
@@ -98,6 +101,9 @@
       jobs = [];
       instances = [];
       workers = [];
+      nodeCpuDrafts = {};
+      nodeCpuUpdates = {};
+      capacityRequest += 1;
     } catch (failure) {
       error = failure.message;
     } finally {
@@ -157,10 +163,57 @@
 
   async function loadCapacity() {
     if (!connected) return;
+    const request = ++capacityRequest;
     try {
-      capacities = await api('/api/workers/capacity');
+      const result = await api('/api/workers/capacity', { signal: AbortSignal.timeout(15000) });
+      if (request === capacityRequest && connected) capacities = result;
     } catch (failure) {
-      error = failure.message;
+      if (request === capacityRequest && connected) {
+        error = failure.name === 'TimeoutError' ? 'Could not refresh node capacity.' : failure.message;
+      }
+    }
+  }
+
+  function withCpuAllocation(worker, percent) {
+    const capacity = worker.capacity;
+    if (!capacity) return { ...worker, cpu_allocation_percent: percent };
+    const budget = Math.floor(capacity.usable_logical_cpus * percent / 100);
+    const available = Math.max(0, budget - capacity.allocated_vcpus);
+    return {
+      ...worker, cpu_allocation_percent: percent,
+      capacity: {
+        ...capacity, allocatable_vcpus: budget, available_vcpus: available,
+        available_instance_vcpus: Math.min(available, capacity.usable_logical_cpus)
+      }
+    };
+  }
+
+  async function saveCpuAllocation(event, worker) {
+    event.preventDefault();
+    const { name } = worker;
+    if (nodeCpuUpdates[name]?.saving) return;
+    const percent = nodeCpuDrafts[name];
+    if (!Number.isInteger(percent) || percent < 100 || percent > 200) return;
+    nodeCpuUpdates[name] = { saving: true };
+    try {
+      const saved = await api(`/api/workers/${encodeURIComponent(name)}/cpu-allocation`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ percent }),
+        signal: AbortSignal.timeout(6000)
+      });
+      if (!connected) return;
+      capacityRequest += 1;
+      capacities = capacities.map((worker) => worker.name === name ? withCpuAllocation(worker, saved.percent) : worker);
+      delete nodeCpuDrafts[name];
+      nodeCpuUpdates[name] = { message: 'Saved' };
+      void loadCapacity();
+    } catch (failure) {
+      if (connected) {
+        nodeCpuUpdates[name] = {
+          error: failure.name === 'TimeoutError' ? 'Could not confirm the vCPU update. Refresh and try again.' : failure.message
+        };
+      }
     }
   }
 
@@ -338,6 +391,7 @@
         <span class="nav-group">Compute</span>
         <button type="button" class:active={page === 'instances' || page === 'launch'} onclick={() => (page = 'instances')} aria-current={page === 'instances' ? 'page' : page === 'launch' ? 'location' : undefined}>Instances</button>
         <button type="button" class:active={page === 'jobs'} onclick={() => (page = 'jobs')} aria-current={page === 'jobs' ? 'page' : undefined}>Tasks</button>
+        <button type="button" class:active={page === 'nodes'} onclick={() => { page = 'nodes'; void loadCapacity(); }} aria-current={page === 'nodes' ? 'page' : undefined}>Nodes</button>
         <span class="nav-group">Networking</span>
         <button type="button" class:active={page === 'access'} onclick={openEdge} aria-current={page === 'access' ? 'page' : undefined}>Access rules</button>
       </nav>
@@ -393,7 +447,7 @@
             {#each capacities as worker (worker.name)}
               <div><strong>{worker.name}</strong>
                 {#if worker.capacity}
-                  <small>{worker.capacity.available_vcpus} / {worker.capacity.total_vcpus} vCPU available</small>
+                  <small>{worker.capacity.available_vcpus} / {worker.capacity.allocatable_vcpus} vCPU available · {worker.cpu_allocation_percent}% allocation</small>
                   <small>{Math.floor(worker.capacity.available_memory_mib / 1024)} / {Math.round(worker.capacity.total_memory_mib / 1024)} GiB available</small>
                 {:else}<small>Capacity unavailable</small>{/if}
               </div>
@@ -408,6 +462,47 @@
         <section class="panel">
           <div class="panel-heading"><h2>Recent tasks</h2><span class="muted">{jobs.length} recent jobs</span></div>
           {@render instanceTable(jobs, false)}
+        </section>
+      {:else if page === 'nodes'}
+        <header class="page-title">
+          <div><h1>Nodes</h1><p class="muted">Set the total vCPU allocation for each worker.</p></div>
+          <button type="button" class="secondary" onclick={loadCapacity}>Refresh</button>
+        </header>
+        <section class="node-list" aria-label="Registered nodes">
+          {#each capacities as worker (worker.name)}
+            <section class="panel">
+              <div class="panel-heading"><h2>{worker.name}</h2></div>
+              <form class="create-form node-form" onsubmit={(event) => saveCpuAllocation(event, worker)}>
+                {#if worker.capacity}
+                  <dl class="node-stats">
+                    <div><dt>Logical CPUs</dt><dd>{worker.capacity.total_vcpus}</dd></div>
+                    <div><dt>VM vCPU budget</dt><dd>{worker.capacity.allocatable_vcpus}</dd></div>
+                    <div><dt>Assigned vCPUs</dt><dd>{worker.capacity.allocated_vcpus}</dd></div>
+                    <div><dt>Available vCPUs</dt><dd>{worker.capacity.available_vcpus}</dd></div>
+                  </dl>
+                {:else}
+                  <p class="muted">Capacity unavailable</p>
+                {/if}
+                <div class="inline-form">
+                  <label>vCPU allocation (%)
+                    <input type="number" min="100" max="200" step="1" required disabled={nodeCpuUpdates[worker.name]?.saving}
+                      value={Object.hasOwn(nodeCpuDrafts, worker.name) ? nodeCpuDrafts[worker.name] ?? '' : worker.cpu_allocation_percent}
+                      oninput={(event) => {
+                        nodeCpuDrafts[worker.name] = event.currentTarget.value ? event.currentTarget.valueAsNumber : null;
+                        delete nodeCpuUpdates[worker.name];
+                      }} />
+                  </label>
+                  <button type="submit" class="primary"
+                    disabled={nodeCpuUpdates[worker.name]?.saving || !Number.isInteger(nodeCpuDrafts[worker.name]) || nodeCpuDrafts[worker.name] === worker.cpu_allocation_percent}>{nodeCpuUpdates[worker.name]?.saving ? 'Saving…' : 'Save'}</button>
+                </div>
+                {#if nodeCpuUpdates[worker.name]?.error}
+                  <p class="error" role="alert">{nodeCpuUpdates[worker.name].error}</p>
+                {:else if nodeCpuUpdates[worker.name]?.message}
+                  <p class="notice" role="status">{nodeCpuUpdates[worker.name].message}</p>
+                {/if}
+              </form>
+            </section>
+          {:else}<p class="muted">Reading worker capacity…</p>{/each}
         </section>
       {:else}
         <header class="page-title">
@@ -531,6 +626,13 @@
   .form-footer { margin-top: 1rem; }
   .capacity-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .7rem; padding: .85rem 1.2rem; }
   .capacity-list div { display: grid; gap: .2rem; padding: .65rem .8rem; background: #f3f7f1; border-radius: .45rem; }
+  .node-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1rem; }
+  .node-form { display: grid; gap: 1rem; }
+  .node-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem; margin: 0; }
+  .node-stats div { border-radius: .45rem; background: #f3f7f1; padding: .55rem .7rem; }
+  .node-stats dt { color: #576c62; font-size: .77rem; }
+  .node-stats dd { font-size: 1.05rem; font-weight: 700; margin: 0; }
+  .node-form input { max-width: 10rem; }
   .pill { display: inline-block; padding: .2rem .52rem; border-radius: 1rem; background: #eef2f0; color: #465a51; font-size: .75rem; font-weight: 650; white-space: nowrap; }
   .pill.green { background: #e6f4df; color: #24523b; }
   .pill.failed { background: #feece9; color: #853526; }
@@ -545,6 +647,7 @@
   .dns-name, .job-error { min-width: 8rem; max-width: 19rem; overflow-wrap: anywhere; }
   .inline-form { display: flex; align-items: end; gap: .6rem; }
   .error { margin-bottom: .7rem; padding: .7rem .85rem; border: 1px solid #f1c9c1; border-radius: .5rem; background: #fff2ee; color: #832f20; }
+  .notice { padding: .7rem .85rem; border-radius: .5rem; background: #e6f4df; color: #24523b; }
   .empty { padding: 1.3rem; }
   @media (max-width: 740px) {
     .auth-shell, .console { grid-template-columns: minmax(0, 1fr); }

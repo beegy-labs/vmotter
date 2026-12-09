@@ -4,6 +4,7 @@
       "ssh_target": "vmotter@worker-01.example.com",
       "binary": "/usr/local/bin/vmotter",
       "storage": "/var/lib/vmotter",
+      "cpu_allocation_percent": 150,
       "network": "private-guests",
       "images": {
         "ubuntu-26.04": "/var/lib/vmotter/images/ubuntu-26.04-server-cloudimg-amd64.img"

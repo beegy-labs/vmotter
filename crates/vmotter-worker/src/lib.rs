@@ -2,6 +2,11 @@ mod capacity;
 mod inventory;
 mod provision;
 
-pub use capacity::{Capacity, VmSize, capacity};
+pub use capacity::{
+    Capacity, DEFAULT_CPU_ALLOCATION_PERCENT, VmSize, capacity, capacity_with_cpu_allocation,
+    validate_cpu_allocation_percent,
+};
 pub use inventory::{Instance, instances};
-pub use provision::{PowerAction, create, create_with_size, delete, power};
+pub use provision::{
+    PowerAction, create, create_with_cpu_allocation, create_with_size, delete, power,
+};

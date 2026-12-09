@@ -35,8 +35,14 @@ target/debug/vmotter serve --config /path/to/controller.json
 ```
 
 Open `http://127.0.0.1:8088` on the management node or via an SSH
-tunnel. Pick a worker and an image to create a VM. To manage power on
-the worker, run `vmotter --help`.
+tunnel. Pick an image and size to create a VM. VMOtter selects the worker.
+
+Set a new worker's initial vCPU allocation with `cpu_allocation_percent` in
+its registration config, or change it under **Nodes** after registration.
+The default is 100%. VMOtter reserves one logical CPU on workers with more
+than two, then applies the percentage to the remaining CPU count. The vCPU
+budget includes stopped VMs. Changes under **Nodes** persist in PostgreSQL
+and override the registration value.
 
 [Guest networking and DNS](docs/guest-network.md) ·
 [Release scope](docs/scope.md)

@@ -1,4 +1,4 @@
-use crate::capacity::{VmSize, capacity};
+use crate::capacity::{DEFAULT_CPU_ALLOCATION_PERCENT, VmSize, capacity_with_cpu_allocation};
 use crate::inventory::{Instance, instance_info, instances, run, virsh, with_network};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,28 @@ pub fn create_with_size(
     size: VmSize,
     lan_network: Option<&str>,
 ) -> Result<Instance> {
+    create_with_cpu_allocation(
+        name,
+        image,
+        storage,
+        os_profile,
+        network,
+        size,
+        lan_network,
+        DEFAULT_CPU_ALLOCATION_PERCENT,
+    )
+}
+
+pub fn create_with_cpu_allocation(
+    name: &str,
+    image: &Path,
+    storage: &Path,
+    os_profile: &str,
+    network: Option<&str>,
+    size: VmSize,
+    lan_network: Option<&str>,
+    cpu_allocation_percent: u16,
+) -> Result<Instance> {
     validate_name(name)?;
     size.validate()?;
     for network in [network, lan_network].into_iter().flatten() {
@@ -184,7 +206,7 @@ pub fn create_with_size(
         .open(storage.join(".provision.lock"))?;
     host_lock.lock().context("lock worker capacity")?;
     ensure!(
-        capacity()?.fits(size),
+        capacity_with_cpu_allocation(cpu_allocation_percent)?.fits(size),
         "worker no longer has enough available vCPU or memory"
     );
 

@@ -33,8 +33,13 @@ target/debug/vmotter serve --config /path/to/controller.json
 ```
 
 관리 노드에서 `http://127.0.0.1:8088`을 열거나 SSH 터널로 접속한다.
-관리 화면에서 워커와 이미지를 골라 VM을 만들 수 있다. 워커에서 전원을
-관리하는 명령은 `vmotter --help`로 확인한다.
+관리 화면에서 이미지와 크기를 선택하면 VMOtter가 워커를 배정한다.
+
+워커 등록 설정의 `cpu_allocation_percent`로 초기 vCPU 할당 배수를 정한다.
+기본값은 100%다. 논리 CPU가 3개 이상이면 호스트용 1개를 먼저 확보하고
+나머지에 배수를 적용한다. 정지한 VM에 할당된 vCPU도 합계에 포함된다.
+**Nodes** 화면에서 저장한 값은 PostgreSQL에 남고 등록 설정의 값보다
+우선한다.
 
 [게스트 네트워크와 DNS](docs/guest-network.md) ·
 [릴리스 범위](docs/scope.md)

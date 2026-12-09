@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use std::{net::SocketAddr, path::PathBuf};
 use uuid::Uuid;
-use vmotter_worker::{PowerAction, VmSize};
+use vmotter_worker::{DEFAULT_CPU_ALLOCATION_PERCENT, PowerAction, VmSize};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -32,7 +32,10 @@ enum Command {
     /// Read local libvirt inventory without a database
     Instances,
     /// Report local capacity for new virtual machines
-    Capacity,
+    Capacity {
+        #[arg(long, default_value_t = DEFAULT_CPU_ALLOCATION_PERCENT)]
+        cpu_allocation_percent: u16,
+    },
     /// Reconcile Nginx and nftables rules from the VMOtter controller
     Edge {
         #[arg(long)]
@@ -61,6 +64,8 @@ enum Command {
         vcpus: u32,
         #[arg(long, default_value_t = VmSize::default().memory_mib)]
         memory_mib: u32,
+        #[arg(long, default_value_t = DEFAULT_CPU_ALLOCATION_PERCENT)]
+        cpu_allocation_percent: u16,
     },
     /// Delete a locally managed VM and its disks after checking its UUID
     Delete {
@@ -102,7 +107,11 @@ fn main() -> Result<()> {
             return vmotter_control::serve(bind, &config, &dashboard);
         }
         Command::Instances => serde_json::to_value(vmotter_worker::instances()?)?,
-        Command::Capacity => serde_json::to_value(vmotter_worker::capacity()?)?,
+        Command::Capacity {
+            cpu_allocation_percent,
+        } => serde_json::to_value(vmotter_worker::capacity_with_cpu_allocation(
+            cpu_allocation_percent,
+        )?)?,
         Command::Edge {
             config,
             token_file,
@@ -122,7 +131,8 @@ fn main() -> Result<()> {
             lan_network,
             vcpus,
             memory_mib,
-        } => serde_json::to_value(vmotter_worker::create_with_size(
+            cpu_allocation_percent,
+        } => serde_json::to_value(vmotter_worker::create_with_cpu_allocation(
             &name,
             &image,
             &storage,
@@ -130,6 +140,7 @@ fn main() -> Result<()> {
             network.as_deref(),
             VmSize { vcpus, memory_mib },
             lan_network.as_deref(),
+            cpu_allocation_percent,
         )?)?,
         Command::Delete { target, uuid } => {
             vmotter_worker::delete(&target.name, &target.storage, uuid)?;

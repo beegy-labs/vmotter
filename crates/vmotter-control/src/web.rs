@@ -25,7 +25,9 @@ use std::{
 use tokio::{net::TcpListener, process::Command, runtime, sync::Semaphore, task, time::timeout};
 use tower_http::services::ServeDir;
 use uuid::Uuid;
-use vmotter_worker::{Capacity, VmSize};
+use vmotter_worker::{
+    Capacity, DEFAULT_CPU_ALLOCATION_PERCENT, VmSize, validate_cpu_allocation_percent,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,7 +41,13 @@ struct Worker {
     network: Option<String>,
     #[serde(default)]
     lan_network: Option<String>,
+    #[serde(default = "default_cpu_allocation_percent")]
+    cpu_allocation_percent: u16,
     images: BTreeMap<String, PathBuf>,
+}
+
+fn default_cpu_allocation_percent() -> u16 {
+    DEFAULT_CPU_ALLOCATION_PERCENT
 }
 
 #[derive(Deserialize)]
@@ -120,6 +128,8 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         "auto is reserved for unassigned jobs"
     );
     for worker in config.workers.values() {
+        validate_cpu_allocation_percent(worker.cpu_allocation_percent)
+            .context("invalid worker CPU allocation")?;
         ensure!(
             !worker.ssh_target.starts_with('-')
                 && !worker.ssh_target.is_empty()
@@ -200,6 +210,10 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             let api = Router::new()
                 .route("/workers", get(workers))
                 .route("/workers/capacity", get(worker_capacities))
+                .route(
+                    "/workers/{name}/cpu-allocation",
+                    axum::routing::put(set_cpu_allocation),
+                )
                 .route("/jobs", get(list_jobs).post(create_job))
                 .route("/instances", get(list_instances))
                 .route("/instances/{id}", axum::routing::delete(delete_instance))
@@ -316,18 +330,59 @@ async fn workers(State(app): State<App>) -> Json<Vec<WorkerSummary>> {
 #[derive(Serialize)]
 struct WorkerCapacity {
     name: String,
+    cpu_allocation_percent: u16,
     capacity: Option<Capacity>,
 }
 
-async fn worker_capacities(State(app): State<App>) -> Json<Vec<WorkerCapacity>> {
-    Json(read_capacities(app.config, None, false).await)
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CpuAllocation {
+    percent: u16,
+}
+
+async fn set_cpu_allocation(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    Json(input): Json<CpuAllocation>,
+) -> Result<Json<CpuAllocation>, ApiError> {
+    if !app.config.workers.contains_key(&name) {
+        return Err((StatusCode::NOT_FOUND, "Node not found."));
+    }
+    validate_cpu_allocation_percent(input.percent).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Enter a CPU allocation between 100% and 200%.",
+        )
+    })?;
+    let permit = app.slots.try_acquire_owned().map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "A VM operation is running. Try again when it finishes.",
+        )
+    })?;
+    task::spawn_blocking(move || {
+        let _permit = permit;
+        jobs::set_worker_cpu_allocation(&name, input.percent)
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    Ok(Json(input))
+}
+
+async fn worker_capacities(State(app): State<App>) -> Result<Json<Vec<WorkerCapacity>>, ApiError> {
+    read_capacities(app.config, None, false)
+        .await
+        .map(Json)
+        .map_err(internal)
 }
 
 async fn read_capacities(
     config: Arc<Config>,
     image: Option<&str>,
     lan: bool,
-) -> Vec<WorkerCapacity> {
+) -> Result<Vec<WorkerCapacity>> {
+    let overrides = task::spawn_blocking(jobs::worker_cpu_allocations).await??;
     let mut probes = tokio::task::JoinSet::new();
     for (name, worker) in &config.workers {
         if image.is_some_and(|image| !worker.images.contains_key(image))
@@ -337,20 +392,33 @@ async fn read_capacities(
         }
         let name = name.clone();
         let config = config.clone();
+        let cpu_allocation_percent = overrides
+            .get(&name)
+            .copied()
+            .unwrap_or(worker.cpu_allocation_percent);
         probes.spawn(async move {
             let worker = &config.workers[&name];
-            let capacity = match worker_command(&config, worker, &["capacity"], 12)
-                .await
-                .and_then(|output| {
-                    serde_json::from_slice(&output).context("decode worker capacity")
-                }) {
+            let percent = cpu_allocation_percent.to_string();
+            let capacity = match worker_command(
+                &config,
+                worker,
+                &["capacity", "--cpu-allocation-percent", &percent],
+                12,
+            )
+            .await
+            .and_then(|output| serde_json::from_slice(&output).context("decode worker capacity"))
+            {
                 Ok(capacity) => Some(capacity),
                 Err(error) => {
                     eprintln!("VMOtter capacity for {name}: {error:#}");
                     None
                 }
             };
-            WorkerCapacity { name, capacity }
+            WorkerCapacity {
+                name,
+                cpu_allocation_percent,
+                capacity,
+            }
         });
     }
     let mut capacities = Vec::new();
@@ -358,7 +426,7 @@ async fn read_capacities(
         capacities.push(capacity);
     }
     capacities.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    capacities
+    Ok(capacities)
 }
 
 async fn choose_worker(
@@ -368,7 +436,7 @@ async fn choose_worker(
     lan: bool,
 ) -> Result<String> {
     read_capacities(config, Some(image), lan)
-        .await
+        .await?
         .into_iter()
         .filter_map(|worker| worker.capacity.map(|capacity| (worker.name, capacity)))
         .filter(|(_, capacity)| capacity.fits(size))
@@ -641,7 +709,8 @@ fn enqueue(app: App, job: &Job) {
                     ))?;
                     jobs::assign_worker(client, job, worker)?;
                 }
-                runtime.block_on(execute(&app.config, job))
+                let percent = jobs::worker_cpu_allocation(client, &job.host)?;
+                runtime.block_on(execute(&app.config, job, percent))
             }) {
                 eprintln!("VMOtter could not dispatch job {id}: {error:#}");
             }
@@ -649,7 +718,11 @@ fn enqueue(app: App, job: &Job) {
     }
 }
 
-async fn execute(config: &Config, job: &Job) -> Result<Value> {
+async fn execute(
+    config: &Config,
+    job: &Job,
+    cpu_allocation_override: Option<u16>,
+) -> Result<Value> {
     let worker = config
         .workers
         .get(&job.host)
@@ -660,6 +733,9 @@ async fn execute(config: &Config, job: &Job) -> Result<Value> {
         .context("image no longer configured")?;
     let vcpus = job.size.vcpus.to_string();
     let memory_mib = job.size.memory_mib.to_string();
+    let cpu_allocation_percent = cpu_allocation_override
+        .unwrap_or(worker.cpu_allocation_percent)
+        .to_string();
     let mut args = vec![
         "create",
         &job.name,
@@ -674,6 +750,8 @@ async fn execute(config: &Config, job: &Job) -> Result<Value> {
         &vcpus,
         "--memory-mib",
         &memory_mib,
+        "--cpu-allocation-percent",
+        &cpu_allocation_percent,
     ];
     if let Some(network) = &worker.network {
         args.extend(["--network", network]);
