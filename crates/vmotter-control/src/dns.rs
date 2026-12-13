@@ -12,6 +12,12 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ActiveLease {
+    pub(crate) address: Ipv4Addr,
+    pub(crate) expires_at: u64,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DnsConfig {
@@ -67,9 +73,17 @@ impl DnsConfig {
     }
 
     pub(crate) fn active_addresses(&self) -> Result<HashMap<Uuid, Ipv4Addr>> {
+        Ok(self
+            .active_leases()?
+            .into_iter()
+            .map(|(id, lease)| (id, lease.address))
+            .collect())
+    }
+
+    pub(crate) fn active_leases(&self) -> Result<HashMap<Uuid, ActiveLease>> {
         let leases = fs::read_to_string(&self.leases).context("read the DHCP lease file")?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        Ok(active_addresses(&leases, &jobs::created_instances()?, now))
+        Ok(active_leases(&leases, &jobs::created_instances()?, now))
     }
 
     pub(crate) fn reconcile(&self) -> Result<()> {
@@ -109,7 +123,15 @@ impl DnsConfig {
 }
 
 fn active_addresses(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid, Ipv4Addr> {
+    active_leases(leases, instances, now)
+        .into_iter()
+        .map(|(id, lease)| (id, lease.address))
+        .collect()
+}
+
+fn active_leases(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid, ActiveLease> {
     let mut active = HashMap::new();
+    let mut owners = HashMap::new();
     for line in leases.lines() {
         let mut fields = line.split_whitespace();
         let (Some(expiry), Some(mac), Some(address)) = (
@@ -128,9 +150,12 @@ fn active_addresses(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid
         // This deployment offers a uniform lease duration. The latest
         // expiry corresponds to the most recently acquired dynamic lease.
         let order = if expiry == 0 { u64::MAX } else { expiry };
-        let entry = active
-            .entry(mac.to_ascii_lowercase())
-            .or_insert((order, address));
+        let mac = mac.to_ascii_lowercase();
+        let owner = owners.entry(address).or_insert_with(|| Some(mac.clone()));
+        if owner.as_deref() != Some(mac.as_str()) {
+            *owner = None;
+        }
+        let entry = active.entry(mac).or_insert((order, address));
         if entry.0 < order {
             *entry = (order, address);
         }
@@ -140,7 +165,14 @@ fn active_addresses(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid
         .filter_map(|instance| {
             let id = Uuid::parse_str(instance["id"].as_str()?).ok()?;
             let mac = instance["private_mac"].as_str()?.to_ascii_lowercase();
-            Some((id, active.get(&mac)?.1))
+            let &(expires_at, address) = active.get(&mac)?;
+            (owners.get(&address)?.as_deref() == Some(mac.as_str())).then_some((
+                id,
+                ActiveLease {
+                    address,
+                    expires_at,
+                },
+            ))
         })
         .collect()
 }
@@ -266,6 +298,19 @@ mod tests {
             "# Managed by VMOtter\n"
         );
     }
+    #[test]
+    fn ignores_addresses_claimed_by_two_live_leases() {
+        let id = Uuid::new_v4();
+        let instances = [json!({"id": id, "private_mac": "52:54:00:aa:bb:cc"})];
+        let leases =
+            "110 52:54:00:aa:bb:cc 192.0.2.11 worker *\n100 52:54:00:aa:bb:dd 192.0.2.11 other *";
+        assert!(active_addresses(leases, &instances, 99).is_empty());
+        assert_eq!(
+            active_addresses(leases, &instances, 100)[&id],
+            Ipv4Addr::new(192, 0, 2, 11)
+        );
+    }
+
     #[test]
     fn prefers_the_newer_lease_when_a_guest_changes_dhcp_client_id() {
         let id = Uuid::new_v4();

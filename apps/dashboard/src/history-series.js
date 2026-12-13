@@ -1,0 +1,59 @@
+const MAX_VM_SAMPLE_GAP_MS = 75_000;
+const EDGE_BUCKET_MS = 60_000;
+
+export function counterRate(value, previous, elapsed, maximumGap = Infinity) {
+  if (!Number.isFinite(value) || !Number.isFinite(previous) || !Number.isFinite(elapsed) ||
+      elapsed <= 0 || elapsed > maximumGap || value < previous) return null;
+  return (value - previous) / (elapsed / 1000);
+}
+
+export function cpuUtilization(sample, previous, elapsed, maximumGap = Infinity) {
+  if (!previous || sample.vcpus !== previous.vcpus || !(sample.vcpus > 0)) return null;
+  const rate = counterRate(sample.cpu_time_ns, previous.cpu_time_ns, elapsed, maximumGap);
+  return rate == null ? null : rate / (10_000_000 * sample.vcpus);
+}
+
+export function instanceHistoryPoints(rows, metric) {
+  const points = [];
+  let previous = null;
+  for (const sample of [...rows].sort((a, b) => a.sampled_at_ms - b.sampled_at_ms)) {
+    const time = sample.sampled_at_ms;
+    if (!Number.isFinite(time) || (previous && time <= previous.sampled_at_ms)) continue;
+    const elapsed = previous ? time - previous.sampled_at_ms : 0;
+    const value = metric === 'cpu'
+      ? cpuUtilization(sample, previous, elapsed, MAX_VM_SAMPLE_GAP_MS)
+      : counterRate(sample[metric], previous?.[metric], elapsed, MAX_VM_SAMPLE_GAP_MS);
+    points.push({ time, value });
+    previous = sample;
+  }
+  return points;
+}
+
+export function trafficHistoryPoints(rows, hostname, metric) {
+  return rows.filter((row) => row.hostname === hostname && Number.isFinite(row.window_start))
+    .map((row) => ({
+      time: row.window_start * 1000,
+      value: metric === 'error_rate'
+        ? (row.requests > 0 && Number.isFinite(row.errors_5xx) ? row.errors_5xx / row.requests * 100 : null)
+        : (Number.isFinite(row[metric]) ? row[metric] : null)
+    }))
+    .sort((a, b) => a.time - b.time);
+}
+
+export function splitHistory(points, maximumGap) {
+  const segments = [];
+  let segment = [];
+  for (const point of points) {
+    const last = segment.at(-1);
+    if (!Number.isFinite(point.value) || (last && point.time - last.time > maximumGap)) {
+      if (segment.length) segments.push(segment);
+      segment = [];
+    }
+    if (Number.isFinite(point.value)) segment.push(point);
+  }
+  if (segment.length) segments.push(segment);
+  return segments;
+}
+
+export const instancePlotGap = MAX_VM_SAMPLE_GAP_MS;
+export const trafficPlotGap = EDGE_BUCKET_MS;

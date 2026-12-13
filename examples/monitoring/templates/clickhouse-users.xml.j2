@@ -1,0 +1,18 @@
+<clickhouse>
+  <users>
+    <default>
+      <networks replace="replace"><ip>127.0.0.1</ip><ip>::1</ip></networks>
+    </default>
+    <vmotter_otel>
+      <password_sha256_hex>{{ monitoring_db_password | hash('sha256') }}</password_sha256_hex>
+      <networks>
+{% for gateway in groups.monitoring_gateways %}
+        <ip>{{ hostvars[gateway].ansible_host }}</ip>
+{% endfor %}
+      </networks>
+      <grants>
+        <query>GRANT SELECT, INSERT, CREATE DATABASE, CREATE TABLE, CREATE VIEW ON vmotter_otel.*</query>
+      </grants>
+    </vmotter_otel>
+  </users>
+</clickhouse>

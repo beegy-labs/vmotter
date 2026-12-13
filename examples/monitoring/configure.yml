@@ -1,0 +1,328 @@
+---
+- name: Configure the private monitoring store
+  hosts: monitoring_storage
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Verify monitoring secrets and guest storage
+      ansible.builtin.assert:
+        that:
+          - monitoring_db_password is match('^[0-9a-f]{64}$')
+          - ansible_facts.devices.vdb is defined
+      no_log: true
+
+    - name: Create the package keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+
+    - name: Install the pinned ClickHouse signing key
+      ansible.builtin.get_url:
+        url: https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key
+        checksum: sha256:74c1dfd89393b27c5739ee579a5af661ebe628cef9c33222c6fb29d0b8d42ad0
+        dest: /etc/apt/keyrings/clickhouse.asc
+        mode: '0644'
+
+    - name: Configure the ClickHouse LTS package repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/clickhouse.sources
+        mode: '0644'
+        content: |
+          Types: deb
+          URIs: https://packages.clickhouse.com/deb
+          Suites: lts
+          Components: main
+          Signed-By: /etc/apt/keyrings/clickhouse.asc
+
+    - name: Install the pinned ClickHouse packages
+      ansible.builtin.apt:
+        name:
+          - "clickhouse-common-static={{ monitoring_clickhouse_version }}"
+          - "clickhouse-server={{ monitoring_clickhouse_version }}"
+          - "clickhouse-client={{ monitoring_clickhouse_version }}"
+        update_cache: true
+        install_recommends: false
+        policy_rc_d: 101
+
+    - name: Inspect the dedicated data disk
+      ansible.builtin.command:
+        argv: [blkid, -p, -o, value, -s, TYPE, /dev/vdb]
+      register: data_disk
+      changed_when: false
+      failed_when: data_disk.rc not in [0, 2]
+
+    - name: Accept only an unused or existing ext4 volume
+      ansible.builtin.assert:
+        that: data_disk.rc == 2 or data_disk.stdout == 'ext4'
+
+    - name: Format the unused VMOtter data disk
+      ansible.builtin.command:
+        argv: [mkfs.ext4, /dev/vdb]
+      when: data_disk.rc == 2
+
+    - name: Mount the data volume
+      ansible.posix.mount:
+        src: /dev/vdb
+        path: /var/lib/clickhouse
+        fstype: ext4
+        state: mounted
+
+    - name: Set storage ownership
+      ansible.builtin.file:
+        path: /var/lib/clickhouse
+        owner: clickhouse
+        group: clickhouse
+        mode: '0750'
+
+    - name: Install the ClickHouse server certificate
+      ansible.builtin.copy:
+        src: "{{ item.source }}"
+        dest: "/etc/clickhouse-server/{{ item.name }}"
+        owner: root
+        group: clickhouse
+        mode: "{{ item.mode }}"
+      loop:
+        - {source: "{{ monitoring_db_cert_file }}", name: monitoring.crt, mode: '0644'}
+        - {source: "{{ monitoring_db_key_file }}", name: monitoring.key, mode: '0640'}
+      no_log: true
+      notify: Restart ClickHouse
+
+    - name: Listen on the monitoring VM's private network
+      ansible.builtin.copy:
+        dest: /etc/clickhouse-server/config.d/vmotter.xml
+        mode: '0644'
+        content: |
+          <clickhouse>
+            <listen_host replace="replace">127.0.0.1</listen_host>
+            <listen_host>{{ ansible_host }}</listen_host>
+            <http_port remove="remove"/>
+            <https_port>8443</https_port>
+            <openSSL><server>
+              <certificateFile>/etc/clickhouse-server/monitoring.crt</certificateFile>
+              <privateKeyFile>/etc/clickhouse-server/monitoring.key</privateKeyFile>
+            </server></openSSL>
+          </clickhouse>
+      notify: Restart ClickHouse
+
+    - name: Set the dedicated Collector database account
+      ansible.builtin.template:
+        src: clickhouse-users.xml.j2
+        dest: /etc/clickhouse-server/users.d/vmotter.xml
+        owner: root
+        group: clickhouse
+        mode: '0640'
+      no_log: true
+      notify: Restart ClickHouse
+
+    - name: Apply ClickHouse configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Start ClickHouse on first boot
+      ansible.builtin.systemd:
+        name: clickhouse-server
+        enabled: true
+        state: started
+
+    - name: Initialize the database
+      ansible.builtin.command:
+        argv: [clickhouse-client, --query, CREATE DATABASE IF NOT EXISTS vmotter_otel]
+      register: store_ready
+      until: store_ready.rc == 0
+      retries: 15
+      delay: 2
+      changed_when: false
+
+  handlers:
+    - name: Restart ClickHouse
+      ansible.builtin.systemd:
+        name: clickhouse-server
+        state: restarted
+
+- name: Configure OpenTelemetry Gateways
+  hosts: monitoring_gateways
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Install Collector service prerequisites
+      ansible.builtin.apt:
+        name: [ca-certificates, tar]
+        install_recommends: false
+
+    - name: Create the Collector user
+      ansible.builtin.user:
+        name: vmotter-otel
+        system: true
+        create_home: false
+        shell: /usr/sbin/nologin
+
+    - name: Prepare the Collector directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: vmotter-otel
+        mode: '0750'
+      loop: [/etc/vmotter-otel, /opt/vmotter-otel]
+
+    - name: Prepare the persistent Collector queue before configuration validation
+      ansible.builtin.file:
+        path: /var/lib/vmotter-otel
+        state: directory
+        owner: vmotter-otel
+        group: vmotter-otel
+        mode: '0700'
+
+    - name: Fetch the pinned Collector
+      ansible.builtin.get_url:
+        url: "{{ monitoring_collector_url }}"
+        checksum: "sha256:{{ monitoring_collector_sha256 }}"
+        dest: /opt/vmotter-otel/collector.tar.gz
+        mode: '0640'
+
+    - name: Install the verified Collector
+      ansible.builtin.unarchive:
+        src: /opt/vmotter-otel/collector.tar.gz
+        dest: /opt/vmotter-otel
+        remote_src: true
+        include: [otelcol-contrib]
+      notify: Restart Collector
+
+    - name: Install the TLS trust and listener files
+      ansible.builtin.copy:
+        src: "{{ item.source }}"
+        dest: "/etc/vmotter-otel/{{ item.name }}"
+        owner: root
+        group: vmotter-otel
+        mode: '0640'
+      loop:
+        - {source: "{{ monitoring_db_ca_file }}", name: db-ca.crt}
+        - {source: "{{ monitoring_otlp_ca_file }}", name: client-ca.crt}
+        - {source: "{{ monitoring_otlp_cert_file }}", name: server.crt}
+        - {source: "{{ monitoring_otlp_key_file }}", name: server.key}
+      no_log: true
+      notify: Restart Collector
+
+    - name: Load the database password from the operator variables
+      ansible.builtin.copy:
+        dest: /etc/vmotter-otel/collector.env
+        content: "VMOTTER_OTEL_CLICKHOUSE_PASSWORD={{ monitoring_db_password }}\n"
+        owner: root
+        group: vmotter-otel
+        mode: '0640'
+      no_log: true
+      notify: Restart Collector
+
+    - name: Render the OTLP gateway configuration
+      ansible.builtin.template:
+        src: collector.yml.j2
+        dest: /etc/vmotter-otel/collector.yml
+        owner: root
+        group: vmotter-otel
+        mode: '0640'
+        validate: /opt/vmotter-otel/otelcol-contrib validate --config=%s
+      notify: Restart Collector
+
+    - name: Install the systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/vmotter-monitoring.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=VMOtter OpenTelemetry Gateway
+          Wants=network-online.target
+          After=network-online.target
+          [Service]
+          User=vmotter-otel
+          Group=vmotter-otel
+          EnvironmentFile=/etc/vmotter-otel/collector.env
+          StateDirectory=vmotter-otel
+          StateDirectoryMode=0700
+          ExecStart=/opt/vmotter-otel/otelcol-contrib --config=/etc/vmotter-otel/collector.yml
+          Restart=on-failure
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart Collector
+
+    - name: Apply the Collector configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Start the Collector
+      ansible.builtin.systemd:
+        name: vmotter-monitoring
+        enabled: true
+        state: started
+
+    - name: Check the Collector health endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1:13133/
+      register: ready
+      until: ready.status | default(0) == 200
+      retries: 10
+      delay: 2
+
+  handlers:
+    - name: Restart Collector
+      ansible.builtin.systemd:
+        name: vmotter-monitoring
+        daemon_reload: true
+        state: restarted
+
+- name: Verify log ingestion from the deployment runner
+  hosts: monitoring_storage
+  any_errors_fatal: true
+  tasks:
+    - name: Allocate a unique log marker
+      ansible.builtin.set_fact:
+        probe_marker: "vmotter-monitoring-{{ lookup('ansible.builtin.password', '/dev/null', length=24, chars=['ascii_lowercase', 'digits']) }}"
+        probe_time_unix_nano: "{{ now(utc=true, fmt='%s') }}000000000"
+
+    - name: Send a test log to every private gateway using mutual TLS
+      ansible.builtin.command:
+        argv:
+          - curl
+          - --fail-with-body
+          - --silent
+          - --show-error
+          - --max-time
+          - '10'
+          - --resolve
+          - "{{ hostvars[item].monitoring_hostname }}:4318:{{ hostvars[item].ansible_host }}"
+          - --cacert
+          - "{{ monitoring_otlp_server_ca_file }}"
+          - --cert
+          - "{{ monitoring_otlp_probe_cert_file }}"
+          - --key
+          - "{{ monitoring_otlp_probe_key_file }}"
+          - --header
+          - 'Content-Type: application/json'
+          - --data-binary
+          - '@-'
+          - "https://{{ hostvars[item].monitoring_hostname }}:4318/v1/logs"
+        stdin: >-
+          {{ {'resourceLogs': [{'scopeLogs': [{'logRecords': [{
+          'timeUnixNano': probe_time_unix_nano | string,
+          'body': {'stringValue': probe_marker ~ '-' ~ item}}]}]}]} | to_json }}
+      changed_when: false
+      delegate_to: localhost
+      when: monitoring_probe_ingestion | default(true) | bool
+      loop: "{{ groups.monitoring_gateways }}"
+
+    - name: Verify each gateway's test log in ClickHouse
+      ansible.builtin.command:
+        argv:
+          - clickhouse-client
+          - --query
+          - "SELECT count() FROM vmotter_otel.otel_logs WHERE Body = {marker:String}"
+          - "--param_marker={{ probe_marker }}-{{ item }}"
+      register: probe
+      changed_when: false
+      until: probe.rc == 0 and probe.stdout | int > 0
+      retries: 15
+      delay: 2
+      when: monitoring_probe_ingestion | default(true) | bool
+      loop: "{{ groups.monitoring_gateways }}"

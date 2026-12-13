@@ -11,7 +11,7 @@ postgres = { version = "0.19", features = ["with-uuid-1", "with-serde_json-1"] }
 serde.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
 serde_json.workspace = true
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 subtle = "2"
 sha2 = "0.10"
 chacha20poly1305 = "0.10"
@@ -21,5 +21,8 @@ tempfile = "3"
 tower-http = { version = "0.6", features = ["fs"] }
 tower = { version = "0.5", features = ["util"] }
 argon2 = "0.5.3"
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
 vmotter-worker = { path = "../vmotter-worker" }
 vmotter-edge = { path = "../vmotter-edge" }

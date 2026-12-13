@@ -40,13 +40,14 @@ target/debug/vmotter serve --config /path/to/controller.json
 ```
 
 Open `http://127.0.0.1:8088` on the management node or via an SSH
-tunnel. Pick an image and size to create a VM. VMOtter selects the worker.
+tunnel. Choose a VM template to launch an instance. VMOtter selects the worker.
+In **VM templates**, edit the images and sizes available for future launches.
 
 For separate HTTPS dashboards, set `dashboard_hosts.console` and
 `dashboard_hosts.admin` in the controller config. Send each hostname to
 the controller with its own verified Host header. The instance console
-serves VM and load balancer actions. The infrastructure dashboard serves
-node, domain, and administrator settings.
+handles instances, SSH keys, and load balancers. The infrastructure dashboard handles
+task history, VM templates, node capacity, networking, and account settings.
 
 In the instance console, open **SSH keys** or the SSH section of the VM
 launch form. Paste an Ed25519 or RSA public key, or select a PEM or public

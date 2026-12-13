@@ -10,10 +10,18 @@ pub(crate) const UNASSIGNED_WORKER: &str = "auto";
 #[derive(Serialize)]
 pub struct Job {
     pub(crate) id: Uuid,
+    pub(crate) project_id: String,
     request_id: Uuid,
     pub(crate) host: String,
     pub(crate) name: String,
     pub(crate) image: String,
+    pub(crate) template_id: Option<Uuid>,
+    pub(crate) worker_release_id: Option<String>,
+    pub(crate) worker_group_id: Option<String>,
+    pub(crate) monitoring_slot: Option<i32>,
+    pub(crate) worker_node_uid: Option<String>,
+    pub(crate) worker_node_ready: bool,
+    worker_node_error: Option<String>,
     pub(crate) status: String,
     pub(crate) automatic: bool,
     pub(crate) lan: bool,
@@ -22,7 +30,7 @@ pub struct Job {
     pub(crate) public_dns_label: String,
     pub(crate) dns_region: Option<String>,
     pub(crate) public_hostname: Option<String>,
-    public_http_port: Option<i32>,
+    pub(crate) public_http_port: Option<i32>,
     pub(crate) deletion_state: Option<String>,
     deletion_error: Option<String>,
     #[serde(flatten)]
@@ -37,10 +45,18 @@ impl From<Row> for Job {
         let legacy_alias: Option<String> = row.get("launch_dns_alias");
         Self {
             id: row.get("id"),
+            project_id: row.get("project_id"),
             request_id: row.get("request_id"),
             host: row.get("host"),
             name: row.get("name"),
             image: row.get("image"),
+            template_id: row.get("template_id"),
+            worker_release_id: row.get("worker_release_id"),
+            worker_group_id: row.get("worker_group_id"),
+            monitoring_slot: row.get("monitoring_slot"),
+            worker_node_uid: row.get("worker_node_uid"),
+            worker_node_ready: row.get("worker_node_ready"),
+            worker_node_error: row.get("worker_node_error"),
             status: row.get("status"),
             automatic: row.get("automatic"),
             lan: row.get("lan"),
@@ -55,6 +71,8 @@ impl From<Row> for Job {
             size: VmSize {
                 vcpus: row.get::<_, i32>("vcpus") as u32,
                 memory_mib: row.get::<_, i32>("memory_mib") as u32,
+                root_disk_gib: row.get::<_, i32>("root_disk_gib") as u32,
+                data_disk_gib: row.get::<_, i32>("data_disk_gib") as u32,
             },
             error: row.get("error"),
             result: row.get("result"),
@@ -104,6 +122,19 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/012_cloudflare_dns.sql"))?;
     transaction.batch_execute(include_str!("../migrations/013_dns_regions.sql"))?;
     transaction.batch_execute(include_str!("../migrations/014_device_ssh_keys.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/015_instance_templates.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/016_worker_releases.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/017_worker_group.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/018_worker_group_template.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/019_worker_membership.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/020_worker_rollout.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/021_worker_retirement.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/022_worker_handoffs.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/023_disk_sizes.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/024_named_groups.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/025_projects.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/026_load_balancer_samples.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/027_monitoring.sql"))?;
     transaction.commit()?;
     Ok(())
 }
@@ -263,13 +294,17 @@ pub fn queue_create(request_id: Uuid, host: &str, name: &str, image: &str) -> Re
         name,
         image,
         VmSize::default(),
-        false,
-        LaunchDomains::default(),
+        LaunchOptions::default(),
     )
 }
 
 #[derive(Default)]
-pub(crate) struct LaunchDomains {
+pub(crate) struct LaunchOptions {
+    pub(crate) lan: bool,
+    pub(crate) template_id: Option<Uuid>,
+    pub(crate) worker_release_id: Option<String>,
+    pub(crate) worker_group_id: Option<String>,
+    pub(crate) monitoring_slot: Option<i32>,
     pub(crate) public_zone: Option<String>,
     pub(crate) public_http_port: Option<u16>,
 }
@@ -280,8 +315,31 @@ pub(crate) fn queue_sized(
     name: &str,
     image: &str,
     size: VmSize,
-    lan: bool,
-    domains: LaunchDomains,
+    options: LaunchOptions,
+) -> Result<Job> {
+    let mut client = connect()?;
+    let mut transaction = client.transaction()?;
+    let job = queue_sized_in(
+        &mut transaction,
+        request_id,
+        worker,
+        name,
+        image,
+        size,
+        options,
+    )?;
+    transaction.commit()?;
+    Ok(job)
+}
+
+pub(crate) fn queue_sized_in(
+    transaction: &mut postgres::Transaction<'_>,
+    request_id: Uuid,
+    worker: Option<&str>,
+    name: &str,
+    image: &str,
+    size: VmSize,
+    options: LaunchOptions,
 ) -> Result<Job> {
     size.validate()?;
     let automatic = worker.is_none();
@@ -292,8 +350,6 @@ pub(crate) fn queue_sized(
             .all(|value| !value.trim().is_empty()),
         "host, name, and image must be nonempty"
     );
-    let mut client = connect()?;
-    let mut transaction = client.transaction()?;
     let id = Uuid::new_v4();
     let (private_dns_label, public_dns_label) = crate::dns::new_labels();
     let region: Option<String> = transaction
@@ -302,15 +358,15 @@ pub(crate) fn queue_sized(
             &[],
         )?
         .get(0);
-    let public_hostname = domains
+    let public_hostname = options
         .public_zone
         .as_ref()
         .map(|zone| crate::dns::public_name(&public_dns_label, region.as_deref(), zone));
-    let public_http_port = domains.public_http_port.map(i32::from);
+    let public_http_port = options.public_http_port.map(i32::from);
     let inserted = transaction.execute(
         "INSERT INTO vmotter.jobs (id, request_id, host, name, image, vcpus, memory_mib, automatic, lan,
-         private_dns_label, public_dns_label, public_hostname, public_http_port, dns_region)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         private_dns_label, public_dns_label, public_hostname, public_http_port, dns_region, template_id, worker_release_id, root_disk_gib, data_disk_gib, worker_group_id, monitoring_slot)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
          ON CONFLICT (request_id) DO NOTHING",
         &[
             &id,
@@ -321,19 +377,25 @@ pub(crate) fn queue_sized(
             &(size.vcpus as i32),
             &(size.memory_mib as i32),
             &automatic,
-            &lan,
+            &options.lan,
             &private_dns_label,
             &public_dns_label,
             &public_hostname,
             &public_http_port,
             &region,
+            &options.template_id,
+            &options.worker_release_id,
+            &(size.root_disk_gib as i32),
+            &(size.data_disk_gib as i32),
+            &options.worker_group_id,
+            &options.monitoring_slot,
         ],
     )?;
     if inserted != 0
         && let Some(hostname) = &public_hostname
     {
         crate::edge::reserve_hostname(
-            &mut transaction,
+            transaction,
             hostname,
             request_id,
             public_http_port.is_some(),
@@ -349,13 +411,25 @@ pub(crate) fn queue_sized(
             && job.name == name
             && job.image == image
             && job.size == size
-            && job.lan == lan
-            && job.public_hostname.is_some() == domains.public_zone.is_some()
+            && job.lan == options.lan
+            && job.template_id == options.template_id
+            && job.worker_release_id == options.worker_release_id
+            && job.worker_group_id == options.worker_group_id
+            && job.monitoring_slot == options.monitoring_slot
+            && job.public_hostname.is_some() == options.public_zone.is_some()
             && job.public_http_port == public_http_port,
         "request ID already identifies a different create request"
     );
-    transaction.commit()?;
     Ok(job)
+}
+
+pub(crate) fn get_by_request(request_id: Uuid) -> Result<Option<Job>> {
+    Ok(connect()?
+        .query_opt(
+            "SELECT * FROM vmotter.jobs WHERE request_id = $1",
+            &[&request_id],
+        )?
+        .map(Job::from))
 }
 
 pub(crate) fn get(id: Uuid) -> Result<Option<Job>> {
@@ -382,6 +456,8 @@ pub(crate) fn dispatch(
     let Some(mut job) = client
         .query_opt(
             "UPDATE vmotter.jobs SET status = 'running', error = NULL WHERE id = $1 AND status <> 'succeeded'
+           AND (monitoring_slot IS NULL OR EXISTS (SELECT 1 FROM vmotter.monitoring m
+                WHERE m.region = jobs.dns_region AND m.vm_count >= jobs.monitoring_slot))
          RETURNING *",
             &[&id],
         )?
@@ -429,7 +505,10 @@ pub(crate) fn next_queued() -> Result<Option<Job>> {
     Ok(connect()?
         .query_opt(
             "SELECT *
-         FROM vmotter.jobs WHERE status = 'queued' ORDER BY created_at, id LIMIT 1",
+         FROM vmotter.jobs WHERE status IN ('queued', 'running')
+           AND (monitoring_slot IS NULL OR EXISTS (SELECT 1 FROM vmotter.monitoring m
+                WHERE m.region = jobs.dns_region AND m.vm_count >= jobs.monitoring_slot))
+         ORDER BY created_at, id LIMIT 1",
             &[],
         )?
         .map(Job::from))
@@ -456,7 +535,7 @@ pub(crate) fn retry(id: Uuid) -> Result<Option<Job>> {
 
 pub(crate) fn set_dns_alias(id: Uuid, alias: Option<String>) -> Result<bool> {
     let updated = connect()?.execute(
-        "UPDATE vmotter.jobs SET dns_alias = $2 WHERE id = $1 AND status = 'succeeded' AND deletion_state IS NULL AND result ? 'private_mac'",
+        "UPDATE vmotter.jobs SET dns_alias = $2 WHERE id = $1 AND status = 'succeeded' AND deletion_state IS NULL AND result ? 'private_mac' AND monitoring_slot IS NULL",
         &[&id, &alias],
     )?;
     Ok(updated == 1)
@@ -465,8 +544,23 @@ pub(crate) fn set_dns_alias(id: Uuid, alias: Option<String>) -> Result<bool> {
 pub(crate) fn list_instances() -> Result<Vec<Job>> {
     Ok(connect()?
         .query(
-            "SELECT * FROM vmotter.jobs WHERE status = 'succeeded' AND result ? 'id'
+            "SELECT * FROM vmotter.jobs WHERE monitoring_slot IS NULL AND status = 'succeeded' AND result ? 'id'
          AND deletion_state IS DISTINCT FROM 'deleted' ORDER BY created_at DESC, id DESC",
+            &[],
+        )?
+        .into_iter()
+        .map(Job::from)
+        .collect())
+}
+
+pub(crate) fn list_console_instances() -> Result<Vec<Job>> {
+    Ok(connect()?
+        .query(
+            "SELECT * FROM vmotter.jobs
+             WHERE monitoring_slot IS NULL AND worker_release_id IS NULL AND worker_group_id IS NULL AND ((status = 'succeeded' AND result ? 'id' AND deletion_state IS DISTINCT FROM 'deleted')
+                OR (template_id IS NOT NULL AND status IN ('queued', 'running', 'failed')
+                    AND created_at >= now() - interval '1 day'))
+             ORDER BY created_at DESC, id DESC",
             &[],
         )?
         .into_iter()
@@ -484,7 +578,8 @@ pub(crate) fn request_deletion(id: Uuid) -> Result<bool> {
     )?;
     let Some(row) = tx.query_opt(
         "SELECT result->>'id', deletion_state FROM vmotter.jobs
-         WHERE id = $1 AND status = 'succeeded' AND result ? 'id' FOR UPDATE",
+         WHERE id = $1 AND status = 'succeeded' AND result ? 'id'
+           AND worker_release_id IS NULL AND monitoring_slot IS NULL FOR UPDATE",
         &[&id],
     )?
     else {
@@ -556,7 +651,7 @@ pub(crate) fn dns_targets() -> Result<Vec<(Uuid, String, Option<String>)>> {
     Ok(connect()?
         .query(
             "SELECT (result->>'id')::uuid, public_dns_label, dns_region FROM vmotter.jobs
-         WHERE status = 'succeeded' AND deletion_state IS NULL AND result ? 'id'",
+         WHERE monitoring_slot IS NULL AND status = 'succeeded' AND deletion_state IS NULL AND result ? 'id'",
             &[],
         )?
         .into_iter()

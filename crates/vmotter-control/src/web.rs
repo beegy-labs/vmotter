@@ -1,10 +1,18 @@
+mod instance_history;
+mod load_balancer_history;
+mod monitoring;
+mod project_access;
+mod project_gateway;
+mod telemetry;
+mod worker_view;
+use opentelemetry::trace::TracerProvider;
 use crate::{
     auth::{self, Auth},
     cloudflare, device_keys,
     dns::DnsConfig,
     edge,
     jobs::{self, Job},
-    ssh,
+    ssh, templates, worker_cluster, worker_group, worker_releases, worker_rollout,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -60,9 +68,21 @@ fn default_cpu_allocation_percent() -> u16 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    project_gateway: Option<project_gateway::Settings>,
+    project_access: Option<project_access::Settings>,
+    instance_history: Option<instance_history::Settings>,
+    monitoring: Option<monitoring::Settings>,
     #[serde(default)]
     ssh_config: Option<PathBuf>,
     workers: BTreeMap<String, Worker>,
+    #[serde(default)]
+    worker_releases: worker_releases::Catalog,
+    #[serde(default)]
+    worker_cluster: Option<worker_cluster::Cluster>,
+    kubernetes_edge: Option<String>,
+    ssh_ingress: Option<std::net::Ipv4Addr>,
+    #[serde(default)]
+    ssh_ports: Vec<u16>,
     #[serde(default)]
     dns: Option<DnsConfig>,
     #[serde(default)]
@@ -97,12 +117,22 @@ impl DashboardHosts {
 
 #[derive(Clone)]
 struct App {
+    gateway_publication: Arc<crate::gateway_publication::Publication>,
+    project_token_slot: Arc<Semaphore>,
+    worker_grants: Arc<worker_view::Grants>,
     config: Arc<Config>,
     slots: Arc<Semaphore>,
     edge_token: Option<Arc<str>>,
     managed_ssh: Option<Arc<ssh::Access>>,
     cloudflare: Option<Arc<cloudflare::Integration>>,
     auth: Arc<Auth>,
+}
+
+impl App {
+    fn gateway_dns(&self) -> Option<(Uuid, &crate::gateway_publication::Publication)> {
+        self.config.project_gateway.as_ref()?.tunnel_id
+            .map(|tunnel| (tunnel, self.gateway_publication.as_ref()))
+    }
 }
 
 #[derive(Serialize)]
@@ -116,16 +146,9 @@ struct WorkerSummary {
 #[serde(deny_unknown_fields)]
 struct CreateRequest {
     request_id: Uuid,
-    #[serde(default)]
-    host: Option<String>,
+    template_id: Uuid,
+    template_revision: i32,
     name: String,
-    image: String,
-    #[serde(default)]
-    vcpus: Option<u32>,
-    #[serde(default)]
-    memory_mib: Option<u32>,
-    #[serde(default)]
-    lan: bool,
     #[serde(default)]
     publish_http: bool,
     #[serde(default)]
@@ -191,6 +214,23 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
     }
     let config: Config =
         serde_json::from_slice(&fs::read(config)?).context("read the worker configuration")?;
+    if let Some(settings) = &config.monitoring {
+        settings.validate(&config)?;
+    }
+    if let Some(history) = &config.instance_history {
+        history.validate()?;
+    }
+    if let Some(access) = &config.project_access {
+        access.validate()?;
+        ensure!(config.worker_cluster.is_some() && config.kubernetes_edge.is_some(), "project access requires a cluster and edge endpoint");
+    }
+    if let Some(gateway) = &config.project_gateway {
+        gateway.validate()?;
+        ensure!(
+            config.worker_cluster.is_some() && config.dns.is_some() && edge_token.is_some(),
+            "project Gateway requires the cluster, guest leases, and an edge credential"
+        );
+    }
     ensure!(!config.workers.is_empty(), "configure at least one worker");
     ensure!(
         !config.workers.contains_key(jobs::UNASSIGNED_WORKER),
@@ -246,21 +286,79 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         managed_ssh.is_none() || config.dns.is_some(),
         "managed SSH requires private DHCP"
     );
+    if let Some(cluster) = &config.worker_cluster {
+        cluster.validate()?;
+        if let Some(host) = &cluster.preferred_host {
+            ensure!(
+                config
+                    .workers
+                    .get(host)
+                    .is_some_and(|worker| worker.network.is_some()),
+                "the preferred Kubernetes host must have a private guest network"
+            );
+        }
+    }
     jobs::initialize()?;
+    worker_releases::register(&config.worker_releases, |image| {
+        config
+            .workers
+            .values()
+            .any(|worker| worker.network.is_some() && worker.images.contains_key(image))
+    })?;
+    if let Some(image) = config
+        .workers
+        .values()
+        .filter(|worker| config.dns.is_none() || worker.network.is_some())
+        .flat_map(|worker| worker.images.keys())
+        .min()
+    {
+        templates::seed(image)?;
+    }
+    if let Some(release) = config.worker_releases.values().next() {
+        templates::seed_worker(&release.image)?;
+    }
+    let cloudflare = cloudflare::Integration::from_env()?.map(Arc::new);
+    ensure!(
+        config.project_gateway.as_ref().is_none_or(|gateway| gateway.tunnel_id.is_none())
+            || cloudflare.is_some(),
+        "Gateway DNS publication requires the Cloudflare credential key"
+    );
     let auth = Arc::new(Auth::from_env()?);
     let app = App {
+        gateway_publication: Arc::default(),
+        project_token_slot: Arc::new(Semaphore::new(1)),
+        worker_grants: Arc::default(),
         config: Arc::new(config),
         slots: Arc::new(Semaphore::new(1)),
         edge_token: edge_token.map(Arc::from),
         managed_ssh,
-        cloudflare: cloudflare::Integration::from_env()?.map(Arc::new),
+        cloudflare,
         auth: auth.clone(),
     };
+    let telemetry = telemetry::provider();
+    let tracer = telemetry.as_ref().map(|provider| provider.tracer("vmotter.http"));
     runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?
         .block_on(async {
+            if app.config.instance_history.is_some() {
+                task::spawn(instance_history::collect(app.clone()));
+            }
+            if app.config.instance_history.as_ref().is_some_and(|settings| settings.load_balancers) {
+                task::spawn(load_balancer_history::flush(app.clone()));
+            }
+            if app.config.monitoring.is_some() {
+                let config = app.config.clone();
+                task::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(30));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        interval.tick().await;
+                        monitoring::reconcile(config.clone()).await;
+                    }
+                });
+            }
             let queue_app = app.clone();
             task::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -288,6 +386,21 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                     }
                 }
             });
+            if let Some(cluster) = app.config.worker_cluster.clone()
+                .filter(|cluster| cluster.can_join() && app.managed_ssh.is_some())
+            {
+                let app = app.clone();
+                task::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(15));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        interval.tick().await;
+                        if let Err(error) = reconcile_worker_cluster(&app, &cluster).await {
+                            eprintln!("VMOtter worker group: {error:#}");
+                        }
+                    }
+                });
+            }
             if app.config.dns.is_some() {
                 let config = app.config.clone();
                 task::spawn(async move {
@@ -309,6 +422,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             }
             if let Some(cloudflare) = app.cloudflare.clone() {
                 let config = app.config.clone();
+                let publication = app.gateway_publication.clone();
                 task::spawn(async move {
                     let mut interval = tokio::time::interval(Duration::from_secs(30));
                     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -316,7 +430,12 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                         interval.tick().await;
                         let cloudflare = cloudflare.clone();
                         let config = config.clone();
-                        match task::spawn_blocking(move || cloudflare.sync(config.dns.as_ref())).await {
+                        let publication = publication.clone();
+                        match task::spawn_blocking(move || {
+                            let gateway = config.project_gateway.as_ref().and_then(|settings| settings.tunnel_id)
+                                .map(|tunnel| (tunnel, publication.as_ref()));
+                            cloudflare.sync(config.dns.as_ref(), gateway)
+                        }).await {
                             Ok(Ok(())) => {}
                             Ok(Err(error)) => eprintln!("VMOtter could not sync Cloudflare DNS: {error:#}"),
                             Err(error) => eprintln!("VMOtter Cloudflare task failed: {error}"),
@@ -340,8 +459,22 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             let shared = Router::new()
                 .route("/workers", get(workers))
                 .route("/workers/capacity", get(worker_capacities))
+                .route("/instances", get(list_instances))
+                .route("/network-targets", get(network_targets))
+                .route("/instances/{id}/metrics", get(instance_metrics))
+                .route("/instances/{id}/history", get(instance_history::history))
+                .route("/worker-cluster", get(worker_cluster_status))
+                .route("/kubernetes/connectivity", get(project_gateway::diagnostics))
                 .route("/settings/domains", get(domain_settings));
             let management = Router::new()
+                .route("/monitoring", get(monitoring::get_status).put(monitoring::set_desired))
+                .route("/kubernetes/overview", get(kubernetes_overview))
+                .route("/jobs", get(list_jobs))
+                .route("/jobs/{id}/run", post(retry_job))
+                .route("/settings/worker-releases", get(list_worker_releases))
+                .route("/settings/templates", get(list_all_templates).post(create_template))
+                .route("/settings/templates/{id}", axum::routing::put(update_template))
+                .route("/edge", get(edge_state).put(save_edge_policy))
                 .route(
                     "/account/password",
                     axum::routing::put(auth::change_password).with_state(auth.clone()),
@@ -356,20 +489,31 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/domains/region", axum::routing::put(save_dns_region))
                 .route("/settings/domains/regions/{region}", axum::routing::put(save_regional_ingress));
             let workloads = Router::new()
-                .route("/jobs", get(list_jobs).post(create_job))
-                .route("/instances", get(list_instances))
+                .route("/kubernetes/worker-token",post(worker_view::issue))
+                .route("/worker-templates",get(list_worker_templates))
+                .route("/kubernetes/kubeconfig", post(kubeconfig))
+                .route("/kubernetes/project/kubeconfig", post(project_access::download))
+                .route("/instances/{id}/ssh/authentication", axum::routing::put(set_guest_authentication))
+                .route("/worker-groups", get(list_groups))
+                .route("/worker-group", get(get_worker_group).put(set_worker_group))
+                .route("/worker-group/upgrade-plan", get(worker_upgrade_plan))
+                .route("/worker-group/rollout", get(get_worker_rollout).post(start_worker_rollout))
+                .route("/worker-group/rollout/{id}/resume", post(resume_worker_rollout))
+                .route("/load-balancers", get(list_load_balancers).post(create_load_balancer))
+                .route("/load-balancers/traffic", get(load_balancer_traffic))
+                .route("/load-balancers/{id}/history", get(load_balancer_history::history))
+                .route(
+                    "/load-balancers/{name}",
+                    axum::routing::put(save_load_balancer).delete(delete_load_balancer),
+                )
+                .route("/jobs", post(create_job))
+                .route("/templates", get(list_enabled_templates))
                 .route("/account/ssh-keys", get(list_device_keys).post(register_device_key))
                 .route("/account/ssh-keys/{id}", axum::routing::delete(delete_device_key))
                 .route("/instances/{id}/ssh", get(instance_ssh))
                 .route("/instances/{id}/ssh/certificate", post(ssh_certificate))
                 .route("/instances/{id}/ssh/transport", get(ssh_transport))
                 .route("/instances/{id}", axum::routing::delete(delete_instance))
-                .route("/edge", get(edge_state).put(save_edge_policy))
-                .route(
-                    "/load-balancers/{name}",
-                    axum::routing::put(save_load_balancer).delete(delete_load_balancer),
-                )
-                .route("/jobs/{id}/run", post(retry_job))
                 .route("/jobs/{id}/dns", axum::routing::put(set_dns_alias));
             let edge_routes = Router::new()
                 .route("/edge/policy", get(edge_policy).with_state(app.clone()))
@@ -385,8 +529,13 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                     "console_url": hosts.as_ref().map(|hosts| format!("https://{}/", hosts.console)),
                     "admin_url": hosts.as_ref().map(|hosts| format!("https://{}/", hosts.admin)),
                 });
+                let api = shared.clone().merge(api);
+                let api = match &tracer {
+                    Some(tracer) => api.route_layer(from_fn_with_state(tracer.clone(), telemetry::trace_request)),
+                    None => api,
+                };
                 dashboard_routes.clone()
-                    .nest("/api", shared.clone().merge(api)
+                    .nest("/api", api
                         .layer(from_fn_with_state(auth.clone(), auth::authenticate))
                         .fallback(|| async { StatusCode::NOT_FOUND })
                         .with_state(app.clone()))
@@ -397,7 +546,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             let combined = build_dashboard(management.clone().merge(workloads.clone()), "combined").merge(edge_routes.clone());
             let router = if let Some(hosts) = hosts.clone() {
                 let admin = build_dashboard(management, "admin").merge(edge_routes);
-                let console = build_dashboard(workloads, "console");
+                let console = build_dashboard(workloads, "console").route("/kube-workers/{*path}",get(worker_view::read).with_state(app.clone()));
                 Router::new().fallback(move |request: Request| {
                     let route = request.headers().get(header::HOST)
                         .and_then(|host| host.to_str().ok())
@@ -439,11 +588,16 @@ fn require_edge_token(app: &App, headers: &HeaderMap) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn edge_state() -> Result<([(&'static str, &'static str); 1], Json<Value>), ApiError> {
-    let value = task::spawn_blocking(edge::state)
+async fn edge_state(
+    State(app): State<App>,
+) -> Result<([(&'static str, &'static str); 1], Json<Value>), ApiError> {
+    let mut value = task::spawn_blocking(edge::state)
         .await
         .map_err(internal)?
         .map_err(internal)?;
+    value["ssh_ports"] = serde_json::json!(app.config.ssh_ports);
+    value["ssh_ingress"] = serde_json::json!(app.config.ssh_ingress);
+    value["kubernetes_edge"] = serde_json::json!(app.config.kubernetes_edge);
     Ok(([("cache-control", "no-store")], Json(value)))
 }
 
@@ -462,8 +616,6 @@ async fn save_edge_policy(Json(policy): Json<edge::Desired>) -> Result<StatusCod
 #[serde(deny_unknown_fields)]
 struct LoadBalancerRequest {
     targets: Vec<edge::BalancerTarget>,
-    #[serde(default)]
-    create_only: bool,
     #[serde(default = "edge::enabled")]
     public: bool,
 }
@@ -484,12 +636,48 @@ fn load_balancer_hostname(config: &Config, name: &str) -> Result<String, ApiErro
     Ok(hostname)
 }
 
+async fn load_balancer_traffic() -> Result<Json<Option<vmotter_edge::Traffic>>, ApiError> {
+    task::spawn_blocking(edge::load_balancer_traffic)
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(internal)
+}
+
+async fn list_load_balancers() -> Result<Json<Vec<edge::LoadBalancerView>>, ApiError> {
+    task::spawn_blocking(edge::list_load_balancers)
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(internal)
+}
+
 async fn save_load_balancer(
     State(app): State<App>,
     Path(name): Path<String>,
     Json(input): Json<LoadBalancerRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let hostname = load_balancer_hostname(&app.config, &name)?;
+    write_load_balancer(&app, &name, input, false).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_load_balancer(
+    State(app): State<App>,
+    Json(input): Json<LoadBalancerRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (name, _) = crate::dns::new_labels();
+    let hostname = write_load_balancer(&app, &name, input, true).await?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "hostname": hostname }))))
+}
+
+async fn write_load_balancer(
+    app: &App,
+    name: &str,
+    input: LoadBalancerRequest,
+    create: bool,
+) -> Result<String, ApiError> {
+    let hostname = load_balancer_hostname(&app.config, name)?;
+    let stored_hostname = hostname.clone();
     let private_enabled = private_balancer_suffix(&app.config).is_some();
     if (input.public && app.config.cloudflare_zone.is_none()) || (!input.public && !private_enabled)
     {
@@ -506,9 +694,9 @@ async fn save_load_balancer(
     }
     task::spawn_blocking(move || {
         edge::save_load_balancer(
-            hostname,
+            stored_hostname,
             input.targets,
-            input.create_only,
+            create,
             input.public,
             private_enabled,
         )
@@ -519,10 +707,10 @@ async fn save_load_balancer(
         eprintln!("VMOtter load balancer: {error:#}");
         (
             StatusCode::CONFLICT,
-            "Could not save the load balancer. Check its name and targets.",
+            "Could not save the load balancer. Check its target VMs.",
         )
     })?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(hostname)
 }
 
 async fn delete_load_balancer(
@@ -548,23 +736,46 @@ async fn edge_policy(
     ApiError,
 > {
     require_edge_token(&app, &headers)?;
-    let policy = task::spawn_blocking(move || -> Result<_> {
-        let (generation, desired) = edge::policy()?;
-        let addresses = app
-            .config
-            .dns
-            .as_ref()
-            .map(DnsConfig::active_addresses)
-            .transpose()?
-            .unwrap_or_default();
-        Ok(vmotter_edge::Snapshot {
-            generation,
-            policy: desired.resolve(&addresses, private_balancer_suffix(&app.config)),
-        })
+    let archive = headers.get("x-vmotter-traffic-windows").is_some_and(|value| value == "1")
+        && app.config.instance_history.as_ref().is_some_and(|settings| settings.load_balancers);
+    let supports_gateway = headers.get("x-vmotter-gateway-validity").is_some_and(|value| value == "1");
+    let observed_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(internal)?.as_secs();
+    let config = Arc::clone(&app.config);
+    let (generation, desired, identities, leases) = task::spawn_blocking(move || -> Result<_> {
+        let (generation, desired, identities) = if archive {
+            edge::policy_with_identities()?
+        } else {
+            let (generation, desired) = edge::policy()?;
+            (generation, desired, Default::default())
+        };
+        let leases = config.dns.as_ref()
+            .map(DnsConfig::active_leases).transpose()?.unwrap_or_default();
+        Ok((generation, desired, identities, leases))
     })
     .await
     .map_err(internal)?
     .map_err(internal)?;
+    let addresses = leases.iter().map(|(id, lease)| (*id, lease.address)).collect();
+    let mut policy = desired.resolve(&addresses, private_balancer_suffix(&app.config));
+    for pool in &mut policy.load_balancers {
+        pool.resource_id = identities.get(&pool.hostname).copied();
+    }
+    let mut gateway_offer = None;
+    if supports_gateway {
+        match project_gateway::routes(&app, &leases, observed_at).await {
+            Ok(routes) => {
+                let manual_count = policy.load_balancers.len();
+                desired.merge_gateway_routes(&mut policy, routes);
+                if app.config.project_gateway.is_some() {
+                    gateway_offer = Some(app.gateway_publication.offer(
+                        generation, observed_at, &policy.load_balancers[manual_count..],
+                    ));
+                }
+            }
+            Err(error) => eprintln!("VMOtter project Gateway: {error:#}"),
+        }
+    }
+    let policy = vmotter_edge::Snapshot { generation, policy, gateway_offer };
     Ok(([("cache-control", "no-store")], Json(policy)))
 }
 
@@ -574,7 +785,15 @@ async fn edge_report(
     Json(status): Json<vmotter_edge::Status>,
 ) -> Result<StatusCode, ApiError> {
     require_edge_token(&app, &headers)?;
-    task::spawn_blocking(move || edge::report(status))
+    task::spawn_blocking(move || {
+        let archive = app.config.instance_history.as_ref().is_some_and(|settings| settings.load_balancers);
+        let (offer, generation, applied) = (status.gateway_offer, status.generation, status.applied);
+        let updated = edge::report(status, archive, private_balancer_suffix(&app.config))?;
+        if updated && let Some(offer) = offer {
+            app.gateway_publication.acknowledge(offer, generation, applied);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
         .await
         .map_err(internal)?
         .map_err(internal)?;
@@ -634,7 +853,7 @@ async fn save_cloudflare(
     State(app): State<App>,
     Json(input): Json<cloudflare::SaveRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let integration = app.cloudflare.ok_or((
+    let integration = app.cloudflare.clone().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "Cloudflare DNS is disabled.",
     ))?;
@@ -650,7 +869,7 @@ async fn save_cloudflare(
             )
         })?;
     task::spawn_blocking(move || {
-        if let Err(error) = reconciler.sync(app.config.dns.as_ref()) {
+        if let Err(error) = reconciler.sync(app.config.dns.as_ref(), app.gateway_dns()) {
             eprintln!("VMOtter could not sync Cloudflare DNS: {error:#}");
         }
     });
@@ -724,7 +943,7 @@ async fn save_regional_ingress(
     task::spawn_blocking(move || -> Result<()> {
         jobs::save_regional_ingress(&region, input.address)?;
         if let Some(integration) = &app.cloudflare
-            && let Err(error) = integration.sync(app.config.dns.as_ref())
+            && let Err(error) = integration.sync(app.config.dns.as_ref(), app.gateway_dns())
         {
             eprintln!("VMOtter could not sync Cloudflare DNS: {error:#}");
         }
@@ -869,26 +1088,41 @@ async fn choose_worker(
     image: &str,
     size: VmSize,
     lan: bool,
+    preferred_host: Option<&str>,
+    previous_host: Option<&str>,
+    placements: &std::collections::BTreeMap<String, i64>,
+    monitoring: bool,
 ) -> Result<String> {
-    read_capacities(config, Some(image), lan)
-        .await?
-        .into_iter()
-        .filter_map(|worker| worker.capacity.map(|capacity| (worker.name, capacity)))
-        .filter(|(_, capacity)| capacity.fits(size))
-        .max_by(|(name_a, a), (name_b, b)| {
+    let mut candidates = Vec::new();
+    for worker in read_capacities(config.clone(), Some(image), lan).await? {
+        let Some(capacity) = worker.capacity.filter(|capacity| capacity.fits(size)) else {
+            continue;
+        };
+        if monitoring && check_monitoring_storage(&config, &config.workers[&worker.name], size).await.is_err() {
+            continue;
+        }
+        candidates.push((worker.name, capacity));
+    }
+    candidates.into_iter().max_by(|(name_a, a), (name_b, b)| {
             (
+                std::cmp::Reverse(placements.get(name_a).copied().unwrap_or(0)),
+                previous_host != Some(name_a.as_str()),
+                preferred_host == Some(name_a.as_str()),
                 a.available_memory_mib,
                 a.available_vcpus,
                 std::cmp::Reverse(name_a),
             )
                 .cmp(&(
+                    std::cmp::Reverse(placements.get(name_b).copied().unwrap_or(0)),
+                    previous_host != Some(name_b.as_str()),
+                    preferred_host == Some(name_b.as_str()),
                     b.available_memory_mib,
                     b.available_vcpus,
                     std::cmp::Reverse(name_b),
                 ))
         })
         .map(|(name, _)| name)
-        .context("No reachable worker has the selected image and enough available vCPU and memory.")
+        .with_context(|| if monitoring { "No reachable worker has the monitoring image and enough available vCPU, memory, and disk space." } else { "No reachable worker has the selected image and enough available vCPU and memory." })
 }
 
 #[derive(Serialize)]
@@ -909,8 +1143,78 @@ async fn list_jobs(State(app): State<App>) -> Result<Json<Vec<JobView>>, ApiErro
     job_views(app, jobs::list).await
 }
 
-async fn list_instances(State(app): State<App>) -> Result<Json<Vec<JobView>>, ApiError> {
+#[derive(Deserialize)]
+struct InstanceQuery {
+    #[serde(default)]
+    include_launches: bool,
+}
+
+async fn list_instances(
+    State(app): State<App>,
+    Query(query): Query<InstanceQuery>,
+) -> Result<Json<Vec<JobView>>, ApiError> {
+    let mut views = job_views(
+        app,
+        if query.include_launches {
+            jobs::list_console_instances
+        } else {
+            jobs::list_instances
+        },
+    )
+    .await?;
+    views
+        .0
+        .retain(|view| view.job.worker_release_id.is_none() && view.job.worker_group_id.is_none());
+    Ok(views)
+}
+
+async fn network_targets(State(app): State<App>) -> Result<Json<Vec<JobView>>, ApiError> {
     job_views(app, jobs::list_instances).await
+}
+
+async fn instance_metrics(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+) -> Result<
+    (
+        [(&'static str, &'static str); 1],
+        Json<vmotter_worker::InstanceMetrics>,
+    ),
+    ApiError,
+> {
+    let unavailable = (StatusCode::NOT_FOUND, "Instance metrics are unavailable.");
+    let job = task::spawn_blocking(move || jobs::get(id))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?
+        .filter(|job| job.monitoring_slot.is_none() && job.status == "succeeded" && job.deletion_state.is_none())
+        .ok_or(unavailable)?;
+    let vm = instance_uuid(&job).ok_or(unavailable)?;
+    if !app.config.workers.contains_key(&job.host) {
+        return Err(unavailable);
+    }
+    let metrics = sample_instance(&app.config, &job, vm)
+        .await
+    .map_err(|error| {
+        eprintln!("VMOtter instance metrics: {error:#}");
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Instance metrics are temporarily unavailable.",
+        )
+    })?;
+    Ok(([("cache-control", "no-store")], Json(metrics)))
+}
+
+fn instance_uuid(job: &Job) -> Option<Uuid> {
+    job.result.as_ref()
+        .and_then(|data| data["id"].as_str())
+        .and_then(|id| Uuid::parse_str(id).ok())
+}
+
+async fn sample_instance(config: &Config, job: &Job, vm: Uuid) -> Result<vmotter_worker::InstanceMetrics> {
+    let worker = config.workers.get(&job.host).context("instance host is not configured")?;
+    let stdout = worker_command(config, worker, &["instance-metrics", &vm.to_string()], 10).await?;
+    serde_json::from_slice(&stdout).context("decode instance metrics")
 }
 
 async fn job_views(
@@ -1048,48 +1352,677 @@ async fn set_dns_alias(
     }
 }
 
+fn supports_image(config: &Config, image: &str) -> bool {
+    config.workers.values().any(|worker| {
+        worker.images.contains_key(image) && (config.dns.is_none() || worker.network.is_some())
+    })
+}
+
+async fn worker_cluster_status(State(app): State<App>) -> Json<Value> {
+    let Some(cluster) = &app.config.worker_cluster else {
+        return Json(serde_json::json!({ "configured": false, "worker_join_enabled": false }));
+    };
+    let worker_join_enabled = cluster.can_join() && app.managed_ssh.is_some();
+    match cluster.version().await {
+        Ok(version) => Json(serde_json::json!({
+            "configured": true,
+            "worker_join_enabled": worker_join_enabled,
+            "endpoint": app.config.kubernetes_edge,
+            "project_access": app.config.project_access.is_some(),
+            "reachable": true,
+            "version": version.git_version,
+            "node_pool": cluster.node_pool,
+        })),
+        Err(error) => {
+            eprintln!("VMOtter Kubernetes worker cluster: {error:#}");
+            Json(serde_json::json!({
+                "configured": true,
+                "worker_join_enabled": worker_join_enabled,
+            "endpoint": app.config.kubernetes_edge,
+            "project_access": app.config.project_access.is_some(),
+                "reachable": false,
+                "node_pool": cluster.node_pool,
+            }))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredWorkerGroup {
+    release_id: String,
+    template_id: Uuid,
+    template_revision: i32,
+    desired_count: i32,
+}
+
+async fn reconcile_worker_cluster(app: &App, cluster: &worker_cluster::Cluster) -> Result<()> {
+    let version = cluster.version().await?;
+    if !cluster.control_plane_finalized(&version).await? {
+        task::spawn_blocking(worker_rollout::wait_for_finalized_control_plane).await??;
+        return Ok(());
+    }
+    cluster.check_pool().await?;
+    let jobs = task::spawn_blocking(worker_group::provisioned).await??;
+    let runtime = runtime::Handle::current();
+    for job in jobs {
+        let app = app.clone();
+        let cluster = cluster.clone();
+        let runtime = runtime.clone();
+        let version = version.git_version.clone();
+        task::spawn_blocking(move || -> Result<()> {
+            let mut db = jobs::connect()?;
+            let locked: bool = db
+                .query_one(
+                    "SELECT pg_try_advisory_lock(hashtextextended($1, 91571))",
+                    &[&job.id.to_string()],
+                )?
+                .get(0);
+            if !locked {
+                return Ok(());
+            }
+            let Some(job) = db
+                .query_opt(
+                    "SELECT * FROM vmotter.jobs WHERE id = $1 AND worker_release_id IS NOT NULL
+                 AND status = 'succeeded' AND deletion_state IS NULL",
+                    &[&job.id],
+                )?
+                .map(Job::from)
+            else {
+                return Ok(());
+            };
+            let member =
+                runtime.block_on(reconcile_worker_membership(&app, &cluster, &job, &version));
+            match member {
+                Ok(Some(member)) => worker_group::record_membership(
+                    &mut db,
+                    job.id,
+                    Some(&member.uid),
+                    member.ready,
+                    None,
+                ),
+                Ok(None) => worker_group::record_membership(&mut db, job.id, None, false, None),
+                Err(error) => worker_group::record_membership(
+                    &mut db,
+                    job.id,
+                    None,
+                    false,
+                    Some(&error.to_string()),
+                ),
+            }
+        })
+        .await??;
+    }
+    let retirement_cluster = cluster.clone();
+    let retirement_app = app.clone();
+    task::spawn_blocking(move || -> Result<()> {
+        let mut db = jobs::connect()?;
+        let locked: bool = db
+            .query_one("SELECT pg_try_advisory_lock(197011, 4)", &[])?
+            .get(0);
+        if !locked {
+            return Ok(());
+        }
+        if let Some((old, replacement)) = worker_rollout::pending_retirement(&mut db)? {
+            let result = (|| -> Result<bool> {
+                let uid = old
+                    .worker_node_uid
+                    .as_deref()
+                    .context("missing previous worker Node UID")?;
+                let vm = old
+                    .result
+                    .as_ref()
+                    .and_then(|result| result["id"].as_str())
+                    .context("missing previous worker VM UUID")?
+                    .parse::<Uuid>()?;
+                if old.deletion_state.as_deref() == Some("deleted") {
+                    runtime.block_on(retirement_cluster.remove_node(&old.name, vm, uid))?;
+                    return Ok(true);
+                }
+                let new_job = jobs::get(replacement)?.context("missing replacement worker")?;
+                let new_vm = new_job
+                    .result
+                    .as_ref()
+                    .and_then(|result| result["id"].as_str())
+                    .context("missing replacement worker VM UUID")?
+                    .parse::<Uuid>()?;
+                let member = runtime.block_on(retirement_cluster.member(
+                    &new_job.name,
+                    new_vm,
+                    new_job.worker_node_uid.as_deref(),
+                ))?;
+                ensure!(
+                    member.is_some_and(|member| member.ready),
+                    "replacement worker is not ready"
+                );
+                let planned = edge::planned_handoffs(vm, new_vm)?;
+                if !planned.is_empty() {
+                    runtime.block_on(probe_load_balancer_replacement(
+                        &retirement_app,
+                        replacement,
+                        new_vm,
+                        &planned,
+                    ))?;
+                }
+                runtime.block_on(retirement_cluster.drain(&old.name, vm, uid))?;
+                if !planned.is_empty() {
+                    runtime.block_on(probe_load_balancer_replacement(
+                        &retirement_app,
+                        replacement,
+                        new_vm,
+                        &planned,
+                    ))?;
+                }
+                worker_rollout::queue_retirement(&mut db, &old, vm, new_vm, &planned)?;
+                Ok(false)
+            })();
+            match result {
+                Ok(removed) => worker_rollout::record_retirement(&mut db, old.id, removed, None)?,
+                Err(error) => worker_rollout::record_retirement(
+                    &mut db,
+                    old.id,
+                    false,
+                    Some(&error.to_string()),
+                )?,
+            }
+        }
+        Ok(())
+    })
+    .await??;
+    let config = app.config.clone();
+    task::spawn_blocking(move || {
+        worker_rollout::advance(&config.worker_releases, &version.git_version)?;
+        worker_group::reconcile(&config.worker_releases, |release| {
+            release.supports_server(&version.git_version)
+        })
+    })
+    .await??;
+    Ok(())
+}
+
+async fn probe_load_balancer_replacement(
+    app: &App,
+    replacement: Uuid,
+    vm: Uuid,
+    handoffs: &[edge::LoadBalancerHandoff],
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let target = ssh_target(app, replacement)
+        .await
+        .map_err(|(_, message)| anyhow::anyhow!(message))?;
+    ensure!(target.id == vm, "replacement worker VM identity changed");
+    let suffix = private_balancer_suffix(&app.config);
+    for handoff in handoffs {
+        for (hostname, port) in handoff.probe_hosts(suffix) {
+            let probe = async {
+                let mut stream = tokio::net::TcpStream::connect((target.ip, port)).await?;
+                stream
+                    .write_all(
+                        format!("GET / HTTP/1.1\r\nHost: {hostname}\r\nConnection: close\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await?;
+                let mut status = [0; 12];
+                stream.read_exact(&mut status).await?;
+                ensure!(
+                    (status.starts_with(b"HTTP/1.1 ") || status.starts_with(b"HTTP/1.0 "))
+                        && matches!(status[9], b'2' | b'3')
+                        && status[10..].iter().all(u8::is_ascii_digit),
+                    "replacement backend did not return a successful HTTP response"
+                );
+                Ok::<_, anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(4), probe)
+                .await
+                .with_context(|| format!("waiting for replacement service {hostname}:{port}"))?
+                .with_context(|| format!("replacement service {hostname}:{port} is unavailable"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn reconcile_worker_membership(
+    app: &App,
+    cluster: &worker_cluster::Cluster,
+    job: &Job,
+    version: &str,
+) -> Result<Option<worker_cluster::Member>> {
+    let vm = job
+        .result
+        .as_ref()
+        .and_then(|result| result["id"].as_str())
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .context("managed worker VM has no stable identity")?;
+    if job.worker_node_uid.is_none() {
+        cluster.prepare_worker(&job.name, vm).await?;
+    }
+    if let Some(member) = cluster
+        .group_member(
+            &job.name,
+            vm,
+            job.worker_node_uid.as_deref(),
+            job.worker_group_id.as_deref(),
+        )
+        .await?
+    {
+        return Ok(Some(member));
+    }
+    let release = job
+        .worker_release_id
+        .as_ref()
+        .and_then(|id| app.config.worker_releases.get(id))
+        .context("worker release is unavailable")?;
+    ensure!(
+        release.supports_server(version),
+        "waiting for a compatible Kubernetes API version"
+    );
+    let target = ssh_target(app, job.id)
+        .await
+        .map_err(|(_, message)| anyhow::anyhow!(message))?;
+    ensure!(target.id == vm, "managed worker VM identity changed");
+    let access = app
+        .managed_ssh
+        .as_ref()
+        .context("managed SSH is not configured")?;
+    let _permit = access.slots.clone().acquire_owned().await?;
+    let node_ip = if let Some(tailnet) = cluster.tailnet() {
+        let ip = match access.worker_tailnet_ip(&target).await? {
+            Some(ip) => ip,
+            None => {
+                let key = tailnet.auth_key(&job.name, vm).await?;
+                access
+                    .enroll_worker_tailnet(&target, &job.name, &tailnet.login_server, &key)
+                    .await?;
+                access
+                    .worker_tailnet_ip(&target)
+                    .await?
+                    .context("worker tailnet address is not ready")?
+            }
+        };
+        Some(ip)
+    } else if let Some(interface) = &cluster.node_ip_interface {
+        Some(access.worker_node_ip(&target, interface).await?)
+    } else {
+        None
+    };
+    let config = cluster.join_config(&job.name, vm, node_ip).await?;
+    access.join_worker(&target, &config).await?;
+    cluster.member(&job.name, vm, None).await
+}
+
+#[derive(Deserialize)]
+struct GroupQuery {
+    group: Option<String>,
+    #[serde(default)]
+    create: bool,
+}
+impl GroupQuery {
+    fn name(self) -> Result<String, ApiError> {
+        let name = self.group.unwrap_or_else(|| "default".into());
+        if name.len() > 63 || name.contains('.') || !vmotter_edge::valid_hostname(&name) {
+            return Err((StatusCode::BAD_REQUEST, "Invalid worker group name."));
+        }
+        Ok(name)
+    }
+}
+
+async fn list_groups() -> Result<Json<Vec<Value>>, ApiError> {
+    task::spawn_blocking(worker_group::list)
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(internal)
+}
+
+async fn get_worker_group(
+    State(app): State<App>,
+    Query(query): Query<GroupQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let name = query.name()?;
+    let group = task::spawn_blocking(move || worker_group::status(&name))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    let releases: &worker_releases::Catalog = &app.config.worker_releases;
+    let upgrade_targets = group
+        .group
+        .as_ref()
+        .map(|current| {
+            releases
+                .keys()
+                .filter(|candidate| {
+                    worker_releases::rollout_stages(releases, &current.release_id, candidate)
+                        .is_ok_and(|stages| !stages.is_empty())
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "state": group,
+        "releases": releases,
+        "upgrade_targets": upgrade_targets,
+        "configured": app.config.worker_cluster.as_ref().is_some_and(worker_cluster::Cluster::can_join) && app.managed_ssh.is_some(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct WorkerUpgradeTarget {
+    release_id: String,
+}
+
+async fn get_worker_rollout(
+    Query(query): Query<GroupQuery>,
+) -> Result<Json<Option<worker_rollout::Rollout>>, ApiError> {
+    let name = query.name()?;
+    task::spawn_blocking(move || worker_rollout::latest(&name))
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(internal)
+}
+
+async fn resume_worker_rollout(Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
+    if task::spawn_blocking(move || worker_rollout::resume(id))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((StatusCode::NOT_FOUND, "Active worker update not found."))
+    }
+}
+
+async fn start_worker_rollout(
+    State(app): State<App>,
+    Query(query): Query<GroupQuery>,
+    Json(target): Json<WorkerUpgradeTarget>,
+) -> Result<Json<worker_rollout::Rollout>, ApiError> {
+    if !app
+        .config
+        .worker_cluster
+        .as_ref()
+        .is_some_and(worker_cluster::Cluster::can_join)
+        || app.managed_ssh.is_none()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Configure the Kubernetes worker cluster and managed SSH.",
+        ));
+    }
+    let config = app.config.clone();
+    let name = query.name()?;
+    task::spawn_blocking(move || {
+        worker_rollout::start(&config.worker_releases, &target.release_id, &name)
+    })
+    .await
+    .map_err(internal)?
+    .map(Json)
+    .map_err(|error| {
+        eprintln!("VMOtter worker rollout: {error:#}");
+        (
+            StatusCode::CONFLICT,
+            "Check worker readiness and the available upgrade path.",
+        )
+    })
+}
+
+async fn worker_upgrade_plan(
+    State(app): State<App>,
+    Query(target): Query<WorkerUpgradeTarget>,
+    Query(query): Query<GroupQuery>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let name = query.name()?;
+    let state = task::spawn_blocking(move || worker_group::status(&name))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    let group = state
+        .group
+        .ok_or((StatusCode::CONFLICT, "Configure the worker group first."))?;
+    worker_releases::rollout_stages(
+        &app.config.worker_releases,
+        &group.release_id,
+        &target.release_id,
+    )
+    .map(Json)
+    .map_err(|error| {
+        eprintln!("VMOtter worker upgrade plan: {error:#}");
+        (
+            StatusCode::CONFLICT,
+            "Publish a compatible worker release for each version along the update path.",
+        )
+    })
+}
+
+async fn set_worker_group(
+    State(app): State<App>,
+    Query(query): Query<GroupQuery>,
+    Json(input): Json<DesiredWorkerGroup>,
+) -> Result<StatusCode, ApiError> {
+    if !app
+        .config
+        .worker_cluster
+        .as_ref()
+        .is_some_and(worker_cluster::Cluster::can_join)
+        || app.managed_ssh.is_none()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Configure the Kubernetes worker cluster and managed SSH.",
+        ));
+    }
+    let create = query.create;
+    let name = query.name()?;
+    if input.desired_count < 0 || (create && input.desired_count == 0) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Choose a published worker release and a valid node count.",
+        ));
+    }
+    let image = app
+        .config
+        .worker_releases
+        .get(&input.release_id)
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            "Choose a published worker release.",
+        ))?
+        .image
+        .clone();
+    let applied = task::spawn_blocking(move || {
+        worker_group::set_desired(
+            &name,
+            create,
+            &input.release_id,
+            &image,
+            input.template_id,
+            input.template_revision,
+            input.desired_count,
+        )
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    if !applied {
+        return Err((
+            StatusCode::CONFLICT,
+            "Check the selected template revision. Worker removal and release changes require a rollout.",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_worker_releases(State(app): State<App>) -> Json<worker_releases::Catalog> {
+    Json(app.config.worker_releases.clone())
+}
+
+async fn list_all_templates() -> Result<Json<Vec<templates::Template>>, ApiError> {
+    let list = task::spawn_blocking(|| templates::list(true))
+        .await
+        .map_err(internal)?;
+    Ok(Json(list.map_err(internal)?))
+}
+
+fn monitoring_image(config: &Config, image: &str) -> bool {
+    config.monitoring.as_ref().is_some_and(|settings| settings.reserves(image))
+}
+
+fn worker_image(config: &Config, image: &str) -> bool {
+    config
+        .worker_releases
+        .values()
+        .any(|release| release.image == image)
+}
+async fn list_worker_templates(
+    State(app): State<App>,
+) -> Result<Json<Vec<templates::Template>>, ApiError> {
+    scoped_templates(app, true).await
+}
+async fn list_enabled_templates(
+    State(app): State<App>,
+) -> Result<Json<Vec<templates::Template>>, ApiError> {
+    scoped_templates(app, false).await
+}
+async fn scoped_templates(
+    app: App,
+    workers: bool,
+) -> Result<Json<Vec<templates::Template>>, ApiError> {
+    let list = task::spawn_blocking(|| templates::list(false))
+        .await
+        .map_err(internal)?;
+    Ok(Json(
+        list.map_err(internal)?
+            .into_iter()
+            .filter(|template| {
+                supports_image(&app.config, &template.image)
+                    && worker_image(&app.config, &template.image) == workers
+                    && !monitoring_image(&app.config, &template.image)
+            })
+            .collect(),
+    ))
+}
+
+async fn create_template(
+    State(app): State<App>,
+    Json(input): Json<templates::TemplateInput>,
+) -> Result<Json<templates::Template>, ApiError> {
+    save_template(&app.config, None, input).await
+}
+
+async fn update_template(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<templates::TemplateInput>,
+) -> Result<Json<templates::Template>, ApiError> {
+    save_template(&app.config, Some(id), input).await
+}
+
+async fn save_template(
+    config: &Config,
+    id: Option<Uuid>,
+    mut input: templates::TemplateInput,
+) -> Result<Json<templates::Template>, ApiError> {
+    input.name = input.name.trim().to_owned();
+    let size = VmSize {
+        vcpus: input.vcpus,
+        memory_mib: input.memory_mib,
+        root_disk_gib: input.root_disk_gib,
+        data_disk_gib: input.data_disk_gib,
+    };
+    if input.name.is_empty()
+        || input.name.chars().count() > 48
+        || input.name.chars().any(char::is_control)
+        || size.validate().is_err()
+        || !input.memory_mib.is_multiple_of(1024)
+        || (input.enabled && !supports_image(config, &input.image))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Enter a template name, a supported image, and valid CPU, memory, and disk values.",
+        ));
+    }
+    let template = task::spawn_blocking(move || templates::save(id, input))
+        .await
+        .map_err(internal)?
+        .map_err(|error| {
+            if error
+                .downcast_ref::<postgres::Error>()
+                .and_then(postgres::Error::code)
+                == Some(&postgres::error::SqlState::UNIQUE_VIOLATION)
+            {
+                (
+                    StatusCode::CONFLICT,
+                    "A template with this name already exists.",
+                )
+            } else {
+                internal(error)
+            }
+        })?
+        .ok_or((StatusCode::NOT_FOUND, "Instance template not found."))?;
+    Ok(Json(template))
+}
+
 async fn create_job(
     State(app): State<App>,
     Json(input): Json<CreateRequest>,
 ) -> Result<Json<Job>, ApiError> {
-    let private_dns = app.config.dns.is_some();
+    let request_id = input.request_id;
+    let previous = task::spawn_blocking(move || jobs::get_by_request(request_id))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    if let Some(job) = previous {
+        if job.template_id != Some(input.template_id)
+            || job.name != input.name
+            || job.public_http_port.is_some() != input.publish_http
+            || (input.publish_http
+                && input.public_http_port.is_some()
+                && job.public_http_port != input.public_http_port.map(i32::from))
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "This request already created a different instance.",
+            ));
+        }
+        enqueue(app, &job);
+        return Ok(Json(job));
+    }
     if private_balancer_suffix(&app.config).is_some() && input.name.starts_with("lb-") {
         return Err((
             StatusCode::BAD_REQUEST,
             "The lb- prefix is reserved for private load balancers.",
         ));
     }
-    let supports = |worker: &Worker| {
-        worker.images.contains_key(&input.image)
-            && (!private_dns || worker.network.is_some())
-            && (!input.lan || (worker.network.is_some() && worker.lan_network.is_some()))
-    };
-    let known = match &input.host {
-        Some(host) => app.config.workers.get(host).is_some_and(supports),
-        None => app.config.workers.values().any(supports),
-    };
-    let defaults = VmSize::default();
-    let size = VmSize {
-        vcpus: input.vcpus.unwrap_or(defaults.vcpus),
-        memory_mib: input.memory_mib.unwrap_or(defaults.memory_mib),
-    };
-    size.validate().map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "Request at least 1 vCPU and 1 GiB of memory.",
-        )
-    })?;
+    let template_id = input.template_id;
+    let template = task::spawn_blocking(move || templates::get(template_id))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?
+        .filter(|template| {
+            template.enabled
+                && !worker_image(&app.config, &template.image)
+                && !monitoring_image(&app.config, &template.image)
+                && supports_image(&app.config, &template.image)
+        })
+        .ok_or((
+            StatusCode::CONFLICT,
+            "This template is no longer available. Refresh the template list.",
+        ))?;
+    if template.revision != input.template_revision {
+        return Err((
+            StatusCode::CONFLICT,
+            "This template changed. Refresh the template list.",
+        ));
+    }
     let valid_name = input.name.starts_with(|c: char| c.is_ascii_lowercase())
         && input.name.len() <= 41
         && input
             .name
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
-    if !known || !valid_name {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Select a configured worker and image, and enter a valid VM name.",
-        ));
+    if !valid_name || input.name.ends_with('-') {
+        return Err((StatusCode::BAD_REQUEST, "Enter a valid VM name."));
     }
     if input.public_http_port == Some(0) {
         return Err((
@@ -1116,7 +2049,12 @@ async fn create_job(
             "Configure HTTPS for the public VM namespace before publishing.",
         ));
     }
-    let domains = jobs::LaunchDomains {
+    let options = jobs::LaunchOptions {
+        lan: false,
+        template_id: Some(template.id),
+        worker_release_id: None,
+        worker_group_id: None,
+        monitoring_slot: None,
         public_zone,
         public_http_port: input
             .publish_http
@@ -1125,12 +2063,11 @@ async fn create_job(
     let job = task::spawn_blocking(move || {
         jobs::queue_sized(
             input.request_id,
-            input.host.as_deref(),
+            None,
             &input.name,
-            &input.image,
-            size,
-            input.lan,
-            domains,
+            &template.image,
+            template.size,
+            options,
         )
     })
     .await
@@ -1180,16 +2117,51 @@ fn enqueue_deletion(app: App, id: Uuid) {
         let runtime = runtime::Handle::current();
         task::spawn_blocking(move || {
             let _permit = permit;
-            if let Err(error) = jobs::dispatch_deletion(id, |job| {
-                runtime.block_on(delete_on_worker(&app.config, job))
-            }) {
+            if let Err(error) =
+                jobs::dispatch_deletion(id, |job| runtime.block_on(delete_on_worker(&app, job)))
+            {
                 eprintln!("VMOtter could not dispatch deletion {id}: {error:#}");
             }
         });
     }
 }
 
-async fn delete_on_worker(config: &Config, job: &Job) -> Result<()> {
+async fn delete_on_worker(app: &App, job: &Job) -> Result<()> {
+    let config = &app.config;
+    if job.worker_release_id.is_some() {
+        let cluster = config
+            .worker_cluster
+            .as_ref()
+            .context("Kubernetes worker cluster is unavailable")?;
+        let uid = job
+            .worker_node_uid
+            .as_deref()
+            .context("missing previous worker Node UID")?;
+        cluster.ensure_no_local_volumes(&job.name, uid).await?;
+        let id = job.id;
+        let (replacement, verified) =
+            task::spawn_blocking(move || worker_rollout::replacement_for_removal(id)).await??;
+        let vm = replacement
+            .result
+            .as_ref()
+            .and_then(|result| result["id"].as_str())
+            .context("missing replacement worker VM UUID")?
+            .parse::<Uuid>()?;
+        let member = cluster
+            .member(
+                &replacement.name,
+                vm,
+                replacement.worker_node_uid.as_deref(),
+            )
+            .await?;
+        ensure!(
+            member.is_some_and(|member| member.ready),
+            "Replacement worker is no longer ready"
+        );
+        if !verified.is_empty() {
+            probe_load_balancer_replacement(app, replacement.id, vm, &verified).await?;
+        }
+    }
     let worker = config
         .workers
         .get(&job.host)
@@ -1231,11 +2203,29 @@ fn enqueue(app: App, job: &Job) {
             let _permit = permit;
             if let Err(error) = jobs::dispatch(id, |client, job| {
                 if job.automatic && job.host == jobs::UNASSIGNED_WORKER {
+                    let previous_host = worker_rollout::previous_host(client, id)?;
+                    let placements = if job.worker_release_id.is_some() {
+                        worker_group::placement_counts(client, id)?
+                    } else if job.monitoring_slot.is_some() {
+                        monitoring::placement_counts(client, job.dns_region.as_deref())?
+                    } else {
+                        Default::default()
+                    };
                     let worker = runtime.block_on(choose_worker(
                         app.config.clone(),
                         &job.image,
                         job.size,
                         job.lan,
+                        job.worker_release_id.as_ref().and_then(|_| {
+                            app.config
+                                .worker_cluster
+                                .as_ref()?
+                                .preferred_host
+                                .as_deref()
+                        }),
+                        previous_host.as_deref(),
+                        &placements,
+                        job.monitoring_slot.is_some(),
                     ))?;
                     jobs::assign_worker(client, job, worker)?;
                 }
@@ -1251,6 +2241,15 @@ fn enqueue(app: App, job: &Job) {
             }
         });
     }
+}
+
+async fn check_monitoring_storage(config: &Config, worker: &Worker, size: VmSize) -> Result<()> {
+    let storage = worker.storage.to_str().context("invalid worker storage path")?;
+    let output = worker_command(config, worker, &["storage-free", "--storage", storage], 12).await?;
+    let available: u64 = serde_json::from_slice(&output).context("decode worker storage capacity")?;
+    let minimum = (u64::from(size.root_disk_gib) + u64::from(size.data_disk_gib) + 8) << 30;
+    ensure!(available >= minimum, "worker storage has less than {minimum} bytes available");
+    Ok(())
 }
 
 async fn execute(
@@ -1270,6 +2269,8 @@ async fn execute(
         .context("image no longer configured")?;
     let vcpus = job.size.vcpus.to_string();
     let memory_mib = job.size.memory_mib.to_string();
+    let root_disk_gib = job.size.root_disk_gib.to_string();
+    let data_disk_gib = job.size.data_disk_gib.to_string();
     let cpu_allocation_percent = cpu_allocation_override
         .unwrap_or(worker.cpu_allocation_percent)
         .to_string();
@@ -1287,18 +2288,40 @@ async fn execute(
         &vcpus,
         "--memory-mib",
         &memory_mib,
+        "--root-disk-gib",
+        &root_disk_gib,
+        "--data-disk-gib",
+        &data_disk_gib,
         "--cpu-allocation-percent",
         &cpu_allocation_percent,
     ];
+    if let Some(id) = &job.worker_release_id {
+        let release = config
+            .worker_releases
+            .get(id)
+            .context("worker release no longer configured")?;
+        ensure!(
+            worker.network.is_some(),
+            "Kubernetes workers require a private guest network"
+        );
+        args.extend(["--image-sha256", &release.image_sha256]);
+    }
     let generation = device_keys.map(|keys| keys.generation.to_string());
     if let Some(network) = &worker.network {
         args.extend(["--network", network]);
         if let Some(ssh) = &app.managed_ssh {
-            args.extend(["--ssh-user-ca", &ssh.public]);
-            if let (Some(keys), Some(generation)) = (device_keys, &generation) {
+            if job.monitoring_slot.is_some() {
+                if let Some(deployment) = config.monitoring.as_ref().and_then(|settings| settings.deployment.as_ref()) {
+                    args.extend(["--ssh-user-ca", &ssh.public, "--ssh-key-generation", "0",
+                        "--ssh-device-key", &deployment.ssh_public_key]);
+                }
+            } else {
+                args.extend(["--ssh-user-ca", &ssh.public]);
+                if let (Some(keys), Some(generation)) = (device_keys, &generation) {
                 args.extend(["--ssh-key-generation", generation]);
-                for key in &keys.public_keys {
-                    args.extend(["--ssh-device-key", key]);
+                    for key in &keys.public_keys {
+                        args.extend(["--ssh-device-key", key]);
+                    }
                 }
             }
         }
@@ -1388,6 +2411,7 @@ async fn ssh_target(app: &App, id: Uuid) -> Result<ssh::Target, ApiError> {
         );
         let job = jobs::get(id)
             .map_err(internal)?
+            .filter(|job| job.monitoring_slot.is_none())
             .ok_or((StatusCode::NOT_FOUND, "Instance not found."))?;
         let result = job
             .result
@@ -1421,6 +2445,81 @@ fn ssh_access(app: &App, headers: &HeaderMap) -> Result<Arc<ssh::Access>, ApiErr
     app.managed_ssh
         .clone()
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Managed SSH is disabled."))
+}
+
+async fn kubernetes_overview(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    let cluster = app
+        .config
+        .worker_cluster
+        .as_ref()
+        .ok_or((StatusCode::CONFLICT, "Kubernetes is not configured."))?;
+    cluster
+        .authority_report("overview")
+        .await
+        .map(Json)
+        .map_err(internal)
+}
+
+async fn kubeconfig(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    let cluster = app
+        .config
+        .worker_cluster
+        .as_ref()
+        .ok_or((StatusCode::CONFLICT, "Kubernetes is not configured."))?;
+    let edge = app.config.kubernetes_edge.as_deref().ok_or((
+        StatusCode::CONFLICT,
+        "Configure the Kubernetes edge endpoint.",
+    ))?;
+    cluster
+        .reader_config(edge)
+        .await
+        .map(Json)
+        .map_err(internal)
+}
+
+#[derive(Deserialize)]
+struct GuestAuthentication {
+    method: String,
+    password: Option<String>,
+}
+
+async fn set_guest_authentication(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<GuestAuthentication>,
+) -> Result<StatusCode, ApiError> {
+    let login = match (input.method.as_str(), input.password) {
+        ("key", None) => None,
+        ("password", Some(password))
+            if (12..=128).contains(&password.chars().count())
+                && !password.chars().any(char::is_control)
+                && !password.contains(':') =>
+        {
+            Some(password)
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Use 12–128 characters without colons or control characters.",
+            ));
+        }
+    };
+    let access = app
+        .managed_ssh
+        .as_ref()
+        .ok_or((StatusCode::CONFLICT, "Managed SSH is disabled."))?;
+    let target = ssh_target(&app, id).await?;
+    let _permit = access
+        .slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(internal)?;
+    access
+        .set_login(&target, login.as_deref())
+        .await
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_device_keys(State(app): State<App>) -> Result<Json<device_keys::Settings>, ApiError> {

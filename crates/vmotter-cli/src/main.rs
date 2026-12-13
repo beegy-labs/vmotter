@@ -1,8 +1,9 @@
 #[cfg(feature = "ssh-client")]
 mod ssh;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, path::PathBuf};
 use uuid::Uuid;
 use vmotter_worker::{DEFAULT_CPU_ALLOCATION_PERCENT, PowerAction, VmSize};
@@ -44,10 +45,17 @@ enum Command {
     },
     /// Read local libvirt inventory without a database
     Instances,
+    /// Read network and disk counters for a local libvirt guest
+    InstanceMetrics { uuid: Uuid },
     /// Report local capacity for new virtual machines
     Capacity {
         #[arg(long, default_value_t = DEFAULT_CPU_ALLOCATION_PERCENT)]
         cpu_allocation_percent: u16,
+    },
+    /// Report available bytes on the VM storage filesystem
+    StorageFree {
+        #[arg(long)]
+        storage: PathBuf,
     },
     /// Reconcile Nginx and nftables rules from the VMOtter controller
     Edge {
@@ -63,6 +71,8 @@ enum Command {
         name: String,
         #[arg(long)]
         image: PathBuf,
+        #[arg(long)]
+        image_sha256: Option<String>,
         #[arg(long)]
         storage: PathBuf,
         #[arg(long, default_value = "generic")]
@@ -83,6 +93,10 @@ enum Command {
         vcpus: u32,
         #[arg(long, default_value_t = VmSize::default().memory_mib)]
         memory_mib: u32,
+        #[arg(long, default_value_t = VmSize::default().root_disk_gib)]
+        root_disk_gib: u32,
+        #[arg(long, default_value_t = VmSize::default().data_disk_gib)]
+        data_disk_gib: u32,
         #[arg(long, default_value_t = DEFAULT_CPU_ALLOCATION_PERCENT)]
         cpu_allocation_percent: u16,
     },
@@ -130,11 +144,27 @@ fn main() -> Result<()> {
             return vmotter_control::serve(bind, &config, &dashboard);
         }
         Command::Instances => serde_json::to_value(vmotter_worker::instances()?)?,
+        Command::InstanceMetrics { uuid } => {
+            serde_json::to_value(vmotter_worker::instance_metrics(uuid)?)?
+        }
         Command::Capacity {
             cpu_allocation_percent,
         } => serde_json::to_value(vmotter_worker::capacity_with_cpu_allocation(
             cpu_allocation_percent,
         )?)?,
+        Command::StorageFree { storage } => {
+            let output = std::process::Command::new("df")
+                .args(["-Pk", "--"])
+                .arg(storage.canonicalize()?)
+                .output()?;
+            anyhow::ensure!(output.status.success(), "df could not read the VM storage");
+            let stdout = String::from_utf8(output.stdout)?;
+            let available_kib: u64 = stdout.lines().last()
+                .and_then(|line| line.split_whitespace().nth(3))
+                .ok_or_else(|| anyhow::anyhow!("df did not report available space"))?
+                .parse()?;
+            serde_json::json!(available_kib.saturating_mul(1024))
+        }
         Command::Edge {
             config,
             token_file,
@@ -148,6 +178,7 @@ fn main() -> Result<()> {
         Command::Create {
             name,
             image,
+            image_sha256,
             storage,
             os_profile,
             network,
@@ -157,20 +188,38 @@ fn main() -> Result<()> {
             ssh_device_keys,
             vcpus,
             memory_mib,
+            root_disk_gib,
+            data_disk_gib,
             cpu_allocation_percent,
-        } => serde_json::to_value(vmotter_worker::create_with_ssh_keys(
-            &name,
-            &image,
-            &storage,
-            &os_profile,
-            network.as_deref(),
-            VmSize { vcpus, memory_mib },
-            lan_network.as_deref(),
-            cpu_allocation_percent,
-            ssh_user_ca.as_deref(),
-            ssh_key_generation,
-            &ssh_device_keys,
-        )?)?,
+        } => {
+            if let Some(expected) = image_sha256 {
+                let mut file = std::fs::File::open(&image).context("open pinned worker image")?;
+                let mut hash = Sha256::new();
+                std::io::copy(&mut file, &mut hash).context("read pinned worker image")?;
+                ensure!(
+                    format!("{:x}", hash.finalize()) == expected,
+                    "Worker image SHA-256 does not match the published release."
+                );
+            }
+            serde_json::to_value(vmotter_worker::create_with_ssh_keys(
+                &name,
+                &image,
+                &storage,
+                &os_profile,
+                network.as_deref(),
+                VmSize {
+                    vcpus,
+                    memory_mib,
+                    root_disk_gib,
+                    data_disk_gib,
+                },
+                lan_network.as_deref(),
+                cpu_allocation_percent,
+                ssh_user_ca.as_deref(),
+                ssh_key_generation,
+                &ssh_device_keys,
+            )?)?
+        }
         Command::Delete { target, uuid } => {
             vmotter_worker::delete(&target.name, &target.storage, uuid)?;
             return Ok(());

@@ -1,0 +1,50 @@
+extensions:
+  file_storage:
+    directory: /var/lib/vmotter-otel
+  health_check:
+    endpoint: 127.0.0.1:13133
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: "{{ ansible_host }}:4318"
+        tls:
+          cert_file: /etc/vmotter-otel/server.crt
+          key_file: /etc/vmotter-otel/server.key
+          client_ca_file: /etc/vmotter-otel/client-ca.crt
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 192
+    spike_limit_mib: 48
+
+exporters:
+  clickhouse:
+    endpoint: "https://{{ hostvars[groups.monitoring_storage[0]].monitoring_hostname }}:8443"
+    database: vmotter_otel
+    username: vmotter_otel
+    password: "${env:VMOTTER_OTEL_CLICKHOUSE_PASSWORD}"
+    tls:
+      ca_file: /etc/vmotter-otel/db-ca.crt
+    ttl: 168h
+    sending_queue:
+      storage: file_storage
+      queue_size: 2048
+      num_consumers: 1
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 300s
+
+service:
+  extensions: [file_storage, health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [clickhouse]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [clickhouse]

@@ -1,5 +1,6 @@
 mod capacity;
 mod inventory;
+mod metrics;
 mod provision;
 mod ssh;
 
@@ -10,6 +11,7 @@ pub use capacity::{
     validate_cpu_allocation_percent,
 };
 pub use inventory::{Instance, instances};
+pub use metrics::{InstanceMetrics, instance_metrics};
 pub use provision::{
     PowerAction, create, create_with_cpu_allocation, create_with_size, create_with_ssh,
     create_with_ssh_keys, delete, power,

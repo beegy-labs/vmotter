@@ -1,0 +1,7 @@
+{
+  "monitoring": {
+    "storage_image": "monitoring-storage",
+    "gateway_image": "monitoring-gateway",
+    "max_vms": 3
+  }
+}

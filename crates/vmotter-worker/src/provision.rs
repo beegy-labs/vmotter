@@ -34,7 +34,7 @@ fn legacy_profile() -> String {
     "ubuntu24.04".into()
 }
 
-fn initialize_root(path: &Path, image: &Path) -> Result<()> {
+fn initialize_root(path: &Path, image: &Path, gib: u32) -> Result<()> {
     if path.is_file() {
         return Ok(());
     }
@@ -51,14 +51,14 @@ fn initialize_root(path: &Path, image: &Path) -> Result<()> {
             "-b",
             path_argument(image)?,
             path_argument(&staging)?,
-            "24G",
+            &format!("{gib}G"),
         ],
     )?;
     fs::rename(staging, path)?;
     Ok(())
 }
 
-fn initialize_data(path: &Path) -> Result<()> {
+fn initialize_data(path: &Path, gib: u32) -> Result<()> {
     if path.is_file() {
         return Ok(());
     }
@@ -66,7 +66,13 @@ fn initialize_data(path: &Path) -> Result<()> {
     run(
         "15s",
         "qemu-img",
-        &["create", "-f", "qcow2", path_argument(&staging)?, "100G"],
+        &[
+            "create",
+            "-f",
+            "qcow2",
+            path_argument(&staging)?,
+            &format!("{gib}G"),
+        ],
     )?;
     fs::rename(staging, path)?;
     Ok(())
@@ -333,8 +339,8 @@ pub fn create_with_ssh_keys(
 
     let root = directory.join("root.qcow2");
     let data = directory.join("data.qcow2");
-    initialize_root(&root, &image)?;
-    initialize_data(&data)?;
+    initialize_root(&root, &image, size.root_disk_gib)?;
+    initialize_data(&data, size.data_disk_gib)?;
     let vcpus = size.vcpus.to_string();
     let memory = size.memory_mib.to_string();
     let root_arg = format!("path={},format=qcow2,bus=virtio", path_argument(&root)?);

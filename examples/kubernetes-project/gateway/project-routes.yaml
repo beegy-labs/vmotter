@@ -1,0 +1,88 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vmotter-project-routes
+  namespace: vmotter-project-default
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [httproutes]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vmotter-project-routes
+  namespace: vmotter-project-default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vmotter-project-routes
+subjects:
+  - kind: ServiceAccount
+    name: vmotter-deployer
+    namespace: vmotter-project-default
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vmotter-default-project-route
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [gateway.networking.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [httproutes]
+  validations:
+    - expression: >-
+        has(object.spec.hostnames) && size(object.spec.hostnames) > 0 &&
+        object.spec.hostnames.all(host, host in ['web.apps.example.net', 'api.apps.example.net'])
+      message: Use a hostname assigned to the project.
+    - expression: >-
+        has(object.spec.parentRefs) && size(object.spec.parentRefs) == 1 &&
+        object.spec.parentRefs.all(parent,
+          (!has(parent.group) || parent.group == 'gateway.networking.k8s.io') &&
+          (!has(parent.kind) || parent.kind == 'Gateway') &&
+          has(parent.namespace) && parent.namespace == 'vmotter-gateway' &&
+          parent.name == 'project-default' &&
+          has(parent.sectionName) && parent.sectionName == 'web')
+      message: Use the project's assigned Gateway listener.
+    - expression: >-
+        has(object.spec.rules) && object.spec.rules.all(rule,
+          (!has(rule.filters) || size(rule.filters) == 0) &&
+          has(rule.backendRefs) && size(rule.backendRefs) > 0 &&
+          rule.backendRefs.all(backend,
+            (!has(backend.namespace) || backend.namespace == request.namespace) &&
+            (!has(backend.group) || backend.group == '') &&
+            (!has(backend.kind) || backend.kind == 'Service') &&
+            (!has(backend.filters) || size(backend.filters) == 0)))
+      message: Use a Service in this project as the backend.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vmotter-default-project-route
+spec:
+  policyName: vmotter-default-project-route
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: vmotter-project-default
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: gateway-ingress
+  namespace: vmotter-project-default
+spec:
+  endpointSelector:
+    matchLabels:
+      vmotter.io/gateway-backend: "true"
+  ingress:
+    - fromEntities: [ingress]
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP

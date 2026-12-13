@@ -23,7 +23,7 @@ pub(crate) struct Desired {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct LoadBalancer {
+pub(crate) struct LoadBalancer {
     hostname: String,
     targets: Vec<BalancerTarget>,
     #[serde(default = "enabled")]
@@ -77,6 +77,11 @@ struct TcpRule {
 }
 
 impl Desired {
+    pub(crate) fn has_http_hostname(&self, hostname: &str) -> bool {
+        self.http.iter().any(|rule| rule.hostname == hostname)
+            || self.load_balancers.iter().any(|pool| pool.hostname == hostname)
+    }
+
     pub(crate) fn private_load_balancer_names<'a>(
         &'a self,
         suffix: &'a str,
@@ -116,6 +121,23 @@ impl Desired {
         Ok(())
     }
 
+    pub(crate) fn merge_gateway_routes(&self, policy: &mut Policy, routes: Vec<HttpLoadBalancer>) {
+        let occupied: BTreeSet<&str> = self
+            .http
+            .iter()
+            .map(|rule| rule.hostname.as_str())
+            .chain(self.load_balancers.iter().map(|pool| pool.hostname.as_str()))
+            .collect();
+        let capacity =
+            MAX_ROUTES.saturating_sub(self.http.len() + self.tcp.len() + self.load_balancers.len());
+        policy.load_balancers.extend(
+            routes
+                .into_iter()
+                .filter(|route| !occupied.contains(route.hostname.as_str()))
+                .take(capacity),
+        );
+    }
+
     pub(crate) fn resolve(
         &self,
         addresses: &HashMap<Uuid, Ipv4Addr>,
@@ -148,6 +170,8 @@ impl Desired {
                 .load_balancers
                 .iter()
                 .map(|pool| HttpLoadBalancer {
+                    validity: None,
+                    resource_id: None,
                     hostname: pool.hostname.clone(),
                     public: pool.public,
                     private_hostname: private_suffix
@@ -200,6 +224,38 @@ pub(crate) fn public_address(address: Ipv4Addr) -> bool {
         || (a == 192 && b == 0 && c == 0))
 }
 
+#[derive(Serialize)]
+pub(crate) struct LoadBalancerView {
+    id: Uuid,
+    project_id: String,
+    #[serde(flatten)]
+    configuration: LoadBalancer,
+}
+
+pub(crate) fn list_load_balancers() -> Result<Vec<LoadBalancerView>> {
+    let rows = jobs::connect()?.query(
+        "SELECT identity.id, identity.project_id, pool.configuration
+         FROM vmotter.edge_policy AS edge
+         CROSS JOIN LATERAL jsonb_array_elements(
+             COALESCE(edge.policy->'load_balancers', '[]'::jsonb)
+         ) AS pool(configuration)
+         JOIN vmotter.load_balancer_identities AS identity
+             ON identity.hostname = pool.configuration->>'hostname'
+         WHERE edge.id
+         ORDER BY identity.hostname",
+        &[],
+    )?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(LoadBalancerView {
+                id: row.get(0),
+                project_id: row.get(1),
+                configuration: serde_json::from_value(row.get(2))?,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn state() -> Result<Value> {
     let row = jobs::connect()?.query_one(
         "SELECT jsonb_build_object('generation', generation, 'policy', policy, 'status', status, 'reported_at', reported_at)
@@ -246,7 +302,7 @@ pub(crate) fn save(mut desired: Desired) -> Result<()> {
         .collect();
     for vm in local {
         ensure!(tx.query_opt(
-            "SELECT id FROM vmotter.jobs WHERE result->>'id' = $1 AND status = 'succeeded' AND deletion_state IS NULL",
+            "SELECT id FROM vmotter.jobs WHERE monitoring_slot IS NULL AND result->>'id' = $1 AND status = 'succeeded' AND deletion_state IS NULL",
             &[&vm.to_string()],
         )?.is_some(), "an access rule points to a VM that is unavailable or being deleted");
     }
@@ -265,14 +321,12 @@ pub(crate) fn save_load_balancer(
     let mut client = jobs::connect()?;
     let mut tx = client.transaction()?;
     let mut desired = locked_policy(&mut tx)?;
-    ensure!(
-        !create_only
-            || !desired
-                .load_balancers
-                .iter()
-                .any(|pool| pool.hostname == hostname),
-        "a load balancer already uses this hostname"
-    );
+    let exists = desired.load_balancers.iter().any(|pool| pool.hostname == hostname);
+    if create_only {
+        ensure!(!exists, "a load balancer already uses this hostname");
+    } else {
+        ensure!(exists, "the load balancer no longer exists");
+    }
     ensure!(tx.query_opt(
         "SELECT id FROM vmotter.jobs WHERE public_hostname = $1 AND deletion_state IS DISTINCT FROM 'deleted'",
         &[&hostname],
@@ -287,7 +341,7 @@ pub(crate) fn save_load_balancer(
     for target in &targets {
         ensure!(
             tx.query_opt(
-                "SELECT id FROM vmotter.jobs WHERE result->>'id' = $1 AND status = 'succeeded'
+                "SELECT id FROM vmotter.jobs WHERE monitoring_slot IS NULL AND result->>'id' = $1 AND status = 'succeeded'
              AND deletion_state IS NULL AND result ? 'private_mac'",
                 &[&target.vm.to_string()],
             )?
@@ -405,6 +459,85 @@ pub(crate) fn publish_instance(
     store_policy(tx, desired)
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct LoadBalancerHandoff {
+    hostname: String,
+    port: u16,
+    public: bool,
+}
+
+impl LoadBalancerHandoff {
+    pub(crate) fn probe_hosts(
+        &self,
+        private_suffix: Option<&str>,
+    ) -> impl Iterator<Item = (String, u16)> {
+        self.public
+            .then(|| (self.hostname.clone(), self.port))
+            .into_iter()
+            .chain(private_suffix.map(|suffix| {
+                (
+                    private_load_balancer_name(&self.hostname, suffix),
+                    self.port,
+                )
+            }))
+    }
+}
+
+fn handoff_targets(desired: &Desired, old: Uuid, new: Uuid) -> Result<Vec<LoadBalancerHandoff>> {
+    ensure!(
+        !desired.http.iter().any(|route| route.vm == old)
+            && !desired.tcp.iter().any(|route| route.vm == old),
+        "Move direct HTTP or TCP routes from the previous worker before continuing"
+    );
+    let mut handoffs = Vec::new();
+    for pool in &desired.load_balancers {
+        if let Some(previous) = pool.targets.iter().find(|target| target.vm == old) {
+            ensure!(
+                pool.targets
+                    .iter()
+                    .all(|target| target.vm != new || target.port == previous.port),
+                "replacement VM already has a different port in {}",
+                pool.hostname
+            );
+            handoffs.push(LoadBalancerHandoff {
+                hostname: pool.hostname.clone(),
+                port: previous.port,
+                public: pool.public,
+            });
+        }
+    }
+    handoffs.sort_unstable_by(|a, b| a.hostname.cmp(&b.hostname));
+    Ok(handoffs)
+}
+
+pub(crate) fn planned_handoffs(old: Uuid, new: Uuid) -> Result<Vec<LoadBalancerHandoff>> {
+    handoff_targets(&policy()?.1, old, new)
+}
+
+pub(crate) fn apply_handoffs(
+    tx: &mut postgres::Transaction<'_>,
+    old: Uuid,
+    new: Uuid,
+    verified: &[LoadBalancerHandoff],
+) -> Result<()> {
+    let mut desired = locked_policy(tx)?;
+    ensure!(
+        handoff_targets(&desired, old, new)? == verified,
+        "Load balancer targets changed during worker replacement; retrying the checks"
+    );
+    if verified.is_empty() {
+        return Ok(());
+    }
+    for pool in &mut desired.load_balancers {
+        if pool.targets.iter().any(|target| target.vm == new) {
+            pool.targets.retain(|target| target.vm != old);
+        } else if let Some(target) = pool.targets.iter_mut().find(|target| target.vm == old) {
+            target.vm = new;
+        }
+    }
+    store_policy(tx, desired)
+}
+
 pub(crate) fn retire_instance(tx: &mut postgres::Transaction<'_>, vm: Uuid) -> Result<Option<i64>> {
     let row = tx.query_one(
         "SELECT generation, policy, COALESCE(status->>'applied' = 'true', false) FROM vmotter.edge_policy WHERE id", &[],
@@ -444,16 +577,78 @@ pub(crate) fn retire_instance(tx: &mut postgres::Transaction<'_>, vm: Uuid) -> R
     Ok((generation > 0 && !applied).then_some(generation))
 }
 
-pub(crate) fn report(status: Status) -> Result<()> {
+pub(crate) fn load_balancer_traffic() -> Result<Option<vmotter_edge::Traffic>> {
+    let row = jobs::connect()?.query_one(
+        "SELECT (SELECT status->'traffic' FROM vmotter.edge_policy WHERE id
+         AND reported_at >= now() - interval '90 seconds' AND status->>'applied' = 'true')",
+        &[],
+    )?;
+    row.get::<_, Option<Value>>(0)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(Into::into)
+}
+
+pub(crate) fn policy_with_identities() -> Result<(i64, Desired, HashMap<String, Uuid>)> {
+    let mut client = jobs::connect()?;
+    let row = client.query_one(
+        "SELECT generation, policy, COALESCE(
+            (SELECT jsonb_object_agg(hostname, id) FROM vmotter.load_balancer_identities),
+            '{}'::jsonb
+         ) FROM vmotter.edge_policy WHERE id",
+        &[],
+    )?;
+    Ok((
+        row.get(0),
+        serde_json::from_value(row.get(1))?,
+        serde_json::from_value(row.get(2))?,
+    ))
+}
+
+pub(crate) fn report(status: Status, archive: bool, private_suffix: Option<&str>) -> Result<bool> {
     ensure!(
-        status.http_routes + status.tcp_routes <= MAX_ROUTES,
+        status.http_routes.saturating_add(status.tcp_routes) <= MAX_ROUTES
+            && status.traffic.as_ref().is_none_or(|traffic| {
+                traffic.window_seconds == 60
+                    && traffic.endpoints.len() <= 2 * MAX_ROUTES
+                    && traffic.endpoints.keys().all(|hostname| valid_hostname(hostname))
+            })
+            && status.traffic_window.as_ref().is_none_or(|window| {
+                window.start.is_multiple_of(60)
+                    && window.endpoints.len() <= 2 * MAX_ROUTES
+                    && window.endpoints.iter().all(|entry| {
+                        valid_hostname(&entry.hostname)
+                            && entry.counters.errors_5xx <= entry.counters.requests
+                    })
+            }),
         "invalid edge status"
     );
-    let generation = status.generation;
-    let value = serde_json::to_value(status)?;
-    jobs::connect()?.execute(
+    let mut client = jobs::connect()?;
+    let mut tx = client.transaction()?;
+    let value = serde_json::to_value(&status)?;
+    let updated = tx.execute(
         "UPDATE vmotter.edge_policy SET status = $1, reported_at = now() WHERE id AND generation = $2",
-        &[&value, &generation],
+        &[&value, &status.generation],
     )?;
-    Ok(())
+    if updated == 1 && archive && status.applied
+        && let Some(window) = status.traffic_window.filter(|window| !window.truncated)
+    {
+        let start = i64::try_from(window.start)?;
+        let pending = serde_json::to_value(window.endpoints)?;
+        tx.execute(
+            "INSERT INTO vmotter.load_balancer_samples_pending
+                 (project_id, load_balancer_id, hostname, window_start, counters)
+             SELECT identity.project_id, identity.id, entry.hostname, $1, entry.counters
+             FROM jsonb_to_recordset($2::jsonb) AS entry(id uuid, hostname text, counters jsonb)
+             JOIN vmotter.load_balancer_identities AS identity ON identity.id = entry.id
+             WHERE (entry.hostname = identity.hostname OR entry.hostname =
+                     split_part(identity.hostname, '.', 1) || '.private.' || $3)
+               AND $1::bigint BETWEEN EXTRACT(EPOCH FROM now()) - 3600
+                                  AND EXTRACT(EPOCH FROM now()) - 60
+             ON CONFLICT DO NOTHING",
+            &[&start, &pending, &private_suffix],
+        )?;
+    }
+    tx.commit()?;
+    Ok(updated == 1)
 }

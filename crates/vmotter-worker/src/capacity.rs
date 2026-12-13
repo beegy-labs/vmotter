@@ -14,9 +14,12 @@ pub fn validate_cpu_allocation_percent(percent: u16) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
 pub struct VmSize {
     pub vcpus: u32,
     pub memory_mib: u32,
+    pub root_disk_gib: u32,
+    pub data_disk_gib: u32,
 }
 
 impl Default for VmSize {
@@ -24,6 +27,8 @@ impl Default for VmSize {
         Self {
             vcpus: 2,
             memory_mib: 4096,
+            root_disk_gib: 24,
+            data_disk_gib: 100,
         }
     }
 }
@@ -36,6 +41,10 @@ impl VmSize {
                 && self.memory_mib >= 1024
                 && self.memory_mib <= i32::MAX as u32,
             "request at least 1 vCPU and 1 GiB of memory"
+        );
+        ensure!(
+            (24..=65536).contains(&self.root_disk_gib) && (1..=65536).contains(&self.data_disk_gib),
+            "use 24–65536 GiB for the root disk and 1–65536 GiB for the data disk"
         );
         Ok(())
     }

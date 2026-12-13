@@ -1,0 +1,475 @@
+<script>
+  import { onMount, tick } from 'svelte';
+  import KubectlAccess from './KubectlAccess.svelte';
+  import InstanceMetrics from './InstanceMetrics.svelte';
+
+  let monitoredNode = $state(null);
+  let view = $state('groups');
+  let groups = $state([]);
+  let groupName = $state('default');
+  let newName = $state('');
+  let suffix = $derived('?group=' + encodeURIComponent(groupName));
+  async function selectGroup(name) {
+    if (refreshing || busy) return;
+    groupName = name;
+    state = null;
+    await open('overview');
+    await refresh();
+  }
+  let title = $state(null);
+
+  let { api, t } = $props();
+  let state = $state(null);
+  let update = $state(null);
+  let upgradeTarget = $state('');
+  let upgradeStages = $state(null);
+  let activeUpdate = $derived(update && !update.completed);
+  let cluster = $state(null);
+  let releases = $state({});
+  let upgradeTargets = $state([]);
+  let templates = $state([]);
+  let configured = $state(false);
+  let releaseId = $state('');
+  let templateId = $state('');
+  let desired = $state(1);
+  let error = $state('');
+  let refreshError = $state('');
+  let busy = $state(false);
+  let refreshing = $state(false);
+  let canConfigure = $derived(configured && Object.keys(releases).length > 0);
+  let canScale = $derived(group?.template_id && configured && !activeUpdate);
+  let availableReleases = $derived(Object.entries(releases).filter(([, release]) =>
+    templates.some((template) => template.image === release.image)));
+  let selectedSize = $derived(view === 'scale' ? group : selected);
+  let group = $derived(view === 'create' ? null : state?.group);
+  let ready = $derived(state?.nodes.filter((node) => workerStatus(node) === 'Ready').length ?? 0);
+  let compatibleTemplates = $derived(templates.filter((template) => template.image === releases[releaseId]?.image));
+  let selected = $derived(compatibleTemplates.find((template) => template.id === templateId));
+
+  function selectDefaultTemplate() {
+    templateId = (compatibleTemplates.find(({ vcpus, memory_mib }) => vcpus === 6 && memory_mib === 12288)
+      || compatibleTemplates[0])?.id ?? '';
+  }
+
+  function workerStatus(node) {
+    if (node.deletion_state === 'failed') return 'Deletion failed';
+    if (node.deletion_state) return 'Deleting';
+    if (node.status === 'succeeded') {
+      return node.worker_node_ready && cluster?.reachable ? 'Ready' : 'Waiting for Kubernetes';
+    }
+    return ({ queued: 'Queued', running: 'Provisioning', failed: 'Failed' })[node.status] ?? node.status;
+  }
+
+  async function open(next) {
+    error = '';
+    monitoredNode = null;
+    if (next === 'create') {
+      newName = groups.length ? '' : 'default';
+      releaseId = availableReleases[0]?.[0] ?? '';
+      desired = 2;
+      selectDefaultTemplate();
+    } else if (next === 'scale') {
+      desired = group.desired_count + 1;
+    } else if (next === 'update') {
+      upgradeTarget = '';
+      upgradeStages = null;
+    }
+    view = next;
+    await tick();
+    title?.focus();
+  }
+
+  async function refresh() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      const [result, discovery, options, rollout, list] = await Promise.all([
+        api('/api/worker-group' + suffix), api('/api/worker-cluster'), api('/api/worker-templates'), api('/api/worker-group/rollout' + suffix), api('/api/worker-groups')
+      ]);
+      groups = list;
+      state = result.state;
+      releases = result.releases;
+      upgradeTargets = result.upgrade_targets ?? [];
+      templates = options;
+      cluster = discovery;
+      configured = result.configured;
+      update = rollout;
+      refreshError = '';
+    } catch (failure) {
+      refreshError = failure.message;
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  onMount(() => {
+    void refresh();
+    const timer = setInterval(() => { if (!busy) void refresh(); }, 10000);
+    return () => clearInterval(timer);
+  });
+
+  async function save(event) {
+    event.preventDefault();
+    const scaling = view === 'scale';
+    if (busy || refreshing || !canConfigure || activeUpdate ||
+        (scaling ? (!canScale || desired <= group.desired_count) : (group?.template_id || !selected))) return;
+    error = '';
+    busy = true;
+    try {
+      const query = scaling ? suffix : '?create=true&group=' + encodeURIComponent(newName);
+      await api('/api/worker-group' + query, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          release_id: scaling ? group.release_id : releaseId,
+          template_id: scaling ? group.template_id : selected.id,
+          template_revision: scaling ? group.template_revision : selected.revision,
+          desired_count: desired
+        })
+      });
+      if (!scaling) groupName = newName;
+      await refresh();
+      await open('overview');
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+    }
+  }
+  async function previewUpgrade() {
+    if (busy || !upgradeTarget) return;
+    error = '';
+    upgradeStages = null;
+    busy = true;
+    try {
+      upgradeStages = await api(`/api/worker-group/upgrade-plan${suffix}&release_id=${encodeURIComponent(upgradeTarget)}`);
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function startUpgrade(event) {
+    event.preventDefault();
+    if (busy || refreshing || activeUpdate || !upgradeStages?.length || !upgradeTargets.includes(upgradeTarget)) return;
+    busy = true;
+    error = '';
+    try {
+      update = await api('/api/worker-group/rollout' + suffix, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ release_id: upgradeTarget }),
+      });
+      await open('overview');
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+    }
+  }
+  async function resumeUpgrade() {
+    if (busy || !activeUpdate) return;
+    busy = true;
+    error = '';
+    try {
+      await api(`/api/worker-group/rollout/${update.id}/resume`, { method: 'POST' });
+      await refresh();
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+<header class="page-title">
+  <h1 bind:this={title} tabindex="-1">{t({
+    groups: 'Kubernetes workers', access: 'kubectl', overview: 'Worker group', create: 'Create worker group', scale: 'Add workers', update: 'Update workers'
+  }[view])}</h1>
+  {#if view === 'groups'}
+    <div class="action-list">
+      <button class="secondary" onclick={() => open('access')}>kubectl</button>
+      <button class="primary" disabled={!canConfigure || !availableReleases.length || refreshing} onclick={() => open('create')}>{t('Create worker group')}</button>
+    </div>
+  {:else if view !== 'overview'}
+    <button class="secondary" type="button" disabled={busy} onclick={() => open(['create','access'].includes(view) ? 'groups' : 'overview')}>{t('Back to workers')}</button>
+  {:else if state}
+    <div class="action-list">
+      <button class="secondary" onclick={() => open('groups')}>{t('Worker groups')}</button>
+      <button class="secondary" type="button" disabled={refreshing || busy} onclick={refresh}>{t('Refresh')}</button>
+      {#if group?.template_id}
+        {#if upgradeTargets.length || activeUpdate}
+          <button class="secondary" type="button" disabled={!configured || busy} onclick={() => open('update')}>
+            {t(activeUpdate ? 'Manage update' : 'Update workers')}
+          </button>
+        {/if}
+        <button class="primary" type="button" disabled={!canScale || busy || group.desired_count >= 2147483647} onclick={() => open('scale')}>{t('Add workers')}</button>
+      {:else}
+        <button class="primary" type="button" disabled={!canConfigure || !availableReleases.length || (group && !availableReleases.some(([id]) => id === group.release_id))} onclick={() => open('create')}>{t('Create worker group')}</button>
+      {/if}
+    </div>
+  {/if}
+</header>
+
+{#if error || refreshError}<p class="error" role="alert">{t(error || refreshError)}</p>{/if}
+{#if !state}
+  {#if refreshError}
+    <button class="secondary" type="button" disabled={refreshing} onclick={refresh}>{t('Refresh')}</button>
+  {:else}
+    <p class="muted" role="status">{t('Loading workers…')}</p>
+  {/if}
+{:else if view === 'access'}
+  <KubectlAccess {api} {t} endpoint={cluster?.endpoint} projectAccess={cluster?.project_access} />
+{:else if view === 'groups'}
+  <dl class="worker-overview">
+    <div><dt>NodePool</dt><dd>{cluster?.node_pool ?? '—'}</dd></div>
+    <div><dt>{t('Control plane')}</dt><dd>{cluster?.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
+    <div><dt>{t('Worker groups')}</dt><dd>{groups.length}</dd></div>
+    <div><dt>{t('Workers ready')}</dt><dd>{cluster?.reachable ? groups.reduce((n,g) => n+g.ready,0) : '—'} / {groups.reduce((n,g) => n+g.desired,0)}</dd></div>
+  </dl>
+  <section class="panel">
+    <div class="panel-heading"><h2>{t('Worker groups')}</h2><button class="secondary" disabled={refreshing} onclick={refresh}>{t('Refresh')}</button></div>
+    {#each groups as entry (entry.name)}
+      <button class="group-entry" disabled={refreshing} onclick={() => selectGroup(entry.name)}>
+        <strong>{entry.name}</strong>
+        <span>Kubernetes {releases[entry.release_id]?.kubernetes ?? entry.release_id}</span>
+        <span>{entry.vcpus ?? '—'} vCPU · {entry.memory_mib ? entry.memory_mib / 1024 : '—'} GiB</span>
+        <span class="pill status-pill" class:green={cluster?.reachable && entry.ready === entry.desired}>{t('Ready')} {cluster?.reachable ? entry.ready : '—'} / {entry.desired}</span>
+        <span aria-hidden="true">›</span>
+      </button>
+    {:else}
+      <p class="empty muted">{t(!configured ? 'Worker joining is not configured.' : !availableReleases.length ? 'No compatible worker templates are available.' : 'No worker instances yet.')}</p>
+    {/each}
+  </section>
+{:else if view === 'create' || view === 'scale'}
+  <form class="launch-layout" onsubmit={save}>
+    <section class="panel">
+      <div class="panel-heading"><h2>{t('Worker configuration')}</h2></div>
+      <div class="create-form launch-form">
+        {#if view === 'create'}
+          <label>{t('Group name')}<input bind:value={newName} maxlength="63" pattern={'[a-z0-9](([a-z0-9]|-){0,61}[a-z0-9])?'} placeholder="web" required disabled={busy} /></label>
+          {#if groups.some(item => item.name === newName)}<p role="alert">{t('Group name already exists.')}</p>{/if}
+          <label>{t('Worker release')}
+            <select bind:value={releaseId} onchange={selectDefaultTemplate} required disabled={busy || Boolean(group)}>
+              {#each availableReleases as [id, release] (id)}
+                <option value={id}>{id} · {release.kubernetes}</option>
+              {/each}
+            </select>
+          </label>
+          <label>{t('VM template')}
+            <select bind:value={templateId} required disabled={busy || !compatibleTemplates.length}>
+              {#each compatibleTemplates as template (template.id)}
+                <option value={template.id}>{t(template.name)} · {template.vcpus} vCPU · {template.memory_mib / 1024} GiB</option>
+              {/each}
+            </select>
+          </label>
+        {/if}
+        {#if view === 'scale'}
+          <p class="muted">{t('Current target')}: {group.desired_count}</p>
+        {/if}
+        <label class="worker-count">{t('Desired nodes')}
+          <input type="number" bind:value={desired} min={view === 'scale' ? group.desired_count + 1 : Math.max(1, group?.desired_count ?? 1)}
+            max="2147483647" step="1" required disabled={busy || activeUpdate} />
+        </label>
+        {#if activeUpdate}<p class="muted" role="status">{t('Update in progress')}</p>{/if}
+      </div>
+    </section>
+    <section class="panel launch-summary">
+      <div class="panel-heading"><h2>{t('Worker group')}</h2></div>
+      <dl class="detail-list">
+        <div><dt>NodePool</dt><dd>{cluster?.node_pool ?? '—'}</dd></div>
+        <div><dt>{t('Placement')}</dt><dd>{t('Spread across hosts')}</dd></div>
+        {#if selectedSize}
+          <div><dt>{t('Size per worker')}</dt><dd>{selectedSize.vcpus} vCPU · {selectedSize.memory_mib / 1024} GiB</dd></div>
+          <div><dt>{t('Storage')}</dt><dd>{t('Root disk')} {selectedSize.root_disk_gib} GiB · {t('Data disk')} {selectedSize.data_disk_gib} GiB</dd></div>
+        {/if}
+      </dl>
+      <div class="summary-footer">
+        <button class="primary" type="submit" disabled={busy || refreshing || !canConfigure || activeUpdate ||
+          (view === 'scale' ? !canScale || !(desired > group.desired_count) : groups.some(item => item.name === newName) || !selected)}>
+          {t(busy ? 'Saving…' : view === 'scale' ? 'Add workers' : 'Create worker group')}
+        </button>
+      </div>
+    </section>
+  </form>
+{:else if view === 'update'}
+  {#if group?.template_id && configured}
+    <section class="panel">
+      <div class="panel-heading"><h2>{t('Worker release')}</h2></div>
+      <form class="create-form launch-form" onsubmit={startUpgrade}>
+        {#if activeUpdate}
+          <p role="status">
+            {t(update.completed ? 'Update completed' : 'Update in progress')}
+            · {update.releases[Math.min(update.stage, update.releases.length - 1)]}
+            · {Math.min(update.stage + 1, update.releases.length)} / {update.releases.length}
+          </p>
+          {#if update.message}<p class="muted">{t(update.message)}</p>{/if}
+        {/if}
+        {#if activeUpdate}
+          <button type="button" class="secondary" disabled={busy} onclick={resumeUpgrade}>{t('Resume update')}</button>
+        {:else if upgradeTargets.length}
+          <div class="form-grid">
+            <label>{t('Target release')}
+              <select bind:value={upgradeTarget} onchange={() => { upgradeStages = null; }} disabled={busy} required>
+                <option value="">{t('Select a release')}</option>
+                {#each upgradeTargets as id (id)}
+                  <option value={id}>{id} · {releases[id].kubernetes}</option>
+                {/each}
+              </select>
+            </label>
+          </div>
+          {#if upgradeStages?.length}
+            <div class="muted" aria-live="polite">
+              <p>{upgradeStages.map((id) => releases[id]?.kubernetes ?? id).join(' → ')}</p>
+              <p>{t('{count} workers to update', { count: group.desired_count })}</p>
+              <p>{t('One replacement temporarily requires {cpu} vCPU, {memory} GiB RAM, {root} GiB root disk and {data} GiB data disk.', {
+                cpu: group.vcpus, memory: group.memory_mib / 1024, root: group.root_disk_gib, data: group.data_disk_gib
+              })}</p>
+              <p>{t('Each stage waits for a compatible Kubernetes control plane version.')}</p>
+            </div>
+          {/if}
+          <div class="form-footer">
+            <button type="button" class="secondary" disabled={busy || !upgradeTarget} onclick={previewUpgrade}>{t('Preview update')}</button>
+            <button type="submit" class="primary" disabled={busy || refreshing || !upgradeStages?.length || !upgradeTargets.includes(upgradeTarget)}>{t('Start update')}</button>
+          </div>
+        {:else}
+          <p class="muted">{t('No updates are available for this worker group.')}</p>
+        {/if}
+      </form>
+    </section>
+  {/if}
+{:else}
+  <h2 class="group-title">{groupName}</h2>
+  {#if cluster?.configured}
+    <dl class="worker-overview">
+      <div><dt>NodePool</dt><dd>{cluster.node_pool}</dd></div>
+      <div><dt>{t('Control plane')}</dt><dd>{cluster.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
+      {#if group}
+        <div><dt>{t('Worker release')}</dt><dd>{releases[group.release_id]?.kubernetes ?? group.release_id}</dd></div>
+        <div><dt>{t('Workers ready')}</dt><dd>{cluster.reachable ? ready : '—'} / {group.desired_count}</dd></div>
+      {/if}
+    </dl>
+  {/if}
+  {#if update && group?.template_id}
+    {@const total = update.releases.length}
+    <section class="panel worker-update">
+      <div>
+        <strong>{t(update.completed ? 'Update completed' : 'Update in progress')}</strong>
+        {#if total}<small>{update.releases[Math.min(update.stage, total - 1)]} · {Math.min(update.stage + 1, total)} / {total}</small>{/if}
+        {#if update.message}<p class="muted" role="status">{t(update.message)}</p>{/if}
+      </div>
+    </section>
+  {/if}
+  <section class="panel">
+    <div class="panel-heading"><h2>{t('Worker instances')}</h2></div>
+    {#if state.nodes.length}
+      <div class="table-scroll">
+        <!-- svelte-ignore a11y_no_redundant_roles (Keep table semantics in the mobile layout.) -->
+        <table class="worker-table" role="table">
+          <thead><tr>
+            <th scope="col" role="columnheader">{t('Virtual machine')}</th><th scope="col" role="columnheader">{t('Physical host')}</th><th scope="col" role="columnheader">{t('Worker release')}</th>
+            <th scope="col" role="columnheader">{t('Size')}</th><th scope="col" role="columnheader">{t('Status')}</th><th scope="col" role="columnheader">{t('Actions')}</th>
+          </tr></thead>
+          <!-- svelte-ignore a11y_no_redundant_roles -->
+          <tbody role="rowgroup">
+            {#each state.nodes as node (node.id)}
+              {@const status = workerStatus(node)}
+              <!-- svelte-ignore a11y_no_redundant_roles -->
+              <tr class="worker-row" role="row">
+                <td class="worker-name" role="cell"><strong>{node.name}</strong></td>
+                <td class="worker-host" role="cell"><span class="mobile-label">{t('Physical host')} </span>{node.host === 'auto' ? t('Automatic placement') : node.host}</td>
+                <td class="worker-release" role="cell"><span class="mobile-label">{t('Worker release')} </span>{releases[node.worker_release_id]?.kubernetes ?? node.worker_release_id}</td>
+                <td class="worker-size" role="cell">{node.vcpus} vCPU · {node.memory_mib / 1024} GiB<small>{t('Root disk')} {node.root_disk_gib} GiB · {t('Data disk')} {node.data_disk_gib} GiB</small></td>
+                <td class="worker-status" role="cell">
+                  <span class="pill status-pill" class:green={status === 'Ready'} class:failed={status === 'Failed' || status === 'Deletion failed'}>{t(status)}</span>
+                  {#if node.deletion_error || node.error || node.worker_node_error}
+                    <small class="job-error">{t(node.deletion_error ?? node.error ?? node.worker_node_error)}</small>
+                  {/if}
+                </td>
+                <td class="worker-actions" role="cell">
+                  {#if node.result?.id && !node.deletion_state}
+                    <button type="button" class="secondary" aria-expanded={monitoredNode === node.id}
+                      onclick={() => { monitoredNode = monitoredNode === node.id ? null : node.id; }}>{t('Instance metrics')}</button>
+                  {/if}
+                </td>
+              </tr>
+              {#if monitoredNode === node.id && !node.deletion_state}
+                <!-- svelte-ignore a11y_no_redundant_roles -->
+                <tr class="worker-metrics" role="row"><td role="cell" colspan="6"><InstanceMetrics id={node.id} {api} {t} /></td></tr>
+              {/if}
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {:else}
+      <div class="empty-list">
+        <p>{t('No worker instances yet.')}</p>
+        {#if !cluster?.configured}
+          <p>{t('Connect a Kubernetes cluster to manage worker groups.')}</p>
+        {:else if !configured}
+          <p>{t('Worker joining is not configured.')}</p>
+        {:else if !Object.keys(releases).length}
+          <p>{t('No Kubernetes worker releases published.')}</p>
+        {:else if !availableReleases.length}
+          <p>{t('No compatible worker templates are available.')}</p>
+        {/if}
+      </div>
+    {/if}
+  </section>
+{/if}
+
+<style>
+  .group-title { margin-bottom: .7rem; }
+  .group-entry { display: grid; align-items: center; text-align: left; grid-template-columns: 1.2fr 1fr 1fr auto auto; gap: 1rem; padding: 1.2rem; width: 100%; border: 0; border-radius: 0; border-bottom: 1px solid var(--line); white-space: normal; font-weight: 500; }
+  .group-entry:hover { background: #f5fbf7; }
+  .group-entry strong { color: var(--accent); font-size: 1rem; overflow-wrap: anywhere; }
+  @media(max-width: 850px) {
+    .group-entry { grid-template-columns: 1fr auto; gap: .6rem; }
+    .group-entry span:last-child { display: none; }
+  }
+  h1:focus { outline: none; }
+  .worker-overview {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    margin: 0 0 1rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: #fff;
+  }
+  .worker-overview div { padding: .85rem 1rem; }
+  .worker-overview dt { font-size: .78rem; color: var(--muted); }
+  .worker-overview dd { margin: .2rem 0 0; font-size: 1rem; font-weight: 700; }
+  .worker-update { padding: .75rem 1rem; }
+  .worker-update small { display: block; }
+  .worker-count { max-width: 11rem; }
+  .worker-name { min-width: 10rem; overflow-wrap: anywhere; }
+  .mobile-label { display: none; }
+
+  @media (max-width: 800px) {
+    .worker-table, .worker-table tbody, .worker-metrics, .worker-metrics td { display: block; }
+    .worker-table thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    .worker-row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: .45rem .65rem;
+      padding: .85rem 1rem;
+      border-bottom: 1px solid var(--line);
+    }
+    .worker-row:last-child { border-bottom: 0; }
+    .worker-row td { min-width: 0; padding: 0; border: 0; }
+    .worker-name, .worker-size, .worker-actions { grid-column: 1 / -1; }
+    .worker-host { grid-column: 1; }
+    .worker-release { grid-column: 2; }
+    .worker-status { grid-column: 1 / -1; grid-row: 2; }
+    .worker-actions:empty { display: none; }
+    .mobile-label { display: block; color: var(--muted); font-size: .75rem; }
+  }
+</style>

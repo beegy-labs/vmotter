@@ -1,3 +1,7 @@
+mod traffic;
+
+pub use traffic::{Traffic, TrafficWindow};
+
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,12 +29,47 @@ pub struct Policy {
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpLoadBalancer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validity: Option<RouteValidity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<uuid::Uuid>,
     pub hostname: String,
     pub targets: Vec<SocketAddrV4>,
     #[serde(default = "enabled")]
     pub public: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_hostname: Option<String>,
+}
+
+pub const GATEWAY_ROUTE_MAX_VALIDITY_SECONDS: u64 = 65;
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteValidity {
+    pub from: u64,
+    pub until: u64,
+}
+
+impl RouteValidity {
+    fn valid(&self) -> bool {
+        self.until
+            .checked_sub(self.from)
+            .is_some_and(|seconds| (1..=GATEWAY_ROUTE_MAX_VALIDITY_SECONDS).contains(&seconds))
+    }
+
+    fn nginx_guard(&self, index: usize, output: &mut String) -> String {
+        // Nginx evaluates $msec on each request, so the check also works
+        // when the agent has stopped. Only whole seconds in the authenticated
+        // policy's interval are accepted. The upper boundary is exclusive.
+        let seconds = (self.from..self.until)
+            .map(|second| second.to_string())
+            .collect::<Vec<_>>()
+            .join("|");
+        output.push_str(&format!(
+            "  map $msec $vmotter_route_valid_{index} {{ default 0; ~^({seconds})[.][0-9][0-9][0-9]$ 1; }}\n"
+        ));
+        format!("if ($vmotter_route_valid_{index} = 0) {{ return 503; }} ")
+    }
 }
 
 fn enabled() -> bool {
@@ -63,8 +102,17 @@ pub struct Config {
     public_interface: String,
     guest_interface: String,
     public_addresses: BTreeSet<Ipv4Addr>,
+    kubernetes: Option<KubernetesProxy>,
+    ssh_ports: Option<[u16; 2]>,
     hostname_suffix: String,
     nginx_config: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KubernetesProxy {
+    listen: SocketAddrV4,
+    upstream: String,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +125,8 @@ struct PrivateListener {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_offer: Option<Uuid>,
     pub generation: i64,
     pub policy: Policy,
 }
@@ -84,10 +134,16 @@ pub struct Snapshot {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_offer: Option<Uuid>,
     pub generation: i64,
     pub applied: bool,
     pub http_routes: usize,
     pub tcp_routes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic: Option<Traffic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_window: Option<TrafficWindow>,
 }
 
 pub fn valid_hostname(hostname: &str) -> bool {
@@ -133,6 +189,12 @@ impl Config {
             self.guest_subnet.is_private() && (16..=30).contains(&self.guest_prefix),
             "use a private IPv4 guest subnet between /16 and /30"
         );
+        if let Some(proxy) = &self.kubernetes {
+            ensure!(
+                proxy.listen.port() > 1023 && valid_hostname(&proxy.upstream),
+                "invalid Kubernetes proxy"
+            );
+        }
         if let Some(listener) = &self.private_listener {
             ensure!(
                 (listener.listen.ip().is_loopback() || self.allows_guest(listener.listen))
@@ -198,6 +260,7 @@ impl Policy {
             let mut sockets = BTreeSet::new();
             ensure!(
                 config.allows_hostname(&pool.hostname)
+                    && pool.validity.as_ref().is_none_or(RouteValidity::valid)
                     && hostnames.insert(&pool.hostname)
                     && (pool.public || pool.private_hostname.is_some())
                     && pool.private_hostname.as_ref().is_none_or(|hostname| {
@@ -221,6 +284,9 @@ impl Policy {
             ensure!(
                 tcp.public.port() != 0
                     && config.public_addresses.contains(tcp.public.ip())
+                    && config.ssh_ports.is_none_or(|[start, end]| {
+                        tcp.target.port() == 22 && (start..=end).contains(&tcp.public.port())
+                    })
                     && bindings.insert(tcp.public)
                     && config.allows_guest(tcp.target),
                 "invalid or duplicate TCP route for {}",
@@ -232,7 +298,7 @@ impl Policy {
 
     fn nginx(&self, config: &Config) -> String {
         let mut result = format!(
-            "user www-data;\npid /run/vmotter-edge-nginx.pid;\nevents {{ worker_connections 256; }}\nhttp {{\n  server {{ listen {} default_server; return 404; }}\n",
+            "user www-data;\npid /run/vmotter-edge-nginx.pid;\nevents {{ worker_connections 256; }}\nhttp {{\n  log_format vmotter_traffic '$server_name $request_length $bytes_sent $status';\n  server {{ listen {} default_server; return 404; }}\n",
             config.listen
         );
         if let Some(listener) = &config.private_listener {
@@ -248,6 +314,17 @@ impl Policy {
             ));
         }
         for (index, pool) in self.load_balancers.iter().enumerate() {
+            let upstream_protocol = if pool.validity.is_some() {
+                "proxy_http_version 1.1; "
+            } else {
+                ""
+            };
+            let guard = pool
+                .validity
+                .as_ref()
+                .filter(|_| !pool.targets.is_empty())
+                .map(|validity| validity.nginx_guard(index, &mut result))
+                .unwrap_or_default();
             let upstream = format!("vmotter_pool_{index}");
             if !pool.targets.is_empty() {
                 result.push_str(&format!(
@@ -260,6 +337,15 @@ impl Policy {
                 }
                 result.push_str("  }\n");
             }
+            let log_format = if let Some(id) = pool.resource_id {
+                let name = format!("vmotter_traffic_{index}");
+                result.push_str(&format!(
+                    "  log_format {name} '$server_name $request_length $bytes_sent $status {id}';\n"
+                ));
+                name
+            } else {
+                "vmotter_traffic".to_owned()
+            };
             let private = config
                 .private_listener
                 .as_ref()
@@ -277,18 +363,32 @@ impl Policy {
                 } else {
                     String::new()
                 };
+                let log = format!(
+                    "access_log syslog:server=unix:/dev/log,tag={},severity=info,nohostname {log_format};",
+                    traffic::JOURNAL_TAG
+                );
                 if pool.targets.is_empty() {
                     result.push_str(&format!(
-                        "  server {{ listen {listen}; server_name {hostname}; return 503; }}\n"
+                        "  server {{ listen {listen}; server_name {hostname}; {log} return 503; }}\n"
                     ));
                 } else {
                     result.push_str(&format!(
-                        "  server {{ listen {listen}; server_name {hostname}; location / {{ {access}proxy_set_header Host $host; proxy_connect_timeout 2s; proxy_next_upstream error timeout http_502 http_503 http_504; proxy_pass http://{upstream}; }} }}\n"
+                        "  server {{ listen {listen}; server_name {hostname}; {log} {guard}location / {{ {access}{upstream_protocol}proxy_set_header Host $host; proxy_connect_timeout 2s; proxy_next_upstream error timeout http_502 http_503 http_504; proxy_pass http://{upstream}; }} }}\n"
                     ));
                 }
             }
         }
         result.push_str("}\n");
+        if let Some(proxy) = &config.kubernetes {
+            result.insert_str(
+                0,
+                "load_module /usr/lib/nginx/modules/ngx_stream_module.so;\n",
+            );
+            result.push_str(&format!(
+                "stream {{ server {{ listen {}; proxy_connect_timeout 6s; proxy_timeout 1h; proxy_pass {}:6443; }} }}\n",
+                proxy.listen, proxy.upstream
+            ));
+        }
         result
     }
 
@@ -423,6 +523,8 @@ fn controller_request(
 ) -> Result<Vec<u8>> {
     // Send credentials through curl's stdin, keeping them out of the process arguments.
     let mut input = format!("header = \"Authorization: Bearer {token}\"\n");
+    input.push_str("header = \"X-VMOtter-Traffic-Windows: 1\"\n");
+    input.push_str("header = \"X-VMOtter-Gateway-Validity: 1\"\n");
     if let Some(status) = status {
         input.push_str("header = \"Content-Type: application/json\"\n");
         let json = serde_json::to_string(status)?;
@@ -461,10 +563,38 @@ pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
     let policy = snapshot.policy;
     let outcome = apply(&config, &policy);
     let status = Status {
+        gateway_offer: snapshot.gateway_offer,
         generation: snapshot.generation,
         applied: outcome.is_ok(),
         http_routes: policy.http.len() + policy.load_balancers.len(),
         tcp_routes: policy.tcp.len(),
+        traffic_window: if outcome.is_ok()
+            && policy
+                .load_balancers
+                .iter()
+                .any(|pool| pool.resource_id.is_some())
+        {
+            match traffic::collect_window(&config, &policy) {
+                Ok(window) => Some(window),
+                Err(error) => {
+                    eprintln!("VMOtter edge metric window: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        },
+        traffic: if outcome.is_ok() && !policy.load_balancers.is_empty() {
+            match traffic::collect(&config, &policy) {
+                Ok(traffic) => Some(traffic),
+                Err(error) => {
+                    eprintln!("VMOtter edge metrics: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        },
     };
     let reported = controller_request(&config, token, "/edge/status", Some(&status));
     outcome?;
@@ -481,6 +611,8 @@ mod tests {
             controller: "https://console.example.net".into(),
             listen: "127.0.0.1:8087".parse().unwrap(),
             private_listener: None,
+            kubernetes: None,
+            ssh_ports: None,
             guest_subnet: "10.72.0.0".parse().unwrap(),
             guest_prefix: 24,
             public_interface: "eth0".into(),
@@ -489,6 +621,60 @@ mod tests {
             hostname_suffix: "example.net".into(),
             nginx_config: "/etc/vmotter/nginx.conf".into(),
         }
+    }
+
+    #[test]
+    fn gateway_validity_is_exclusive_and_leaves_manual_routes_unguarded() {
+        let config = config();
+        let policy = Policy {
+            http: vec![HttpRoute {
+                hostname: "manual.example.net".into(),
+                target: "10.72.0.14:8080".parse().unwrap(),
+            }],
+            load_balancers: vec![HttpLoadBalancer {
+                validity: Some(RouteValidity {
+                    from: 100,
+                    until: 103,
+                }),
+                resource_id: None,
+                hostname: "gateway.example.net".into(),
+                targets: vec!["10.72.0.15:8080".parse().unwrap()],
+                public: true,
+                private_hostname: None,
+            }],
+            ..Policy::default()
+        };
+        policy.validate(&config).unwrap();
+        let rendered = policy.nginx(&config);
+        assert!(rendered.contains("~^(100|101|102)[.][0-9][0-9][0-9]$ 1"));
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.contains("gateway.example.net")
+                    && line.contains("proxy_http_version 1.1;")
+                    && line.contains("if ($vmotter_route_valid_0 = 0) { return 503; }"))
+        );
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.contains("manual.example.net")
+                    && !line.contains("proxy_http_version")
+                    && !line.contains("$vmotter_route_valid_0"))
+        );
+        assert!(
+            !RouteValidity {
+                from: 103,
+                until: 100
+            }
+            .valid()
+        );
+        assert!(
+            !RouteValidity {
+                from: 100,
+                until: 166
+            }
+            .valid()
+        );
     }
 
     #[test]
@@ -532,6 +718,8 @@ mod tests {
         let mut policy = Policy {
             load_balancers: vec![
                 HttpLoadBalancer {
+                    validity: None,
+                    resource_id: None,
                     hostname: "lb-web.example.net".into(),
                     public: true,
                     private_hostname: None,
@@ -541,6 +729,8 @@ mod tests {
                     ],
                 },
                 HttpLoadBalancer {
+                    validity: None,
+                    resource_id: None,
                     hostname: "lb-empty.example.net".into(),
                     public: true,
                     private_hostname: None,
@@ -554,7 +744,7 @@ mod tests {
         assert!(nginx.contains("server 10.72.0.14:8080 max_fails=1"));
         assert!(nginx.contains("server 10.72.0.15:8081 max_fails=1"));
         assert!(nginx.contains("proxy_pass http://vmotter_pool_0;"));
-        assert!(nginx.contains("server_name lb-empty.example.net; return 503;"));
+        assert!(nginx.contains("server_name lb-empty.example.net; access_log syslog:"));
         policy.load_balancers[0].targets[1] = "10.73.0.15:8081".parse().unwrap();
         assert!(policy.validate(&config).is_err());
     }
@@ -568,6 +758,8 @@ mod tests {
         });
         let mut policy = Policy {
             load_balancers: vec![HttpLoadBalancer {
+                validity: None,
+                resource_id: None,
                 hostname: "lb-web.example.net".into(),
                 private_hostname: Some("lb-web.private.example.net".into()),
                 public: false,

@@ -1,0 +1,77 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vmotter-edge-gateway-reader
+  namespace: vmotter-gateway
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gateways]
+    resourceNames: [project-default]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [cilium-gateway-project-default]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vmotter-edge-gateway-reader
+  namespace: vmotter-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vmotter-edge-gateway-reader
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: vmotter-edge-gateway-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vmotter-edge-route-reader
+  namespace: vmotter-project-default
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [httproutes]
+    verbs: [list]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vmotter-edge-route-reader
+  namespace: vmotter-project-default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vmotter-edge-route-reader
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: vmotter-edge-gateway-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vmotter-edge-node-reader
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vmotter-edge-node-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vmotter-edge-node-reader
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: vmotter-edge-gateway-reader

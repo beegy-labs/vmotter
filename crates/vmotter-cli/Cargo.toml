@@ -9,6 +9,7 @@ description = "A small VM management tool for existing KVM hosts"
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
 serde_json.workspace = true
+sha2 = "0.10"
 uuid.workspace = true
 vmotter-control = { path = "../vmotter-control" }
 vmotter-worker = { path = "../vmotter-worker" }

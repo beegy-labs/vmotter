@@ -1,0 +1,46 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vmotter-gateway
+---
+apiVersion: cilium.io/v2alpha1
+kind: CiliumGatewayClassConfig
+metadata:
+  name: private-nodeport
+  namespace: vmotter-gateway
+spec:
+  service:
+    type: NodePort
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: vmotter-private-nodeport
+spec:
+  controllerName: io.cilium/gateway-controller
+  parametersRef:
+    group: cilium.io
+    kind: CiliumGatewayClassConfig
+    name: private-nodeport
+    namespace: vmotter-gateway
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: project-default
+  namespace: vmotter-gateway
+spec:
+  gatewayClassName: vmotter-private-nodeport
+  listeners:
+    - name: web
+      protocol: HTTP
+      port: 80
+      hostname: "*.apps.example.net"
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: vmotter-project-default
+        kinds:
+          - kind: HTTPRoute

@@ -1,3 +1,4 @@
+use crate::gateway_publication::Publication;
 use crate::{dns, edge, jobs};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chacha20poly1305::{
@@ -202,8 +203,10 @@ impl Integration {
             && original.zone.id != zone.id
         {
             let token = self.decrypt(original)?;
-            for record in managed_records(&token, &original.zone, original.owner)? {
-                delete(&token, &original.zone, &record)?;
+            for resource_marker in [marker(original.owner), gateway_marker(original.owner)] {
+                for record in records_with_marker(&token, &original.zone, &resource_marker)? {
+                    delete(&token, &original.zone, &record)?;
+                }
             }
         }
 
@@ -234,12 +237,16 @@ impl Integration {
         String::from_utf8(plaintext).context("invalid stored Cloudflare credential")
     }
 
-    pub(crate) fn sync(&self, dns_config: Option<&dns::DnsConfig>) -> Result<()> {
+    pub(crate) fn sync(
+        &self,
+        dns_config: Option<&dns::DnsConfig>,
+        gateway: Option<(Uuid, &Publication)>,
+    ) -> Result<()> {
         let _guard = self
             .operation
             .lock()
             .expect("Cloudflare reconciliation lock");
-        match self.reconcile(dns_config) {
+        match self.reconcile(dns_config, gateway) {
             Ok(status) => {
                 *self.status.lock().expect("Cloudflare sync status") = status;
                 Ok(())
@@ -254,7 +261,11 @@ impl Integration {
         }
     }
 
-    fn reconcile(&self, dns_config: Option<&dns::DnsConfig>) -> Result<SyncStatus> {
+    fn reconcile(
+        &self,
+        dns_config: Option<&dns::DnsConfig>,
+        gateway: Option<(Uuid, &Publication)>,
+    ) -> Result<SyncStatus> {
         let Some(profile) = profile()? else {
             return Ok(SyncStatus::default());
         };
@@ -318,6 +329,45 @@ impl Integration {
                 }
             }
         }
+        if let Some((tunnel_id, publication)) = gateway {
+            let (generation, _) = edge::policy()?;
+            if let Some(hosts) = publication.confirmed(generation) {
+                let resource_marker = gateway_marker(profile.owner);
+                let (desired, rejected) = gateway_dns_records(&profile.zone.name, tunnel_id, hosts);
+                if rejected {
+                    active.problem =
+                        Some("Gateway hostnames need first-level names in the selected TLS zone.");
+                }
+                for record in records_with_marker(&token, &profile.zone, &resource_marker)? {
+                    if !desired.contains_key(&record.name) {
+                        delete(&token, &profile.zone, &record)?;
+                    }
+                }
+                for (name, wanted) in desired {
+                    match ensure_record_with_marker(
+                        &token,
+                        &profile,
+                        &name,
+                        &wanted,
+                        &resource_marker,
+                    ) {
+                        Ok(true) => {
+                            active.linked.insert(name);
+                        }
+                        Ok(false) => active.problem = Some("A DNS name is already in use."),
+                        Err(error) => {
+                            eprintln!(
+                                "VMOtter could not sync Gateway DNS record {name}: {error:#}"
+                            );
+                            active.problem = Some("Cloudflare Gateway DNS sync failed.");
+                        }
+                    }
+                }
+            } else {
+                active.problem =
+                    Some("Waiting for a current Gateway policy confirmation from Edge.");
+            }
+        }
         Ok(active)
     }
 }
@@ -347,6 +397,40 @@ fn marker(owner: Uuid) -> String {
     format!("VMOtter managed DNS {owner}")
 }
 
+fn gateway_marker(owner: Uuid) -> String {
+    format!("VMOtter managed Gateway DNS {owner}")
+}
+
+fn gateway_dns_records(
+    zone: &str,
+    tunnel_id: Uuid,
+    hosts: BTreeSet<String>,
+) -> (BTreeMap<String, DesiredRecord>, bool) {
+    let suffix = format!(".{zone}");
+    let mut rejected = false;
+    let records = hosts
+        .into_iter()
+        .filter_map(|host| {
+            if !host
+                .strip_suffix(&suffix)
+                .is_some_and(|label| !label.contains('.') && vmotter_edge::valid_hostname(label))
+            {
+                rejected = true;
+                return None;
+            }
+            Some((
+                host,
+                DesiredRecord {
+                    kind: "CNAME",
+                    content: format!("{tunnel_id}.cfargotunnel.com"),
+                    proxied: true,
+                },
+            ))
+        })
+        .collect();
+    (records, rejected)
+}
+
 fn zones(token: &str) -> Result<Vec<Zone>> {
     let mut zones = list::<Zone>(token, "/zones", &[("status", "active")])?;
     zones.retain(|zone| {
@@ -365,11 +449,14 @@ fn records(token: &str, zone: &Zone, filters: &[(&str, &str)]) -> Result<Vec<Rec
 }
 
 fn managed_records(token: &str, zone: &Zone, owner: Uuid) -> Result<Vec<Record>> {
-    let marker = marker(owner);
-    let mut records = records(token, zone, &[("comment.exact", &marker)])?;
+    records_with_marker(token, zone, &marker(owner))
+}
+
+fn records_with_marker(token: &str, zone: &Zone, marker: &str) -> Result<Vec<Record>> {
+    let mut records = records(token, zone, &[("comment.exact", marker)])?;
     records.retain(|record| {
         matches!(record.kind.as_str(), "A" | "AAAA" | "CNAME")
-            && record.comment.as_deref() == Some(&marker)
+            && record.comment.as_deref() == Some(marker)
     });
     Ok(records)
 }
@@ -380,12 +467,21 @@ fn ensure_record(
     name: &str,
     desired: &DesiredRecord,
 ) -> Result<bool> {
-    let marker = marker(profile.owner);
+    ensure_record_with_marker(token, profile, name, desired, &marker(profile.owner))
+}
+
+fn ensure_record_with_marker(
+    token: &str,
+    profile: &Profile,
+    name: &str,
+    desired: &DesiredRecord,
+    marker: &str,
+) -> Result<bool> {
     let at_name = records(token, &profile.zone, &[("name.exact", name)])?;
     let mut ours = None;
     for record in &at_name {
         if record.kind == desired.kind
-            && record.comment.as_deref() == Some(&marker)
+            && record.comment.as_deref() == Some(marker)
             && ours.is_none()
         {
             ours = Some(record);
@@ -521,4 +617,31 @@ fn request<T: DeserializeOwned>(
         .map_err(|_| anyhow!("Cloudflare returned an invalid response"))?;
     ensure!(response.success, "Cloudflare refused the DNS operation");
     Ok(response)
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+
+    #[test]
+    fn publishes_only_first_level_names_in_the_selected_zone() {
+        let id = Uuid::new_v4();
+        let hosts = [
+            "web.example.net",
+            "web.apps.example.net",
+            "example.net",
+            "web.other.net",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+        let (records, rejected) = gateway_dns_records("example.net", id, hosts);
+        assert!(rejected);
+        assert_eq!(records.len(), 1);
+        let record = &records["web.example.net"];
+        assert_eq!(record.kind, "CNAME");
+        assert_eq!(record.content, format!("{id}.cfargotunnel.com"));
+        assert!(record.proxied);
+        assert_ne!(marker(id), gateway_marker(id));
+    }
 }

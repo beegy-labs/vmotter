@@ -1,0 +1,14 @@
+---
+monitoring_clickhouse_version: '26.8.59.11'
+monitoring_collector_url: https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.167.0/otelcol-contrib_0.167.0_linux_amd64.tar.gz
+monitoring_collector_sha256: d18d46290e760f6bdd3bed1a5d867e3431609532f429976d70082f37418872b8
+monitoring_db_password: "{{ lookup('ansible.builtin.file', '/etc/vmotter/monitoring/db-password') | trim }}"
+monitoring_db_cert_file: /etc/vmotter/monitoring/tls/db.crt
+monitoring_db_key_file: /etc/vmotter/monitoring/tls/db.key
+monitoring_db_ca_file: /etc/vmotter/monitoring/tls/db-ca.crt
+monitoring_otlp_cert_file: /etc/vmotter/monitoring/tls/otlp.crt
+monitoring_otlp_key_file: /etc/vmotter/monitoring/tls/otlp.key
+monitoring_otlp_ca_file: /etc/vmotter/monitoring/tls/client-ca.crt
+monitoring_otlp_server_ca_file: /etc/vmotter/monitoring/tls/otlp-ca.crt
+monitoring_otlp_probe_cert_file: /etc/vmotter/monitoring/tls/probe.crt
+monitoring_otlp_probe_key_file: /etc/vmotter/monitoring/tls/probe.key

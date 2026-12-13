@@ -74,7 +74,7 @@ pub(crate) fn settings(enabled: bool) -> Result<Settings> {
     let pending_instances = db
         .query_one(
             "SELECT count(*) FROM vmotter.jobs j CROSS JOIN vmotter.ssh_device_key_state s
-         WHERE s.id AND j.status = 'succeeded' AND j.deletion_state IS NULL
+         WHERE s.id AND j.monitoring_slot IS NULL AND j.status = 'succeeded' AND j.deletion_state IS NULL
            AND j.result ? 'ssh_host_key' AND j.ssh_device_keys_generation < s.generation",
             &[],
         )?
@@ -155,7 +155,7 @@ pub(crate) fn pending(generation: i64) -> Result<Vec<Pending>> {
         .query(
             "SELECT id, (result->>'id')::uuid, result->>'ssh_host_key'
          FROM vmotter.jobs
-         WHERE status = 'succeeded' AND deletion_state IS NULL AND result ? 'ssh_host_key'
+         WHERE monitoring_slot IS NULL AND status = 'succeeded' AND deletion_state IS NULL AND result ? 'ssh_host_key'
            AND ssh_device_keys_generation < $1
          ORDER BY ssh_device_keys_attempted_at NULLS FIRST, created_at, id LIMIT 8",
             &[&generation],

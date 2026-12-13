@@ -1,0 +1,349 @@
+use crate::{
+    jobs::{self, LaunchOptions},
+    worker_releases::{self, Catalog},
+};
+use anyhow::{Context, Result, ensure};
+use postgres::{Row, Transaction};
+use serde::Serialize;
+use uuid::Uuid;
+use vmotter_worker::VmSize;
+
+#[derive(Serialize)]
+pub(crate) struct Rollout {
+    id: Uuid,
+    group_id: String,
+    target_release: String,
+    releases: Vec<String>,
+    stage: i32,
+    completed: bool,
+    message: Option<String>,
+}
+
+impl From<Row> for Rollout {
+    fn from(row: Row) -> Self {
+        Self {
+            id: row.get("id"),
+            group_id: row.get("group_id"),
+            target_release: row.get("target_release"),
+            releases: row.get("releases"),
+            stage: row.get("stage"),
+            completed: row.get("completed"),
+            message: row.get("message"),
+        }
+    }
+}
+
+pub(crate) fn previous_host(
+    db: &mut postgres::Client,
+    replacement: Uuid,
+) -> Result<Option<String>> {
+    Ok(db
+        .query_opt(
+            "SELECT old.host FROM vmotter.worker_replacements step
+         JOIN vmotter.jobs old ON old.id = step.old_job WHERE step.new_job = $1",
+            &[&replacement],
+        )?
+        .map(|row| row.get(0)))
+}
+
+pub(crate) fn latest(name: &str) -> Result<Option<Rollout>> {
+    Ok(jobs::connect()?
+        .query_opt(
+            "SELECT * FROM vmotter.worker_rollouts WHERE group_id=$1 ORDER BY created_at DESC, id DESC LIMIT 1",
+            &[&name],
+        )?
+        .map(Rollout::from))
+}
+
+pub(crate) fn wait_for_finalized_control_plane() -> Result<()> {
+    jobs::connect()?.execute(
+        "UPDATE vmotter.worker_rollouts SET message = 'Waiting for the kubeadm control plane upgrade to finish' WHERE NOT completed",
+        &[],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn active(tx: &mut Transaction<'_>) -> Result<Option<Rollout>> {
+    Ok(tx
+        .query_opt(
+            "SELECT * FROM vmotter.worker_rollouts WHERE NOT completed",
+            &[],
+        )?
+        .map(Rollout::from))
+}
+
+pub(crate) fn start(catalog: &Catalog, target: &str, name: &str) -> Result<Rollout> {
+    let mut db = jobs::connect()?;
+    let mut tx = db.transaction()?;
+    tx.query_one("SELECT pg_advisory_xact_lock(197011, 5)", &[])?;
+    let group = tx
+        .query_opt(
+            "SELECT release_id, desired_count FROM vmotter.worker_group
+         WHERE id=$1 AND template_id IS NOT NULL FOR UPDATE",
+            &[&name],
+        )?
+        .context("configure the worker group and VM template first")?;
+    if let Some(existing) = active(&mut tx)? {
+        ensure!(
+            existing.group_id == name && existing.target_release == target,
+            "another worker update is already active"
+        );
+        return Ok(existing);
+    }
+    let source: String = group.get(0);
+    let desired: i32 = group.get(1);
+    ensure!(desired > 0, "the worker group is empty");
+    let row = tx.query_one(
+        "SELECT count(*), coalesce(bool_and(status = 'succeeded' AND worker_node_ready
+         AND worker_node_uid IS NOT NULL AND worker_release_id = $1), false)
+         FROM vmotter.jobs WHERE worker_group_id=$2 AND deletion_state IS NULL",
+        &[&source, &name],
+    )?;
+    ensure!(
+        row.get::<_, i64>(0) == i64::from(desired) && row.get::<_, bool>(1),
+        "all existing workers must be ready before an update"
+    );
+    let stages = worker_releases::rollout_stages(catalog, &source, target)?;
+    ensure!(
+        !stages.is_empty(),
+        "the worker group already uses that release"
+    );
+    let run = tx.query_one(
+        "INSERT INTO vmotter.worker_rollouts (id, target_release, releases, group_id, message)
+         VALUES ($1, $2, $3, $4, 'Waiting for compatible Kubernetes API') RETURNING *",
+        &[&Uuid::new_v4(), &target, &stages, &name],
+    )?;
+    tx.commit()?;
+    Ok(Rollout::from(run))
+}
+
+/// Plans at most one extra VM while the group row is locked.
+pub(crate) fn advance(catalog: &Catalog, server: &str) -> Result<()> {
+    let mut db = jobs::connect()?;
+    let mut tx = db.transaction()?;
+    let Some(group) = tx.query_opt(
+        "SELECT template_id, vcpus, memory_mib, root_disk_gib, data_disk_gib FROM vmotter.worker_group WHERE id = (SELECT group_id FROM vmotter.worker_rollouts WHERE NOT completed) FOR UPDATE",
+        &[],
+    )?
+    else {
+        return Ok(());
+    };
+    let Some(run) = active(&mut tx)? else {
+        return Ok(());
+    };
+    let release_id = run
+        .releases
+        .get(usize::try_from(run.stage)?)
+        .context("missing rollout stage release")?;
+    let release = catalog
+        .get(release_id)
+        .context("rollout release is unavailable")?;
+    let pending = tx.query_opt(
+        "SELECT old.deletion_state, old.deletion_error, new.worker_node_ready, new.error, new.worker_node_error, step.retirement_error
+         FROM vmotter.worker_replacements step
+         JOIN vmotter.jobs old ON old.id = step.old_job
+         JOIN vmotter.jobs new ON new.id = step.new_job
+         WHERE step.rollout_id = $1 AND NOT step.node_removed",
+        &[&run.id],
+    )?;
+    let message = if let Some(pending) = pending {
+        if let Some(error) = pending
+            .get::<_, Option<String>>(3)
+            .or_else(|| pending.get::<_, Option<String>>(4))
+            .or_else(|| pending.get::<_, Option<String>>(1))
+            .or_else(|| pending.get::<_, Option<String>>(5))
+        {
+            error
+        } else if pending.get::<_, Option<String>>(0).as_deref() == Some("deleted") {
+            "Waiting for previous Kubernetes Node removal".to_owned()
+        } else if pending.get::<_, Option<String>>(0).is_some() {
+            "Waiting for previous worker removal".to_owned()
+        } else if pending.get::<_, bool>(2) {
+            "Replacement is ready. Waiting to move workloads".to_owned()
+        } else {
+            "Waiting for replacement worker to join".to_owned()
+        }
+    } else {
+        let old = tx.query_opt(
+            "SELECT id FROM vmotter.jobs WHERE worker_group_id=$2
+             AND worker_release_id <> $1 AND deletion_state IS NULL ORDER BY created_at, id LIMIT 1",
+            &[release_id, &run.group_id],
+        )?;
+        if let Some(old) = old {
+            if !release.supports_server(server) {
+                format!(
+                    "Waiting for Kubernetes API compatible with {}",
+                    release.kubernetes
+                )
+            } else {
+                let template_id: Option<Uuid> = group.get(0);
+                let vcpus = group
+                    .get::<_, Option<i32>>(1)
+                    .context("missing pinned worker CPU")?
+                    .try_into()?;
+                let memory_mib = group
+                    .get::<_, Option<i32>>(2)
+                    .context("missing pinned worker RAM")?
+                    .try_into()?;
+                let request = Uuid::new_v4();
+                let job = jobs::queue_sized_in(
+                    &mut tx,
+                    request,
+                    None,
+                    &crate::worker_group::node_name(request),
+                    &release.image,
+                    VmSize {
+                        vcpus,
+                        memory_mib,
+                        root_disk_gib: group.get::<_, i32>(3).try_into()?,
+                        data_disk_gib: group.get::<_, i32>(4).try_into()?,
+                    },
+                    LaunchOptions {
+                        template_id,
+                        worker_release_id: Some(release_id.clone()),
+                        worker_group_id: Some(run.group_id.clone()),
+                        ..LaunchOptions::default()
+                    },
+                )?;
+                tx.execute(
+                    "INSERT INTO vmotter.worker_replacements (rollout_id, stage, old_job, new_job)
+                     VALUES ($1, $2, $3, $4)",
+                    &[&run.id, &run.stage, &old.get::<_, Uuid>(0), &job.id],
+                )?;
+                "Waiting for replacement VM provisioning".to_owned()
+            }
+        } else {
+            let completed = usize::try_from(run.stage)? + 1 == run.releases.len();
+            tx.execute(
+                "UPDATE vmotter.worker_group SET release_id = $1 WHERE id=$2",
+                &[release_id, &run.group_id],
+            )?;
+            tx.execute(
+                "UPDATE vmotter.worker_rollouts SET completed = $2,
+                 stage = CASE WHEN $2 THEN stage ELSE stage + 1 END, message = NULL WHERE id = $1",
+                &[&run.id, &completed],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+    };
+    tx.execute(
+        "UPDATE vmotter.worker_rollouts SET message = $2 WHERE id = $1",
+        &[&run.id, &message],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn pending_retirement(db: &mut postgres::Client) -> Result<Option<(jobs::Job, Uuid)>> {
+    Ok(db
+        .query_opt(
+            "SELECT old.*, new.id AS replacement_job FROM vmotter.worker_replacements step
+         JOIN vmotter.worker_rollouts run ON run.id = step.rollout_id
+         JOIN vmotter.jobs old ON old.id = step.old_job
+         JOIN vmotter.jobs new ON new.id = step.new_job
+         WHERE NOT run.completed AND NOT step.node_removed
+           AND (old.deletion_state = 'deleted'
+                OR (old.deletion_state IS NULL AND new.worker_node_ready
+                    AND new.status = 'succeeded' AND new.deletion_state IS NULL))",
+            &[],
+        )?
+        .map(|row| {
+            let replacement = row.get("replacement_job");
+            (jobs::Job::from(row), replacement)
+        }))
+}
+
+pub(crate) fn queue_retirement(
+    db: &mut postgres::Client,
+    job: &jobs::Job,
+    old: Uuid,
+    new: Uuid,
+    verified: &[crate::edge::LoadBalancerHandoff],
+) -> Result<()> {
+    let mut tx = db.transaction()?;
+    crate::edge::apply_handoffs(&mut tx, old, new, verified)?;
+    // Preserve the verified routes if retirement is retried after the handoff.
+    if !verified.is_empty() {
+        let targets = serde_json::to_value(verified)?;
+        tx.execute(
+            "UPDATE vmotter.worker_replacements SET verified_handoffs = $2
+             WHERE old_job = $1 AND NOT node_removed",
+            &[&job.id, &targets],
+        )?;
+    }
+    let generation = crate::edge::retire_instance(&mut tx, old)?;
+    let changed = tx.execute(
+        "UPDATE vmotter.jobs SET deletion_state = 'queued', deletion_error = NULL, deletion_edge_generation = $2
+         WHERE id = $1 AND worker_release_id IS NOT NULL AND deletion_state IS NULL",
+        &[&job.id, &generation],
+    )?;
+    ensure!(
+        changed == 1,
+        "previous worker state changed before retirement"
+    );
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn replacement_for_removal(
+    old: Uuid,
+) -> Result<(jobs::Job, Vec<crate::edge::LoadBalancerHandoff>)> {
+    let row = jobs::connect()?.query_one(
+        "SELECT new.*, step.verified_handoffs FROM vmotter.worker_replacements step
+         JOIN vmotter.worker_rollouts run ON run.id = step.rollout_id
+         JOIN vmotter.jobs new ON new.id = step.new_job
+         WHERE step.old_job = $1 AND NOT step.node_removed AND NOT run.completed
+           AND new.status = 'succeeded' AND new.deletion_state IS NULL",
+        &[&old],
+    )?;
+    let handoffs: serde_json::Value = row.get("verified_handoffs");
+    Ok((jobs::Job::from(row), serde_json::from_value(handoffs)?))
+}
+
+pub(crate) fn record_retirement(
+    db: &mut postgres::Client,
+    id: Uuid,
+    removed: bool,
+    error: Option<&str>,
+) -> Result<()> {
+    db.execute(
+        "UPDATE vmotter.worker_replacements SET node_removed = $2, retirement_error = $3
+         WHERE old_job = $1 AND NOT node_removed",
+        &[&id, &removed, &error],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn resume(id: Uuid) -> Result<bool> {
+    let mut db = jobs::connect()?;
+    let mut tx = db.transaction()?;
+    let run = tx.query_opt(
+        "SELECT id FROM vmotter.worker_rollouts WHERE id = $1 AND NOT completed FOR UPDATE",
+        &[&id],
+    )?;
+    if run.is_none() {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE vmotter.jobs SET status = 'queued', error = NULL
+         WHERE status = 'failed' AND deletion_state IS NULL AND id IN (
+            SELECT new_job FROM vmotter.worker_replacements WHERE rollout_id = $1 AND NOT node_removed
+         )",
+        &[&id],
+    )?;
+    tx.execute(
+        "UPDATE vmotter.jobs SET deletion_state = NULL, deletion_error = NULL
+         WHERE deletion_state = 'failed' AND id IN (
+            SELECT old_job FROM vmotter.worker_replacements WHERE rollout_id = $1 AND NOT node_removed
+         )",
+        &[&id],
+    )?;
+    tx.execute(
+        "UPDATE vmotter.worker_replacements SET retirement_error = NULL
+         WHERE rollout_id = $1 AND NOT node_removed",
+        &[&id],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}

@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { instanceHistoryPoints, instancePlotGap, splitHistory, trafficHistoryPoints, trafficPlotGap } from './history-series.js';
+
+test('VM history distinguishes idle, resets, duplicate timestamps, and missing samples', () => {
+  const sample = (time, bytes) => ({ sampled_at_ms: time, network_rx_bytes: bytes });
+  const points = instanceHistoryPoints([
+    sample(90_000, 1200), sample(0, 1000), sample(30_000, 1000),
+    sample(30_000, 99_000), sample(60_000, 300), sample(180_000, 1500),
+    sample(210_000, null), sample(240_000, 3600)
+  ], 'network_rx_bytes');
+  assert.deepEqual(points.map(({ value }) => value), [null, 0, null, 30, null, null, null]);
+  assert.deepEqual(splitHistory(points, instancePlotGap).map((segment) => segment.length), [1, 1]);
+});
+
+test('CPU history normalizes by VM capacity and starts again after a vCPU change', () => {
+  const rows = [
+    { sampled_at_ms: 0, cpu_time_ns: 10e9, vcpus: 2 },
+    { sampled_at_ms: 30_000, cpu_time_ns: 40e9, vcpus: 2 },
+    { sampled_at_ms: 60_000, cpu_time_ns: 70e9, vcpus: 4 },
+    { sampled_at_ms: 90_000, cpu_time_ns: 100e9, vcpus: 4 }
+  ];
+  assert.deepEqual(instanceHistoryPoints(rows, 'cpu').map(({ value }) => value), [null, 50, null, 25]);
+});
+
+test('LB history keeps hostnames separate and skips missing minute buckets', () => {
+  const rows = [
+    { hostname: 'public.example.net', window_start: 60, requests: 20, errors_5xx: 1 },
+    { hostname: 'private.example.net', window_start: 120, requests: 80, errors_5xx: 20 },
+    { hostname: 'public.example.net', window_start: 180, requests: 0, errors_5xx: 0 },
+    { hostname: 'public.example.net', window_start: 240, requests: 10, errors_5xx: 0 }
+  ];
+  const points = trafficHistoryPoints(rows, 'public.example.net', 'error_rate');
+  assert.deepEqual(points.map(({ value }) => value), [5, null, 0]);
+  assert.deepEqual(splitHistory(points, trafficPlotGap).map((segment) => segment.length), [1, 1]);
+  const requests = trafficHistoryPoints(rows, 'public.example.net', 'requests');
+  assert.deepEqual(splitHistory(requests, trafficPlotGap).map((segment) => segment.length), [1, 2]);
+});

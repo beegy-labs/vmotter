@@ -190,6 +190,199 @@ impl Access {
         Ok((session, command))
     }
 
+    pub(crate) async fn worker_node_ip(
+        &self,
+        target: &Target,
+        interface: &str,
+    ) -> Result<Ipv4Addr> {
+        let (_session, mut command) = self.guest_command(target, false).await?;
+        let output = timeout(
+            Duration::from_secs(12),
+            command
+                .args([
+                    "ip", "-j", "-4", "address", "show", "dev", interface, "scope", "global",
+                ])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        ensure!(
+            output.status.success(),
+            "could not read the worker network interface"
+        );
+        let links: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout)?;
+        let mut addresses = links
+            .iter()
+            .filter_map(|link| link["addr_info"].as_array())
+            .flatten()
+            .filter_map(|address| address["local"].as_str()?.parse::<Ipv4Addr>().ok());
+        let address = addresses
+            .next()
+            .context("worker network has no IPv4 address")?;
+        ensure!(
+            addresses.next().is_none(),
+            "worker network has multiple IPv4 addresses"
+        );
+        Ok(address)
+    }
+
+    pub(crate) async fn worker_tailnet_ip(&self, target: &Target) -> Result<Option<Ipv4Addr>> {
+        let (_session, mut command) = self.guest_command(target, false).await?;
+        let output = timeout(
+            Duration::from_secs(12),
+            command
+                .arg("command -v tailscale >/dev/null && { tailscale ip -4 2>/dev/null || true; }")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        ensure!(
+            output.status.success(),
+            "could not query the guest tailnet client"
+        );
+        let value = std::str::from_utf8(&output.stdout)?.trim();
+        if value.is_empty() {
+            return Ok(None);
+        }
+        let ip: Ipv4Addr = value
+            .parse()
+            .context("invalid guest tailnet IPv4 address")?;
+        ensure!(
+            Ipv4Addr::new(100, 64, 0, 0) <= ip && ip <= Ipv4Addr::new(100, 127, 255, 255),
+            "guest tailnet address is outside 100.64.0.0/10"
+        );
+        Ok(Some(ip))
+    }
+
+    pub(crate) async fn enroll_worker_tailnet(
+        &self,
+        target: &Target,
+        name: &str,
+        server: &str,
+        key: &str,
+    ) -> Result<()> {
+        ensure!(
+            vmotter_edge::valid_hostname(name) && !name.contains('.'),
+            "invalid tailnet worker name"
+        );
+        self.worker_bootstrap(
+            target,
+            r#"sudo -n flock -w 5 /run/vmotter-tailnet.lock /bin/sh -c '
+                set -eu
+                if tailscale ip -4 >/dev/null 2>&1; then exit 0; fi
+                IFS= read -r server
+                IFS= read -r name
+                umask 077
+                f=$(mktemp /run/vmotter-tailnet.XXXXXX)
+                trap "rm -f -- $f" EXIT
+                cat > "$f"
+                systemctl enable --now tailscaled.service
+                timeout 65s tailscale up --timeout=55s --login-server="$server" --hostname="$name" --auth-key="file:$f" --accept-dns=false --accept-routes=false
+            '"#,
+            format!("{server}\n{name}\n{key}\n").as_bytes(),
+            75,
+        )
+        .await
+        .context("enroll worker in the tailnet")
+    }
+
+    pub(crate) async fn join_worker(&self, target: &Target, config: &[u8]) -> Result<()> {
+        self.worker_bootstrap(
+            target,
+            r#"sudo -n flock -w 5 /run/vmotter-kubeadm.lock /bin/sh -c '
+                set -eu
+                if test -s /etc/kubernetes/kubelet.conf; then exit 0; fi
+                umask 077
+                f=$(mktemp /run/vmotter-join.XXXXXX)
+                trap "rm -f -- $f" EXIT
+                cat > "$f"
+                timeout 150s kubeadm join --config "$f"
+            '"#,
+            config,
+            170,
+        )
+        .await
+        .context("join worker to Kubernetes")
+    }
+
+    async fn worker_bootstrap(
+        &self,
+        target: &Target,
+        script: &str,
+        input: &[u8],
+        seconds: u64,
+    ) -> Result<()> {
+        let (_session, mut command) = self.guest_command(target, false).await?;
+        // Keep credentials off the remote command line and out of logs.
+        let mut child = command
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("start Kubernetes worker bootstrap")?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .context("open Kubernetes bootstrap input")?;
+        timeout(Duration::from_secs(seconds), async {
+            let sent = stdin.write_all(input).await;
+            drop(stdin);
+            let status = child.wait().await?;
+            ensure!(
+                status.success(),
+                "guest bootstrap command failed ({status})"
+            );
+            if let Err(error) = sent {
+                ensure!(
+                    error.kind() == std::io::ErrorKind::BrokenPipe,
+                    "send Kubernetes bootstrap configuration: {error}"
+                );
+            }
+            Ok(())
+        })
+        .await
+        .context("guest bootstrap command timed out")?
+    }
+
+    pub(crate) async fn set_login(&self, target: &Target, password: Option<&str>) -> Result<()> {
+        // The controller uses a CA-signed key even when device keys are disabled.
+        let settings = if password.is_some() {
+            "PasswordAuthentication yes\nAuthorizedKeysFile none"
+        } else {
+            "PasswordAuthentication no\nAuthorizedKeysFile .ssh/authorized_keys"
+        };
+        let script = format!(
+            r##"sudo -n flock /run/vmotter-login.lock sh -ec '
+            file=/etc/ssh/sshd_config
+            temp=$(mktemp)
+            cp "$file" "$temp"
+            sed "/^# BEGIN VMotter login$/,/^# END VMotter login$/d" "$temp" > "$file"
+            printf "\n%s\n" "# BEGIN VMotter login
+Match User ubuntu
+{settings}
+# END VMotter login" >> "$file"
+            if ! /usr/sbin/sshd -t || ! {} || ! systemctl reload ssh.service; then
+                cp "$temp" "$file"
+                rm -f "$temp"
+                exit 1
+            fi
+            rm -f "$temp"
+        '"##,
+            if password.is_some() {
+                "chpasswd"
+            } else {
+                "true"
+            }
+        );
+        let input = password
+            .map(|value| format!("ubuntu:{value}\n"))
+            .unwrap_or_default();
+        self.worker_bootstrap(target, &script, input.as_bytes(), 20)
+            .await
+    }
+
     pub(crate) async fn apply_device_keys(
         &self,
         target: Target,
