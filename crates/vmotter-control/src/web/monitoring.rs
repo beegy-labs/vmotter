@@ -87,12 +87,7 @@ pub(super) async fn get_status(State(app): State<App>) -> Result<Json<Status>, A
 fn status(config: &Config) -> Result<Status> {
     let mut db = jobs::connect()?;
     let mut tx = db.transaction()?;
-    let region: Option<String> = tx
-        .query_one(
-            "SELECT default_dns_region FROM vmotter.domain_settings WHERE id FOR SHARE",
-            &[],
-        )?
-        .get(0);
+    let region = jobs::locked_dns_region(&mut tx)?;
     let row = tx.query_opt(
         "SELECT vm_count, applied_vm_count, deployment_error FROM vmotter.monitoring WHERE region = $1 FOR SHARE",
         &[&region],
@@ -186,12 +181,7 @@ impl std::error::Error for DeploymentInProgress {}
 fn save(config: &Config, count: i32) -> Result<bool> {
     let mut db = jobs::connect()?;
     let mut tx = db.transaction()?;
-    let region: Option<String> = tx
-        .query_one(
-            "SELECT default_dns_region FROM vmotter.domain_settings WHERE id FOR SHARE",
-            &[],
-        )?
-        .get(0);
+    let region = jobs::locked_dns_region(&mut tx)?;
     let Some(region) = region else {
         return Ok(count == 0);
     };

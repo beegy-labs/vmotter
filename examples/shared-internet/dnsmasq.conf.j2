@@ -1,0 +1,12 @@
+interface={{ guest_bridge }}
+except-interface=lo
+bind-dynamic
+user={{ service_user }}
+local=/private.{{ guest_suffix }}/
+dhcp-authoritative
+dhcp-range={{ guest_cidr | ansible.utils.ipmath(40) }},{{ guest_cidr | ansible.utils.ipmath(240) }},255.255.255.0,12h
+dhcp-option=option:router,{{ guest_ip }}
+dhcp-option=option:dns-server,{{ guest_ip }}
+dhcp-option=26,{{ guest_mtu }}
+dhcp-leasefile={{ guest_state }}/leases
+hostsdir={{ guest_state }}/hosts

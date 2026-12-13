@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+bridge={{ guest_bridge | quote }}
+vxlan=vx-vmotter-home
+local_address={{ vmotter_vxlan_address | quote }}
+underlay=$(ip -4 -o address show to "$local_address/32" | awk 'NR == 1 { split($2, name, "@"); print name[1] }')
+test -n "$underlay"
+case "$underlay" in
+    *[!a-zA-Z0-9_.:-]*) exit 1 ;;
+esac
+
+nft -f - <<RULES
+table ip vmotter_home_overlay
+delete table ip vmotter_home_overlay
+table ip vmotter_home_overlay {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname "$underlay" ip daddr $local_address udp dport 4798 ip saddr { {{ overlay_peers | reject('equalto', vmotter_vxlan_address) | join(', ') }} } accept
+        ip daddr $local_address udp dport 4798 drop
+    }
+}
+RULES
+
+ip link show dev "$bridge" >/dev/null 2>&1 || ip link add name "$bridge" type bridge
+
+# Recreate only this VXLAN port so a changed peer list cannot retain stale entries.
+if ip link show dev "$vxlan" >/dev/null 2>&1; then
+    ip link del dev "$vxlan"
+fi
+ip link add name "$vxlan" type vxlan id 7040 dev "$underlay" local "$local_address" dstport 4798
+ip link set dev "$vxlan" mtu {{ guest_mtu }} master "$bridge"
+{% for peer in overlay_peers if peer != vmotter_vxlan_address %}
+bridge fdb append 00:00:00:00:00:00 dev "$vxlan" dst {{ peer | quote }}
+{% endfor %}
+ip link set dev "$bridge" mtu {{ guest_mtu }} up
+ip link set dev "$vxlan" up

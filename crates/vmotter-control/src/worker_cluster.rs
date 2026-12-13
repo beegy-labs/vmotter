@@ -13,6 +13,42 @@ const MEMBER_LABEL: &str = "vmotter.io/worker";
 const POOL_LABEL: &str = "apps.openyurt.io/nodepool";
 const DRAIN_BLOCKED: &str = "A PodDisruptionBudget is blocking worker drain";
 
+pub(crate) fn kubernetes_command(executable: &Path, kubeconfig: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .arg("--kubeconfig")
+        .arg(kubeconfig)
+        .kill_on_drop(true);
+    command
+}
+
+pub(crate) fn token_kubeconfig(
+    endpoint: &Authority,
+    tls_server_name: &str,
+    ca: &str,
+    user: &str,
+    token: &str,
+    namespace: Option<&str>,
+) -> Value {
+    let context_name = namespace.unwrap_or("vmotter");
+    let mut context = json!({"cluster": "vmotter", "user": user});
+    if let Some(namespace) = namespace {
+        context["namespace"] = json!(namespace);
+    }
+    json!({
+        "apiVersion": "v1",
+        "kind": "Config",
+        "current-context": context_name,
+        "clusters": [{"name": "vmotter", "cluster": {
+            "server": format!("https://{endpoint}"),
+            "certificate-authority-data": ca,
+            "tls-server-name": tls_server_name,
+        }}],
+        "users": [{"name": user, "user": {"token": token}}],
+        "contexts": [{"name": context_name, "context": context}],
+    })
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Cluster {
@@ -234,17 +270,17 @@ impl Cluster {
             "invalid edge endpoint"
         );
         let data = self.authority_report("kubeconfig").await?;
-        ensure!(
-            data["token"].is_string() && data["ca"].is_string(),
-            "invalid reader credentials"
-        );
-        Ok(json!({
-            "apiVersion":"v1", "kind":"Config", "current-context":"vmotter",
-            "clusters":[{"name":"vmotter","cluster":{"server":format!("https://{address}"),
-                "certificate-authority-data":data["ca"],"tls-server-name":endpoint.host()}}],
-            "users":[{"name":"reader","user":{"token":data["token"]}}],
-            "contexts":[{"name":"vmotter","context":{"cluster":"vmotter","user":"reader"}}]
-        }))
+        let invalid = "invalid reader credentials";
+        let token = data["token"].as_str().context(invalid)?;
+        let ca = data["ca"].as_str().context(invalid)?;
+        Ok(token_kubeconfig(
+            &address,
+            endpoint.host(),
+            ca,
+            "reader",
+            token,
+            None,
+        ))
     }
 
     pub(crate) async fn prepare_worker(&self, name: &str, vm: uuid::Uuid) -> Result<()> {
@@ -253,12 +289,8 @@ impl Cluster {
     }
 
     async fn run(&self, executable: &Path, args: &[&str]) -> Result<Vec<u8>> {
-        let mut command = Command::new(executable);
-        command
-            .kill_on_drop(true)
-            .arg("--kubeconfig")
-            .arg(&self.kubeconfig)
-            .args(args);
+        let mut command = kubernetes_command(executable, &self.kubeconfig);
+        command.args(args);
         let output = timeout(Duration::from_secs(12), command.output())
             .await
             .context("Kubernetes request timed out")?
@@ -460,18 +492,14 @@ impl Cluster {
         }
         let output = self.kubectl(&["cordon", name]).await;
         output.context("cordon the previous worker")?;
-        let mut command = Command::new(&self.kubectl);
-        command
-            .kill_on_drop(true)
-            .arg("--kubeconfig")
-            .arg(&self.kubeconfig)
-            .args([
-                "drain",
-                name,
-                "--ignore-daemonsets",
-                "--delete-emptydir-data",
-                "--timeout=55s",
-            ]);
+        let mut command = kubernetes_command(&self.kubectl, &self.kubeconfig);
+        command.args([
+            "drain",
+            name,
+            "--ignore-daemonsets",
+            "--delete-emptydir-data",
+            "--timeout=55s",
+        ]);
         let result = timeout(Duration::from_secs(60), command.output())
             .await
             .context("waiting for Pods to move off the previous worker")?
@@ -541,9 +569,7 @@ impl Cluster {
             node["metadata"]["uid"].as_str() == Some(uid),
             "previous worker Node identity changed"
         );
-        let mut child = Command::new(&self.kubectl)
-            .arg("--kubeconfig")
-            .arg(&self.kubeconfig)
+        let mut child = kubernetes_command(&self.kubectl, &self.kubeconfig)
             .args([
                 "--request-timeout=5s",
                 "delete",
@@ -555,7 +581,6 @@ impl Cluster {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
             .spawn()?;
         let options = serde_json::to_vec(&json!({
             "apiVersion": "v1", "kind": "DeleteOptions", "preconditions": { "uid": uid },

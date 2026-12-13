@@ -10,3 +10,7 @@ export function formatBytes(bytes) {
   }
   return `${formatter.format(bytes)} ${units[unit]}`;
 }
+
+export function formatMetricNumber(value) {
+  return formatter.format(value);
+}

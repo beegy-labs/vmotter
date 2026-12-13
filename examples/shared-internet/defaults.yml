@@ -1,0 +1,11 @@
+---
+guest_cidr: "{{ hostvars[groups['vmotter_gateway'][0]].vmotter_selected_guest_cidr }}"
+guest_suffix: "{{ vmotter_guest_suffix | default('home.arpa') }}"
+guest_reserved_cidrs: "{{ vmotter_guest_reserved_cidrs | default([]) }}"
+service_user: "{{ vmotter_service_user | default('vmotter') }}"
+guest_bridge: br-vmotter-home
+guest_network: vmotter-home
+guest_state: /var/lib/vmotter/shared-internet
+guest_config: /etc/vmotter/shared-internet
+guest_ip: "{{ guest_cidr | ansible.utils.ipmath(1) }}"
+guest_mtu: 1450

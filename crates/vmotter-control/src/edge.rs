@@ -302,7 +302,7 @@ pub(crate) fn save(mut desired: Desired) -> Result<()> {
         .collect();
     for vm in local {
         ensure!(tx.query_opt(
-            "SELECT id FROM vmotter.jobs WHERE monitoring_slot IS NULL AND result->>'id' = $1 AND status = 'succeeded' AND deletion_state IS NULL",
+            "SELECT id FROM vmotter.jobs WHERE monitoring_slot IS NULL AND NOT internal_only AND result->>'id' = $1 AND status = 'succeeded' AND deletion_state IS NULL",
             &[&vm.to_string()],
         )?.is_some(), "an access rule points to a VM that is unavailable or being deleted");
     }
@@ -342,8 +342,8 @@ pub(crate) fn save_load_balancer(
         ensure!(
             tx.query_opt(
                 "SELECT id FROM vmotter.jobs WHERE monitoring_slot IS NULL AND result->>'id' = $1 AND status = 'succeeded'
-             AND deletion_state IS NULL AND result ? 'private_mac'",
-                &[&target.vm.to_string()],
+             AND deletion_state IS NULL AND result ? 'private_mac' AND (NOT $2 OR NOT internal_only)",
+                &[&target.vm.to_string(), &public],
             )?
             .is_some(),
             "a load balancer target has no available private NIC"

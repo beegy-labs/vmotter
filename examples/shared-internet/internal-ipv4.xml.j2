@@ -1,0 +1,15 @@
+<!-- Evaluate after no-ip-spoofing (-710) and before allow-incoming-ipv4 (-700). -->
+<filter name='vmotter-internal-ipv4' chain='ipv4-vmi' priority='-705'>
+  <rule action='return' direction='out' priority='50'>
+    <ip dstipaddr='255.255.255.255' protocol='udp' srcportstart='68' dstportstart='67'/>
+  </rule>
+  <rule action='drop' direction='out' priority='100'>
+    <ip protocol='udp' srcportstart='67' dstportstart='68'/>
+  </rule>
+  <rule action='drop' direction='out' priority='500'>
+    <ip match='no' dstipaddr='{{ guest_cidr | ansible.utils.ipv4("network") }}' dstipmask='{{ guest_cidr | ansible.utils.ipv4("prefix") }}'/>
+  </rule>
+  <rule action='drop' direction='in' priority='500'>
+    <ip match='no' srcipaddr='{{ guest_cidr | ansible.utils.ipv4("network") }}' srcipmask='{{ guest_cidr | ansible.utils.ipv4("prefix") }}'/>
+  </rule>
+</filter>

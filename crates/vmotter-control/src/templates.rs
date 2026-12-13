@@ -44,12 +44,7 @@ impl From<Row> for Template {
             id: row.get("id"),
             name: row.get("name"),
             image: row.get("image"),
-            size: VmSize {
-                vcpus: row.get::<_, i32>("vcpus") as u32,
-                memory_mib: row.get::<_, i32>("memory_mib") as u32,
-                root_disk_gib: row.get::<_, i32>("root_disk_gib") as u32,
-                data_disk_gib: row.get::<_, i32>("data_disk_gib") as u32,
-            },
+            size: jobs::vm_size(&row),
             enabled: row.get("enabled"),
             revision: row.get("revision"),
         }

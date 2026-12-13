@@ -1,0 +1,6 @@
+---
+- name: Select the shared guest subnet
+  ansible.builtin.import_playbook: select-subnet.yml
+
+- name: Configure the shared DHCP and internet gateway
+  ansible.builtin.import_playbook: gateway.yml

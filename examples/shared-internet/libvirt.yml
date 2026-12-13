@@ -1,0 +1,35 @@
+---
+- name: Write the libvirt bridge definition
+  ansible.builtin.copy:
+    dest: "{{ guest_config }}/libvirt.xml"
+    mode: '0644'
+    content: |
+      <network>
+        <name>{{ guest_network }}</name>
+        <forward mode='bridge'/>
+        <bridge name='{{ guest_bridge }}'/>
+      </network>
+
+- name: Define the VM network
+  ansible.builtin.command: "virsh --connect qemu:///system net-define {{ guest_config }}/libvirt.xml"
+  when: guest_network not in networks.stdout_lines
+
+- name: Find active libvirt networks
+  ansible.builtin.command: virsh --connect qemu:///system net-list --name
+  register: active_networks
+  changed_when: false
+  check_mode: false
+
+- name: Start the VM network
+  ansible.builtin.command: "virsh --connect qemu:///system net-start {{ guest_network }}"
+  when: guest_network not in active_networks.stdout_lines
+
+- name: Find libvirt networks already enabled for boot
+  ansible.builtin.command: virsh --connect qemu:///system net-list --all --autostart --name
+  register: boot_networks
+  changed_when: false
+  check_mode: false
+
+- name: Enable the VM network at boot
+  ansible.builtin.command: "virsh --connect qemu:///system net-autostart {{ guest_network }}"
+  when: guest_network not in boot_networks.stdout_lines

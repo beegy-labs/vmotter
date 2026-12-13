@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     net::Ipv4Addr,
@@ -81,14 +81,26 @@ impl DnsConfig {
     }
 
     pub(crate) fn active_leases(&self) -> Result<HashMap<Uuid, ActiveLease>> {
-        let leases = fs::read_to_string(&self.leases).context("read the DHCP lease file")?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let (leases, now) = self.lease_snapshot()?;
         Ok(active_leases(&leases, &jobs::created_instances()?, now))
     }
 
+    pub(crate) fn lease_availability(&self, range: Option<[Ipv4Addr; 2]>) -> Result<Option<u32>> {
+        let (leases, now) = self.lease_snapshot()?;
+        let Some([start, end]) = range else {
+            return Ok(None);
+        };
+        let assigned = unexpired_leases(&leases, now)
+            .map(|(_, address, _)| address)
+            .filter(|address| (start..=end).contains(address))
+            .collect::<HashSet<_>>();
+        Ok(Some(
+            u32::from(end) - u32::from(start) + 1 - assigned.len() as u32,
+        ))
+    }
+
     pub(crate) fn reconcile(&self) -> Result<()> {
-        let leases = fs::read_to_string(&self.leases).context("read the DHCP lease file")?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let (leases, now) = self.lease_snapshot()?;
         let instances = jobs::created_instances()?;
         let mut output = records(&self.suffix, &leases, &instances, now);
         if let Some(address) = self.load_balancer_address {
@@ -120,6 +132,22 @@ impl DnsConfig {
         }
         written.context("write the internal DNS hosts file")
     }
+
+    fn lease_snapshot(&self) -> Result<(String, u64)> {
+        let leases = fs::read_to_string(&self.leases).context("read the DHCP lease file")?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        Ok((leases, now))
+    }
+}
+
+fn unexpired_leases(leases: &str, now: u64) -> impl Iterator<Item = (&str, Ipv4Addr, u64)> {
+    leases.lines().filter_map(move |line| {
+        let mut fields = line.split_whitespace();
+        let expiry = fields.next()?.parse::<u64>().ok()?;
+        let mac = fields.next()?;
+        let address = fields.next()?.parse::<Ipv4Addr>().ok()?;
+        (expiry == 0 || expiry > now).then_some((mac, address, expiry))
+    })
 }
 
 fn active_addresses(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid, Ipv4Addr> {
@@ -132,20 +160,7 @@ fn active_addresses(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid
 fn active_leases(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid, ActiveLease> {
     let mut active = HashMap::new();
     let mut owners = HashMap::new();
-    for line in leases.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(expiry), Some(mac), Some(address)) = (
-            fields.next().and_then(|field| field.parse::<u64>().ok()),
-            fields.next(),
-            fields
-                .next()
-                .and_then(|field| field.parse::<Ipv4Addr>().ok()),
-        ) else {
-            continue;
-        };
-        if expiry != 0 && expiry <= now {
-            continue;
-        }
+    for (mac, address, expiry) in unexpired_leases(leases, now) {
         // dnsmasq may retain an older client ID for the same interface MAC.
         // This deployment offers a uniform lease duration. The latest
         // expiry corresponds to the most recently acquired dynamic lease.
@@ -160,11 +175,21 @@ fn active_leases(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid, A
             *entry = (order, address);
         }
     }
-    instances
-        .iter()
-        .filter_map(|instance| {
-            let id = Uuid::parse_str(instance["id"].as_str()?).ok()?;
-            let mac = instance["private_mac"].as_str()?.to_ascii_lowercase();
+    let mut instance_by_mac = HashMap::new();
+    for (id, mac) in instances.iter().filter_map(|instance| {
+        let id = Uuid::parse_str(instance["id"].as_str()?).ok()?;
+        let mac = instance["private_mac"].as_str()?.to_ascii_lowercase();
+        Some((id, mac))
+    }) {
+        let owner = instance_by_mac.entry(mac).or_insert(Some(id));
+        if *owner != Some(id) {
+            *owner = None;
+        }
+    }
+    instance_by_mac
+        .into_iter()
+        .filter_map(|(mac, id)| {
+            let id = id?;
             let &(expires_at, address) = active.get(&mac)?;
             (owners.get(&address)?.as_deref() == Some(mac.as_str())).then_some((
                 id,
@@ -321,5 +346,33 @@ mod tests {
             active_addresses(leases, &instances, 99)[&id],
             Ipv4Addr::new(192, 0, 2, 11)
         );
+    }
+
+    #[test]
+    fn waits_for_address_reuse_and_does_not_publish_the_previous_owner() {
+        let instances = [
+            json!({"id": Uuid::new_v4(), "private_mac": "52:54:00:aa:bb:cc", "private_dns_label": "old"}),
+            json!({"id": Uuid::new_v4(), "private_mac": "52:54:00:aa:bb:dd", "private_dns_label": "new"}),
+        ];
+        let leases =
+            "100 52:54:00:aa:bb:cc 192.0.2.10 old *\n150 52:54:00:aa:bb:dd 192.0.2.10 new *";
+        assert_eq!(
+            records("home.arpa", leases, &instances, 99),
+            "# Managed by VMOtter\n"
+        );
+        assert_eq!(
+            records("home.arpa", leases, &instances, 100),
+            "# Managed by VMOtter\n192.0.2.10 new.private.home.arpa\n"
+        );
+    }
+
+    #[test]
+    fn does_not_assign_one_mac_lease_to_two_instances() {
+        let instances = [
+            json!({"id": Uuid::new_v4(), "private_mac": "52:54:00:aa:bb:cc"}),
+            json!({"id": Uuid::new_v4(), "private_mac": "52:54:00:AA:BB:CC"}),
+        ];
+        let leases = "100 52:54:00:aa:bb:cc 192.0.2.10 worker *";
+        assert!(active_addresses(leases, &instances, 99).is_empty());
     }
 }

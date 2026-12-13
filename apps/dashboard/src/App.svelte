@@ -1,9 +1,11 @@
 <script>
   import ProjectConnectivity from "./ProjectConnectivity.svelte";
+  import ProjectInternet from "./ProjectInternet.svelte";
   import LoadBalancerHistory from "./LoadBalancerHistory.svelte";
   import { onMount, tick } from 'svelte';
   import { initialLocale, locales, rememberLocale, translate } from './i18n.js';
   import CloudflareDns from './CloudflareDns.svelte';
+  import GuestNetwork from './GuestNetwork.svelte';
   import DeviceKeys from './DeviceKeys.svelte';
   import SshAccess from './SshAccess.svelte';
   import ClusterOverview from './ClusterOverview.svelte';
@@ -11,7 +13,8 @@
   import Monitoring from './Monitoring.svelte';
   import InstanceTemplates from './InstanceTemplates.svelte';
   import InstanceMetrics from './InstanceMetrics.svelte';
-  import { formatBytes } from './format-bytes.js';
+  import InstanceInternet from './InstanceInternet.svelte';
+  import { formatBytes } from './format-metrics.js';
   import otter from './assets/otter.png';
 
   let locale = $state(initialLocale());
@@ -99,6 +102,7 @@
   let region = $state('');
   let cloudflareEnabled = $state(false);
   let publishHttp = $state(false);
+  let internalOnly = $state(false);
   let publicHttpPort = $state(80);
   let sshInstance = $state(null);
   let SshTerminal = $state(null);
@@ -285,7 +289,7 @@
     busy = true;
     error = '';
     requestId ||= crypto.randomUUID();
-    const publish = publishHttp && domainSettings?.cloudflare_enabled && domainSettings.public_vm_https;
+    const publish = !internalOnly && publishHttp && domainSettings?.cloudflare_enabled && domainSettings.public_vm_https;
     try {
       await api('/api/jobs', {
         method: 'POST',
@@ -293,6 +297,7 @@
         body: JSON.stringify({
           request_id: requestId, name,
           template_id: selectedTemplate.id, template_revision: selectedTemplate.revision,
+          internal_only: internalOnly,
           publish_http: Boolean(publish),
           public_http_port: publish ? publicHttpPort : undefined
         })
@@ -441,6 +446,7 @@
 
   function launch() {
     publicHttpPort = domainSettings?.http_port ?? 80;
+    internalOnly = false;
     launchKeySettings = null;
     templates = null;
     navigate('launch');
@@ -866,6 +872,9 @@
               {#if networkInstance.result?.id}<div><dt>{t('Instance ID')}</dt><dd class="mono">{networkInstance.result.id}</dd></div>{/if}
             </dl>
             {#if networkInstance.result?.id && !networkInstance.deletion_state}
+              {#key `${networkInstance.id}:${networkInstance.private_ip ?? ''}`}
+                <InstanceInternet instance={networkInstance} {api} {t} />
+              {/key}
               <InstanceMetrics id={networkInstance.id} {api} {t} />
             {/if}
           </section>
@@ -921,7 +930,15 @@
                   </button>
                 {/if}
               </div>
-              {#if domainSettings?.cloudflare_enabled && domainSettings.public_vm_https}
+              {#if domainSettings?.internal_only_available}
+                <label>{t('Internet connection')}
+                  <select bind:value={internalOnly} disabled={busy}>
+                    <option value={false}>{t('Shared internet')}</option>
+                    <option value={true}>{t('Internal only')}</option>
+                  </select>
+                </label>
+              {/if}
+              {#if !internalOnly && domainSettings?.cloudflare_enabled && domainSettings.public_vm_https}
                 <details class="public-web">
                   <summary>{t('Public HTTPS')}</summary>
                   <label class="checkbox-label"><input type="checkbox" bind:checked={publishHttp} /> {t('Publish a web service on HTTPS')}</label>
@@ -939,7 +956,7 @@
               {/if}
               <div><dt>{t('Placement')}</dt><dd>{t('Automatic placement')}</dd></div>
               <div><dt>{t('Storage')}</dt><dd>{t('Root disk')} {selectedTemplate?.root_disk_gib ?? '—'} GiB · {t('Data disk')} {selectedTemplate?.data_disk_gib ?? '—'} GiB</dd></div>
-              <div><dt>{t('Private network')}</dt><dd>VXLAN · DHCP</dd></div>
+              <div><dt>{t('Internet connection')}</dt><dd>{t(internalOnly ? 'Internal only' : 'Shared internet')}</dd></div>
               {#if domainSettings?.private_suffix}
                 <div><dt>{t('Private hostname')}</dt><dd>{t('private-id')}.{dnsNamespace('private', domainSettings.private_suffix)}</dd></div>
               {/if}
@@ -1010,6 +1027,7 @@
         </section>
       {:else if page === 'connectivity'}
         <ProjectConnectivity {api} {t} />
+        {#if computing}<ProjectInternet {api} {t} />{/if}
       {:else if page === 'load-balancers'}
         {#if pool}
           {@const privateHost = `lb-${balancerName(pool.hostname)}.private.${domainSettings.private_suffix}`}
@@ -1180,6 +1198,7 @@
             <button class="primary" type="submit" disabled={busy || region === domainSettings?.default_dns_region}>{t('Save region')}</button>
           </form>
         </section>
+        <GuestNetwork {api} {t} />
         <CloudflareDns {api} {t} defaultRegion={domainSettings?.default_dns_region} changed={async () => { domainSettings = await api('/api/settings/domains'); }} />
       {:else if page === 'ssh-keys'}
         <SshAccess {api} {t} {instances} />

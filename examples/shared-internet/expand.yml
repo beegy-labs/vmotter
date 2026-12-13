@@ -1,0 +1,115 @@
+---
+- name: Select the shared guest subnet across all overlay hosts
+  ansible.builtin.import_playbook: select-subnet.yml
+  vars:
+    guest_selection_hosts: vmotter_gateway:vmotter_workers
+
+- name: Validate the gateway and additional KVM hosts
+  hosts: vmotter_gateway:vmotter_workers
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: [defaults.yml, overlay-vars.yml]
+  tasks:
+    - name: Require one gateway and one unique IPv4 underlay address per host
+      ansible.builtin.assert:
+        that:
+          - groups.get('vmotter_gateway', []) | length == 1
+          - overlay_hosts | length >= 2
+          - overlay_peers | length == (overlay_peers | unique | length)
+          - item == (item | ansible.utils.ipv4('address'))
+      loop: "{{ overlay_peers }}"
+
+    - name: Read the address of the local underlay interface
+      ansible.builtin.command: "ip -4 -json address show to {{ vmotter_vxlan_address }}/32"
+      register: local_underlay
+      changed_when: false
+      check_mode: false
+
+    - name: Verify the underlay address exists and supports the guest MTU
+      ansible.builtin.assert:
+        that:
+          - local_underlay.stdout | from_json | length == 1
+          - (local_underlay.stdout | from_json | first).mtu | int >= (guest_mtu | int + 50)
+
+    - name: Inspect existing guest bridge and VXLAN links
+      ansible.builtin.command: ip -json -details link show
+      register: links
+      changed_when: false
+      check_mode: false
+
+    - name: Check whether the overlay is owned by this installer
+      ansible.builtin.stat:
+        path: /etc/systemd/system/vmotter-home-overlay.service
+      register: overlay_unit
+
+    - name: Find libvirt networks before reserving the network name
+      ansible.builtin.command: virsh --connect qemu:///system net-list --all --name
+      register: networks
+      changed_when: false
+      check_mode: false
+
+    - name: Reject conflicts with an existing bridge, VXLAN device, or libvirt network
+      ansible.builtin.assert:
+        that:
+          - >-
+            overlay_is_gateway or overlay_unit.stat.exists or
+            guest_bridge not in (links.stdout | from_json | map(attribute='ifname')) | list
+          - >-
+            overlay_unit.stat.exists or
+            'vx-vmotter-home' not in (links.stdout | from_json | map(attribute='ifname')) | list
+          - overlay_is_gateway or overlay_unit.stat.exists or guest_network not in networks.stdout_lines
+        fail_msg: "An unmanaged interface or libvirt network already uses a VMOtter name."
+
+- name: Configure the shared DHCP and internet gateway
+  ansible.builtin.import_playbook: gateway.yml
+
+- name: Connect the gateway and additional KVM hosts over VXLAN
+  hosts: vmotter_gateway:vmotter_workers
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: [defaults.yml, overlay-vars.yml]
+  tasks:
+    - name: Install the VXLAN peer filtering tool
+      ansible.builtin.apt:
+        name: nftables
+        install_recommends: false
+        policy_rc_d: 101
+        cache_valid_time: 3600
+
+    - name: Create the guest network configuration directory
+      ansible.builtin.file:
+        path: "{{ guest_config }}"
+        state: directory
+        mode: '0755'
+
+    - name: Install the VXLAN setup script
+      ansible.builtin.template:
+        src: overlay.sh.j2
+        dest: "{{ guest_config }}/overlay"
+        mode: '0755'
+        validate: /bin/sh -n %s
+      register: overlay_script
+
+    - name: Install the VXLAN systemd service
+      ansible.builtin.template:
+        src: vmotter-home-overlay.service.j2
+        dest: /etc/systemd/system/vmotter-home-overlay.service
+        mode: '0644'
+      register: overlay_service
+
+    - name: Start VXLAN and enable it at boot
+      ansible.builtin.systemd_service:
+        name: vmotter-home-overlay
+        daemon_reload: "{{ overlay_service.changed }}"
+        enabled: true
+        state: "{{ 'restarted' if overlay_script.changed or overlay_service.changed else 'started' }}"
+
+    - name: Register the shared network with libvirt
+      ansible.builtin.import_tasks: libvirt.yml
+      when: not overlay_is_gateway
+
+    - name: Install the internal-only guest network filter on additional workers
+      ansible.builtin.import_tasks: private-filter.yml
+      when: not overlay_is_gateway

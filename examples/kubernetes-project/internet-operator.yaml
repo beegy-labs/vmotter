@@ -1,0 +1,24 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vmotter-project-internet
+  namespace: vmotter-project-default
+rules:
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    resourceNames: [project-internet-egress]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vmotter-project-internet
+  namespace: vmotter-project-default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vmotter-project-internet
+subjects:
+  - kind: User
+    apiGroup: rbac.authorization.k8s.io
+    name: vmotter-project-internet-operator

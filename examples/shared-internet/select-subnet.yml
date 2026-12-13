@@ -1,0 +1,122 @@
+---
+- name: Read available IPv4 networks for the shared guest network
+  hosts: "{{ guest_selection_hosts | default('vmotter_gateway') }}"
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: [defaults.yml]
+  tasks:
+    - name: Read every participating host's routes before choosing a subnet
+      ansible.builtin.import_tasks: host-routes.yml
+
+    - name: Keep the names of network participants
+      ansible.builtin.set_fact:
+        vmotter_guest_participants: "{{ ansible_play_hosts }}"
+
+- name: Choose the shared guest subnet on the gateway
+  hosts: vmotter_gateway
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files: [defaults.yml]
+  vars:
+    guest_subnet_candidates:
+      - 172.29.40.0/24
+      - 172.29.41.0/24
+      - 10.172.40.0/24
+      - 10.172.41.0/24
+      - 192.168.244.0/24
+      - 192.168.245.0/24
+  tasks:
+    - name: Require one gateway
+      ansible.builtin.assert:
+        that: groups.get('vmotter_gateway', []) | length == 1
+
+    - name: Read persisted selection state
+      ansible.builtin.stat:
+        path: "{{ guest_config }}/subnet"
+      register: saved_subnet
+
+    - name: Read the subnet already assigned to the managed bridge
+      ansible.builtin.slurp:
+        src: "{{ guest_config }}/subnet"
+      register: saved_subnet_cidr
+      when: saved_subnet.stat.exists
+
+    - name: Check for an earlier installation without a persisted subnet
+      ansible.builtin.stat:
+        path: /etc/systemd/system/vmotter-home-gateway.service
+      register: earlier_gateway_unit
+      when: not saved_subnet.stat.exists
+
+    - name: Read the IPv4 subnet attached by the earlier installer
+      ansible.builtin.command: "ip -4 -json address show dev {{ guest_bridge }}"
+      register: earlier_bridge_addresses
+      changed_when: false
+      failed_when: earlier_bridge_addresses.rc not in [0, 1]
+      check_mode: false
+      when:
+        - not saved_subnet.stat.exists
+        - earlier_gateway_unit.stat.exists
+
+    - name: Preserve a running bridge from an earlier installation
+      ansible.builtin.set_fact:
+        previous_guest_subnet: >-
+          {{ (saved_subnet_cidr.content | b64decode | trim) if saved_subnet.stat.exists else
+          (earlier_bridge_addresses.stdout | default('[]', true) | from_json |
+          map(attribute='addr_info') | flatten |
+          selectattr('prefixlen', 'equalto', 24) | map(attribute='local') |
+          map('regex_replace', '$', '/24') | map('ansible.utils.ipv4', 'network/prefix') |
+          unique | first | default('')) }}
+
+    - name: Collect routes across the participating hosts
+      ansible.builtin.set_fact:
+        occupied_guest_ranges: >-
+          {{ vmotter_guest_participants | map('extract', hostvars, 'vmotter_conflict_routes') |
+          flatten | unique }}
+
+    - name: Keep the saved subnet or honor an explicit operator choice
+      ansible.builtin.set_fact:
+        vmotter_selected_guest_cidr: >-
+          {{ vmotter_guest_cidr | default(previous_guest_subnet) }}
+      when: vmotter_selected_guest_cidr is not defined
+
+    - name: Prevent an in-place change to the saved network
+      ansible.builtin.assert:
+        that: vmotter_selected_guest_cidr == previous_guest_subnet
+        fail_msg: "The managed bridge already has a different subnet."
+      when: previous_guest_subnet | length > 0
+
+    - name: Pick an unused private subnet on first install
+      ansible.builtin.set_fact:
+        vmotter_selected_guest_cidr: >-
+          {%- set result = namespace(cidr='') -%}
+          {%- for candidate in guest_subnet_candidates if not result.cidr -%}
+          {%- set overlaps = namespace(found=false) -%}
+          {%- for occupied in occupied_guest_ranges if not overlaps.found -%}
+          {%- if candidate | ansible.utils.network_in_network(occupied) or
+          occupied | ansible.utils.network_in_network(candidate) -%}
+          {%- set overlaps.found = true -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- if not overlaps.found -%}{%- set result.cidr = candidate -%}{%- endif -%}
+          {%- endfor -%}
+          {{ result.cidr }}
+      when: not vmotter_selected_guest_cidr
+
+    - name: Require a valid and available subnet
+      ansible.builtin.assert:
+        that:
+          - vmotter_selected_guest_cidr is match('^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)')
+          - vmotter_selected_guest_cidr.endswith('/24')
+          - vmotter_selected_guest_cidr == (vmotter_selected_guest_cidr | ansible.utils.ipv4('network/prefix'))
+        fail_msg: "No free guest /24 was selected. Configure vmotter_guest_cidr or review the host routes."
+
+    - name: Confirm that the selected subnet is free on every participating host
+      ansible.builtin.assert:
+        that:
+          - not (vmotter_selected_guest_cidr | ansible.utils.network_in_network(item))
+          - not (item | ansible.utils.network_in_network(vmotter_selected_guest_cidr))
+        fail_msg: "Guest subnet {{ vmotter_selected_guest_cidr }} overlaps {{ item }}."
+        quiet: true
+      loop: "{{ occupied_guest_ranges }}"

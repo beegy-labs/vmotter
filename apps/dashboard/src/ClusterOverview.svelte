@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  import { formatBytes } from './format-bytes.js';
+  import { formatBytes } from './format-metrics.js';
   let { api, t } = $props();
   let data = $state(null);
   let previous = new Map();

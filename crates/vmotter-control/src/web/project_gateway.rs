@@ -6,7 +6,6 @@ use std::{
 };
 use vmotter_edge::{HttpLoadBalancer, RouteValidity};
 
-const PROJECT_NAMESPACE: &str = "vmotter-project-default";
 const GATEWAY_NAMESPACE: &str = "vmotter-gateway";
 const GATEWAY_NAME: &str = "project-default";
 const GATEWAY_CLASS: &str = "vmotter-private-nodeport";
@@ -46,12 +45,9 @@ impl Settings {
     async fn get(&self, kubectl: &FilePath, args: &[&str]) -> Result<Value> {
         let output = timeout(
             Duration::from_secs(6),
-            Command::new(kubectl)
-                .arg("--kubeconfig")
-                .arg(&self.reader_kubeconfig)
-                .args(["--request-timeout=5s", "get", "-o", "json"])
+            project_kubectl(kubectl, &self.reader_kubeconfig, 5)
+                .args(["get", "-o", "json"])
                 .args(args)
-                .kill_on_drop(true)
                 .output(),
         )
         .await

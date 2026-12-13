@@ -1,0 +1,4 @@
+---
+overlay_hosts: "{{ groups.get('vmotter_gateway', []) | union(groups.get('vmotter_workers', [])) }}"
+overlay_peers: "{{ overlay_hosts | map('extract', hostvars, 'vmotter_vxlan_address') | list }}"
+overlay_is_gateway: "{{ inventory_hostname in groups.get('vmotter_gateway', []) }}"

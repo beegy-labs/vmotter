@@ -1,8 +1,10 @@
+mod guest_network;
 mod instance_history;
 mod load_balancer_history;
 mod monitoring;
 mod project_access;
 mod project_gateway;
+mod project_internet;
 mod telemetry;
 mod worker_view;
 use opentelemetry::trace::TracerProvider;
@@ -44,6 +46,15 @@ use vmotter_worker::{
     Capacity, DEFAULT_CPU_ALLOCATION_PERCENT, VmSize, validate_cpu_allocation_percent,
 };
 
+const SSH_WEBSOCKET_LIMIT: usize = 65_536;
+const PROJECT_NAMESPACE: &str = "vmotter-project-default";
+
+fn project_kubectl(kubectl: &FilePath, kubeconfig: &FilePath, request_seconds: u64) -> Command {
+    let mut command = worker_cluster::kubernetes_command(kubectl, kubeconfig);
+    command.arg(format!("--request-timeout={request_seconds}s"));
+    command
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Worker {
@@ -56,6 +67,8 @@ struct Worker {
     network: Option<String>,
     #[serde(default)]
     lan_network: Option<String>,
+    #[serde(default)]
+    internal_only_gateway: Option<std::net::Ipv4Addr>,
     #[serde(default = "default_cpu_allocation_percent")]
     cpu_allocation_percent: u16,
     images: BTreeMap<String, PathBuf>,
@@ -70,6 +83,7 @@ fn default_cpu_allocation_percent() -> u16 {
 struct Config {
     project_gateway: Option<project_gateway::Settings>,
     project_access: Option<project_access::Settings>,
+    project_internet: Option<project_internet::Settings>,
     instance_history: Option<instance_history::Settings>,
     monitoring: Option<monitoring::Settings>,
     #[serde(default)]
@@ -85,6 +99,8 @@ struct Config {
     ssh_ports: Vec<u16>,
     #[serde(default)]
     dns: Option<DnsConfig>,
+    guest_network: Option<guest_network::Settings>,
+    internet_probe_host: Option<String>,
     #[serde(default)]
     cloudflare_zone: Option<String>,
     #[serde(default)]
@@ -129,6 +145,25 @@ struct App {
 }
 
 impl App {
+    fn worker_join_enabled(&self) -> bool {
+        self.managed_ssh.is_some()
+            && self
+                .config
+                .worker_cluster
+                .as_ref()
+                .is_some_and(worker_cluster::Cluster::can_join)
+    }
+
+    fn require_worker_join(&self) -> Result<(), ApiError> {
+        if !self.worker_join_enabled() {
+            return Err((
+                StatusCode::CONFLICT,
+                "Configure the Kubernetes worker cluster and managed SSH.",
+            ));
+        }
+        Ok(())
+    }
+
     fn gateway_dns(&self) -> Option<(Uuid, &crate::gateway_publication::Publication)> {
         self.config.project_gateway.as_ref()?.tunnel_id
             .map(|tunnel| (tunnel, self.gateway_publication.as_ref()))
@@ -150,6 +185,8 @@ struct CreateRequest {
     template_revision: i32,
     name: String,
     #[serde(default)]
+    internal_only: bool,
+    #[serde(default)]
     publish_http: bool,
     #[serde(default)]
     public_http_port: Option<u16>,
@@ -165,6 +202,7 @@ struct DomainSettings {
     public_vm_https: bool,
     http_port: u16,
     private_load_balancers: bool,
+    internal_only_available: bool,
 }
 
 fn private_balancer_suffix(config: &Config) -> Option<&str> {
@@ -224,6 +262,9 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         access.validate()?;
         ensure!(config.worker_cluster.is_some() && config.kubernetes_edge.is_some(), "project access requires a cluster and edge endpoint");
     }
+    if let Some(internet) = &config.project_internet {
+        internet.validate()?;
+    }
     if let Some(gateway) = &config.project_gateway {
         gateway.validate()?;
         ensure!(
@@ -239,6 +280,12 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
     for worker in config.workers.values() {
         validate_cpu_allocation_percent(worker.cpu_allocation_percent)
             .context("invalid worker CPU allocation")?;
+        if let Some(gateway) = worker.internal_only_gateway {
+            ensure!(
+                gateway.is_private() && worker.network.is_some(),
+                "internal-only workers need a private IPv4 gateway and a guest network"
+            );
+        }
         ensure!(
             !worker.ssh_target.starts_with('-')
                 && !worker.ssh_target.is_empty()
@@ -258,6 +305,15 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
     }
     if let Some(dns) = &config.dns {
         dns.validate()?;
+    }
+    if let Some(network) = &config.guest_network {
+        network.validate()?;
+    }
+    if let Some(host) = &config.internet_probe_host {
+        ensure!(
+            ssh::valid_probe_hostname(host),
+            "internet_probe_host must be a DNS hostname"
+        );
     }
     if let Some(hosts) = &config.dashboard_hosts {
         hosts.validate()?;
@@ -467,6 +523,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/kubernetes/connectivity", get(project_gateway::diagnostics))
                 .route("/settings/domains", get(domain_settings));
             let management = Router::new()
+                .route("/settings/guest-network", get(guest_network::status).put(guest_network::register))
                 .route("/monitoring", get(monitoring::get_status).put(monitoring::set_desired))
                 .route("/kubernetes/overview", get(kubernetes_overview))
                 .route("/jobs", get(list_jobs))
@@ -493,6 +550,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/worker-templates",get(list_worker_templates))
                 .route("/kubernetes/kubeconfig", post(kubeconfig))
                 .route("/kubernetes/project/kubeconfig", post(project_access::download))
+                .route("/kubernetes/project/internet", get(project_internet::status).put(project_internet::change))
                 .route("/instances/{id}/ssh/authentication", axum::routing::put(set_guest_authentication))
                 .route("/worker-groups", get(list_groups))
                 .route("/worker-group", get(get_worker_group).put(set_worker_group))
@@ -511,6 +569,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/account/ssh-keys", get(list_device_keys).post(register_device_key))
                 .route("/account/ssh-keys/{id}", axum::routing::delete(delete_device_key))
                 .route("/instances/{id}/ssh", get(instance_ssh))
+                .route("/instances/{id}/internet-check", post(guest_network::check_instance))
                 .route("/instances/{id}/ssh/certificate", post(ssh_certificate))
                 .route("/instances/{id}/ssh/transport", get(ssh_transport))
                 .route("/instances/{id}", axum::routing::delete(delete_instance))
@@ -574,14 +633,10 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
 }
 
 fn require_edge_token(app: &App, headers: &HeaderMap) -> Result<(), ApiError> {
-    use subtle::ConstantTimeEq;
-    let valid = app.edge_token.as_ref().is_some_and(|token| {
-        headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes())))
-    });
+    let valid = app
+        .edge_token
+        .as_ref()
+        .is_some_and(|token| auth::matches_bearer(headers, token));
     if !valid {
         return Err((StatusCode::UNAUTHORIZED, "Invalid edge credential."));
     }
@@ -890,6 +945,9 @@ async fn domain_settings(State(app): State<App>) -> Result<Json<DomainSettings>,
             default_dns_region: jobs::default_dns_region()?,
             http_port,
             private_load_balancers: private_balancer_suffix(&app.config).is_some(),
+            internal_only_available: app.config.workers.values().any(|worker| {
+                worker.network.is_some() && worker.internal_only_gateway.is_some()
+            }),
         })
     })
     .await
@@ -1024,7 +1082,7 @@ async fn set_cpu_allocation(
 }
 
 async fn worker_capacities(State(app): State<App>) -> Result<Json<Vec<WorkerCapacity>>, ApiError> {
-    read_capacities(app.config, None, false)
+    read_capacities(app.config, None, false, false)
         .await
         .map(Json)
         .map_err(internal)
@@ -1034,6 +1092,7 @@ async fn read_capacities(
     config: Arc<Config>,
     image: Option<&str>,
     lan: bool,
+    internal_only: bool,
 ) -> Result<Vec<WorkerCapacity>> {
     let overrides = task::spawn_blocking(jobs::worker_cpu_allocations).await??;
     let mut probes = tokio::task::JoinSet::new();
@@ -1041,6 +1100,7 @@ async fn read_capacities(
         if image.is_some_and(|image| {
             !worker.images.contains_key(image) || (config.dns.is_some() && worker.network.is_none())
         }) || (lan && !(worker.lan_network.is_some() && worker.network.is_some()))
+            || (internal_only && (worker.network.is_none() || worker.internal_only_gateway.is_none()))
         {
             continue;
         }
@@ -1088,13 +1148,14 @@ async fn choose_worker(
     image: &str,
     size: VmSize,
     lan: bool,
+    internal_only: bool,
     preferred_host: Option<&str>,
     previous_host: Option<&str>,
     placements: &std::collections::BTreeMap<String, i64>,
     monitoring: bool,
 ) -> Result<String> {
     let mut candidates = Vec::new();
-    for worker in read_capacities(config.clone(), Some(image), lan).await? {
+    for worker in read_capacities(config.clone(), Some(image), lan, internal_only).await? {
         let Some(capacity) = worker.capacity.filter(|capacity| capacity.fits(size)) else {
             continue;
         };
@@ -1245,7 +1306,7 @@ async fn job_views(
                         &dns.suffix,
                     )
                 });
-                let public_dns_name = public_zone.as_ref().map(|zone| {
+                let public_dns_name = public_zone.as_ref().filter(|_| !job.internal_only).map(|zone| {
                     crate::dns::public_name(&job.public_dns_label, job.dns_region.as_deref(), zone)
                 });
                 let private_ip = dns_name
@@ -1331,17 +1392,7 @@ async fn set_dns_alias(
     let changed = task::spawn_blocking(move || jobs::set_dns_alias(id, alias))
         .await
         .map_err(internal)?
-        .map_err(|error| {
-            if error
-                .downcast_ref::<postgres::Error>()
-                .and_then(postgres::Error::code)
-                == Some(&postgres::error::SqlState::UNIQUE_VIOLATION)
-            {
-                (StatusCode::CONFLICT, "This DNS name is already assigned.")
-            } else {
-                internal(error)
-            }
-        })?;
+        .map_err(|error| unique_conflict(error, "This DNS name is already assigned."))?;
     if changed {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -1349,6 +1400,16 @@ async fn set_dns_alias(
             StatusCode::NOT_FOUND,
             "No private NIC was found for that VM.",
         ))
+    }
+}
+
+fn unique_conflict(error: anyhow::Error, message: &'static str) -> ApiError {
+    if error.downcast_ref::<postgres::Error>().and_then(postgres::Error::code)
+        == Some(&postgres::error::SqlState::UNIQUE_VIOLATION)
+    {
+        (StatusCode::CONFLICT, message)
+    } else {
+        internal(error)
     }
 }
 
@@ -1362,29 +1423,23 @@ async fn worker_cluster_status(State(app): State<App>) -> Json<Value> {
     let Some(cluster) = &app.config.worker_cluster else {
         return Json(serde_json::json!({ "configured": false, "worker_join_enabled": false }));
     };
-    let worker_join_enabled = cluster.can_join() && app.managed_ssh.is_some();
-    match cluster.version().await {
-        Ok(version) => Json(serde_json::json!({
-            "configured": true,
-            "worker_join_enabled": worker_join_enabled,
-            "endpoint": app.config.kubernetes_edge,
-            "project_access": app.config.project_access.is_some(),
-            "reachable": true,
-            "version": version.git_version,
-            "node_pool": cluster.node_pool,
-        })),
-        Err(error) => {
-            eprintln!("VMOtter Kubernetes worker cluster: {error:#}");
-            Json(serde_json::json!({
-                "configured": true,
-                "worker_join_enabled": worker_join_enabled,
-            "endpoint": app.config.kubernetes_edge,
-            "project_access": app.config.project_access.is_some(),
-                "reachable": false,
-                "node_pool": cluster.node_pool,
-            }))
-        }
+    let version = cluster
+        .version()
+        .await
+        .inspect_err(|error| eprintln!("VMOtter Kubernetes worker cluster: {error:#}"))
+        .ok();
+    let mut status = serde_json::json!({
+        "configured": true,
+        "worker_join_enabled": app.worker_join_enabled(),
+        "endpoint": app.config.kubernetes_edge,
+        "project_access": app.config.project_access.is_some(),
+        "reachable": version.is_some(),
+        "node_pool": cluster.node_pool,
+    });
+    if let Some(version) = version {
+        status["version"] = serde_json::json!(version.git_version);
     }
+    Json(status)
 }
 
 #[derive(Deserialize)]
@@ -1701,7 +1756,7 @@ async fn get_worker_group(
         "state": group,
         "releases": releases,
         "upgrade_targets": upgrade_targets,
-        "configured": app.config.worker_cluster.as_ref().is_some_and(worker_cluster::Cluster::can_join) && app.managed_ssh.is_some(),
+        "configured": app.worker_join_enabled(),
     })))
 }
 
@@ -1738,18 +1793,7 @@ async fn start_worker_rollout(
     Query(query): Query<GroupQuery>,
     Json(target): Json<WorkerUpgradeTarget>,
 ) -> Result<Json<worker_rollout::Rollout>, ApiError> {
-    if !app
-        .config
-        .worker_cluster
-        .as_ref()
-        .is_some_and(worker_cluster::Cluster::can_join)
-        || app.managed_ssh.is_none()
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            "Configure the Kubernetes worker cluster and managed SSH.",
-        ));
-    }
+    app.require_worker_join()?;
     let config = app.config.clone();
     let name = query.name()?;
     task::spawn_blocking(move || {
@@ -1800,18 +1844,7 @@ async fn set_worker_group(
     Query(query): Query<GroupQuery>,
     Json(input): Json<DesiredWorkerGroup>,
 ) -> Result<StatusCode, ApiError> {
-    if !app
-        .config
-        .worker_cluster
-        .as_ref()
-        .is_some_and(worker_cluster::Cluster::can_join)
-        || app.managed_ssh.is_none()
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            "Configure the Kubernetes worker cluster and managed SSH.",
-        ));
-    }
+    app.require_worker_join()?;
     let create = query.create;
     let name = query.name()?;
     if input.desired_count < 0 || (create && input.desired_count == 0) {
@@ -1945,20 +1978,7 @@ async fn save_template(
     let template = task::spawn_blocking(move || templates::save(id, input))
         .await
         .map_err(internal)?
-        .map_err(|error| {
-            if error
-                .downcast_ref::<postgres::Error>()
-                .and_then(postgres::Error::code)
-                == Some(&postgres::error::SqlState::UNIQUE_VIOLATION)
-            {
-                (
-                    StatusCode::CONFLICT,
-                    "A template with this name already exists.",
-                )
-            } else {
-                internal(error)
-            }
-        })?
+        .map_err(|error| unique_conflict(error, "A template with this name already exists."))?
         .ok_or((StatusCode::NOT_FOUND, "Instance template not found."))?;
     Ok(Json(template))
 }
@@ -1975,6 +1995,7 @@ async fn create_job(
     if let Some(job) = previous {
         if job.template_id != Some(input.template_id)
             || job.name != input.name
+            || job.internal_only != input.internal_only
             || job.public_http_port.is_some() != input.publish_http
             || (input.publish_http
                 && input.public_http_port.is_some()
@@ -2015,6 +2036,16 @@ async fn create_job(
             "This template changed. Refresh the template list.",
         ));
     }
+    if input.internal_only && (input.publish_http || !app.config.workers.values().any(|worker| {
+        worker.network.is_some()
+            && worker.internal_only_gateway.is_some()
+            && worker.images.contains_key(&template.image)
+    })) {
+        return Err((
+            StatusCode::CONFLICT,
+            "Internal-only VMs require a compatible worker and cannot publish public HTTPS.",
+        ));
+    }
     let valid_name = input.name.starts_with(|c: char| c.is_ascii_lowercase())
         && input.name.len() <= 41
         && input
@@ -2051,11 +2082,12 @@ async fn create_job(
     }
     let options = jobs::LaunchOptions {
         lan: false,
+        internal_only: input.internal_only,
         template_id: Some(template.id),
         worker_release_id: None,
         worker_group_id: None,
         monitoring_slot: None,
-        public_zone,
+        public_zone: if input.internal_only { None } else { public_zone },
         public_http_port: input
             .publish_http
             .then_some(input.public_http_port.unwrap_or(default_port)),
@@ -2072,20 +2104,7 @@ async fn create_job(
     })
     .await
     .map_err(internal)?
-    .map_err(|error| {
-        if error
-            .downcast_ref::<postgres::Error>()
-            .and_then(postgres::Error::code)
-            == Some(&postgres::error::SqlState::UNIQUE_VIOLATION)
-        {
-            (
-                StatusCode::CONFLICT,
-                "The instance's private or public DNS name is already assigned.",
-            )
-        } else {
-            internal(error)
-        }
-    })?;
+    .map_err(|error| unique_conflict(error, "The instance's private or public DNS name is already assigned."))?;
     enqueue(app, &job);
     Ok(Json(job))
 }
@@ -2216,6 +2235,7 @@ fn enqueue(app: App, job: &Job) {
                         &job.image,
                         job.size,
                         job.lan,
+                        job.internal_only,
                         job.worker_release_id.as_ref().and_then(|_| {
                             app.config
                                 .worker_cluster
@@ -2307,6 +2327,15 @@ async fn execute(
         args.extend(["--image-sha256", &release.image_sha256]);
     }
     let generation = device_keys.map(|keys| keys.generation.to_string());
+    let internal_gateway = if job.internal_only {
+        Some(worker.internal_only_gateway
+            .context("worker has no configured internal-only gateway")?.to_string())
+    } else {
+        None
+    };
+    if let Some(gateway) = &internal_gateway {
+        args.extend(["--internal-only-gateway", gateway]);
+    }
     if let Some(network) = &worker.network {
         args.extend(["--network", network]);
         if let Some(ssh) = &app.managed_ssh {
@@ -2445,6 +2474,14 @@ fn ssh_access(app: &App, headers: &HeaderMap) -> Result<Arc<ssh::Access>, ApiErr
     app.managed_ssh
         .clone()
         .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Managed SSH is disabled."))
+}
+
+fn reserve_ssh_slot(access: &ssh::Access) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    access
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Too many SSH sessions."))
 }
 
 async fn kubernetes_overview(State(app): State<App>) -> Result<Json<Value>, ApiError> {
@@ -2602,7 +2639,7 @@ async fn sync_device_keys(app: &App) -> Result<()> {
         return Ok(());
     };
     for entry in pending {
-        let Ok(_permit) = access.slots.clone().try_acquire_owned() else {
+        let Ok(_permit) = reserve_ssh_slot(access) else {
             break;
         };
         let mut applied = None;
@@ -2647,10 +2684,7 @@ async fn ssh_certificate(
             "An Ed25519 public key is required.",
         )
     })?;
-    let _permit = access
-        .slots
-        .try_acquire()
-        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Too many SSH sessions."))?;
+    let _permit = reserve_ssh_slot(&access)?;
     let target = ssh_target(&app, id).await?;
     let certificate = access
         .certificate(&key, target.id)
@@ -2670,15 +2704,11 @@ async fn ssh_transport(
     upgrade: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, ApiError> {
     let access = ssh_access(&app, &headers)?;
-    let permit = access
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Too many SSH sessions."))?;
+    let permit = reserve_ssh_slot(&access)?;
     let target = ssh_target(&app, id).await?;
     Ok(upgrade
-        .max_message_size(65536)
-        .max_frame_size(65536)
+        .max_message_size(SSH_WEBSOCKET_LIMIT)
+        .max_frame_size(SSH_WEBSOCKET_LIMIT)
         .on_upgrade(move |mut socket| async move {
             let _permit = permit;
             if let Err(error) = ssh::Access::transport(target, app.auth, headers, &mut socket).await
@@ -2696,19 +2726,15 @@ async fn instance_ssh(
     upgrade: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, ApiError> {
     let access = ssh_access(&app, &headers)?;
-    let permit = access
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "Too many SSH sessions."))?;
+    let permit = reserve_ssh_slot(&access)?;
     let target = ssh_target(&app, id).await?;
     let size = (
         size.rows.unwrap_or(24).clamp(2, 300),
         size.cols.unwrap_or(80).clamp(10, 400),
     );
     Ok(upgrade
-        .max_message_size(65536)
-        .max_frame_size(65536)
+        .max_message_size(SSH_WEBSOCKET_LIMIT)
+        .max_frame_size(SSH_WEBSOCKET_LIMIT)
         .on_upgrade(move |mut socket| async move {
             let _permit = permit;
             if let Err(error) = access

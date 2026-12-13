@@ -3,10 +3,8 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const NAMESPACE: &str = "vmotter-project-default";
 const DEPLOYER: &str = "vmotter-deployer";
 
 #[derive(Deserialize)]
@@ -53,19 +51,15 @@ async fn issue(settings: &Settings, kubectl: &FilePath, edge: &str) -> Result<Va
     ensure!(!ca.is_empty(), "project Kubernetes CA is empty");
     let output = timeout(
         Duration::from_secs(12),
-        Command::new(kubectl)
-            .arg("--kubeconfig")
-            .arg(&settings.issuer_kubeconfig)
+        project_kubectl(kubectl, &settings.issuer_kubeconfig, 8)
             .args([
-                "--request-timeout=8s",
                 "--namespace",
-                NAMESPACE,
+                PROJECT_NAMESPACE,
                 "create",
                 "token",
                 DEPLOYER,
                 "--duration=15m",
             ])
-            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -73,20 +67,14 @@ async fn issue(settings: &Settings, kubectl: &FilePath, edge: &str) -> Result<Va
     ensure!(output.status.success(), "project TokenRequest failed");
     let token = std::str::from_utf8(&output.stdout)?.trim();
     expires_within_pilot_limit(token)?;
-    Ok(json!({
-        "apiVersion": "v1",
-        "kind": "Config",
-        "current-context": NAMESPACE,
-        "clusters": [{"name": "vmotter", "cluster": {
-            "server": format!("https://{endpoint}"),
-            "certificate-authority-data": STANDARD.encode(ca),
-            "tls-server-name": settings.tls_server_name,
-        }}],
-        "users": [{"name": DEPLOYER, "user": {"token": token}}],
-        "contexts": [{"name": NAMESPACE, "context": {
-            "cluster": "vmotter", "user": DEPLOYER, "namespace": NAMESPACE,
-        }}],
-    }))
+    Ok(worker_cluster::token_kubeconfig(
+        &endpoint,
+        &settings.tls_server_name,
+        &STANDARD.encode(ca),
+        DEPLOYER,
+        token,
+        Some(PROJECT_NAMESPACE),
+    ))
 }
 
 pub(super) async fn download(

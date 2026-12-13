@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+bridge={{ guest_bridge | quote }}
+uplink=$(ip -4 route show default | awk 'NR == 1 { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i+1); exit } }')
+case "$uplink" in
+    ""|"$bridge"|*[!a-zA-Z0-9_.:-]*)
+        echo "VMOtter requires a default IPv4 route on a separate uplink" >&2
+        exit 1
+        ;;
+esac
+
+nft -f - <<RULES
+table inet vmotter_home
+delete table inet vmotter_home
+table inet vmotter_home {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname "$bridge" ip protocol udp udp dport 67 accept
+        iifname "$bridge" ip daddr {{ guest_ip }} udp dport 53 accept
+        iifname "$bridge" ip daddr {{ guest_ip }} tcp dport 53 accept
+        iifname "$bridge" drop
+    }
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        iifname "$bridge" oifname "$bridge" accept
+        iifname "$bridge" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
+        iifname "$bridge" oifname "$uplink" ip saddr {{ guest_cidr }} ct state { new, established, related } accept
+        iifname "$bridge" drop
+        iifname "$uplink" oifname "$bridge" ip daddr {{ guest_cidr }} ct state { established, related } accept
+        oifname "$bridge" drop
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        iifname "$bridge" oifname "$uplink" ip saddr {{ guest_cidr }} masquerade
+    }
+}
+RULES
+
+ip link show dev "$bridge" >/dev/null 2>&1 || ip link add name "$bridge" type bridge
+ip link set dev "$bridge" mtu {{ guest_mtu }}
+ip addr replace {{ guest_ip }}/24 dev "$bridge"
+ip link set dev "$bridge" up
+sysctl -w net.ipv4.ip_forward=1 >/dev/null

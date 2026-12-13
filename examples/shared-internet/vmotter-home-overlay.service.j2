@@ -1,0 +1,17 @@
+[Unit]
+Description=VMOtter shared guest VXLAN
+Wants=network-online.target
+After=network-online.target nftables.service
+{% if overlay_is_gateway %}
+Requires=vmotter-home-gateway.service
+After=vmotter-home-gateway.service
+{% endif %}
+Before=libvirtd.service virtnetworkd.service libvirt-guests.service
+
+[Service]
+Type=oneshot
+ExecStart={{ guest_config }}/overlay
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

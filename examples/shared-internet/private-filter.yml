@@ -1,0 +1,28 @@
+---
+- name: Write the internal-only IPv4 filter
+  ansible.builtin.template:
+    src: internal-ipv4.xml.j2
+    dest: "{{ guest_config }}/internal-ipv4.xml"
+    mode: '0644'
+  register: internal_ipv4_filter
+
+- name: Write the internal-only interface filter
+  ansible.builtin.copy:
+    src: internal-only.xml
+    dest: "{{ guest_config }}/internal-only.xml"
+    mode: '0644'
+  register: internal_interface_filter
+
+- name: List existing libvirt network filters
+  ansible.builtin.command: virsh --connect qemu:///system nwfilter-list
+  register: network_filters
+  changed_when: false
+  check_mode: false
+
+- name: Install the guest filters in dependency order
+  ansible.builtin.command:
+    argv: [virsh, --connect, "qemu:///system", nwfilter-define, --validate, "{{ guest_config }}/{{ item.file }}.xml"]
+  loop:
+    - {file: internal-ipv4, filter: vmotter-internal-ipv4, updated: "{{ internal_ipv4_filter.changed }}"}
+    - {file: internal-only, filter: vmotter-internal-only, updated: "{{ internal_interface_filter.changed }}"}
+  when: item.updated or item.filter not in network_filters.stdout.split()

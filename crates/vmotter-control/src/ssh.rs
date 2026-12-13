@@ -22,6 +22,18 @@ use tokio::{
 use uuid::Uuid;
 use vmotter_worker::ed25519_key;
 
+const SESSION_HEARTBEAT: Duration = Duration::from_secs(15);
+const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 60);
+const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn session_ping(socket: &mut WebSocket, auth: &Auth, headers: &HeaderMap) -> Result<bool> {
+    if !auth.accepts_session(headers) {
+        return Ok(false);
+    }
+    timeout(SESSION_IO_TIMEOUT, socket.send(Message::Ping(Default::default()))).await??;
+    Ok(true)
+}
+
 pub(crate) struct Access {
     authority: PathBuf,
     pub(crate) public: String,
@@ -32,6 +44,10 @@ pub(crate) struct Target {
     pub(crate) id: Uuid,
     pub(crate) ip: Ipv4Addr,
     pub(crate) host_key: String,
+}
+
+pub(crate) fn valid_probe_hostname(host: &str) -> bool {
+    host.contains('.') && vmotter_edge::valid_hostname(host) && host.parse::<Ipv4Addr>().is_err()
 }
 
 impl Access {
@@ -99,15 +115,15 @@ impl Access {
         let mut guest =
             timeout(Duration::from_secs(8), TcpStream::connect((target.ip, 22))).await??;
         let mut output = [0; 8192];
-        let mut heartbeat = interval(Duration::from_secs(15));
-        let lifetime = sleep(Duration::from_secs(30 * 60));
+        let mut heartbeat = interval(SESSION_HEARTBEAT);
+        let lifetime = sleep(SESSION_LIFETIME);
         tokio::pin!(lifetime);
         loop {
             tokio::select! {
                 received = socket.recv() => {
                     if !auth.accepts_session(&headers) { break; }
                     match received {
-                        Some(Ok(Message::Binary(data))) => timeout(Duration::from_secs(10), guest.write_all(&data)).await??,
+                        Some(Ok(Message::Binary(data))) => timeout(SESSION_IO_TIMEOUT, guest.write_all(&data)).await??,
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                         _ => break,
                     }
@@ -115,11 +131,10 @@ impl Access {
                 size = guest.read(&mut output) => {
                     let size = size?;
                     if size == 0 { break; }
-                    timeout(Duration::from_secs(10), socket.send(Message::Binary(output[..size].to_vec().into()))).await??;
+                    timeout(SESSION_IO_TIMEOUT, socket.send(Message::Binary(output[..size].to_vec().into()))).await??;
                 }
                 _ = heartbeat.tick() => {
-                    if !auth.accepts_session(&headers) { break; }
-                    timeout(Duration::from_secs(10), socket.send(Message::Ping(Default::default()))).await??;
+                    if !session_ping(socket, &auth, &headers).await? { break; }
                 }
                 _ = &mut lifetime => break,
             }
@@ -188,6 +203,36 @@ impl Access {
             ])
             .arg(format!("ubuntu@{}", target.ip));
         Ok((session, command))
+    }
+
+    pub(crate) async fn internet_status(&self, target: &Target, host: &str) -> Result<&'static str> {
+        ensure!(
+            valid_probe_hostname(host),
+            "invalid internet probe hostname"
+        );
+        let (_session, mut command) = self.guest_command(target, false).await?;
+        let script = format!(
+            "command -v getent >/dev/null && command -v curl >/dev/null && command -v timeout >/dev/null || exit 3; \
+             timeout 4s getent ahostsv4 '{host}' >/dev/null || exit 1; \
+             curl -q -4 --noproxy '*' --proto '=https' --silent --max-time 6 --output /dev/null 'https://{host}/' || exit 2"
+        );
+        let status = timeout(
+            Duration::from_secs(20),
+            command
+                .arg(script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await??;
+        Ok(match status.code() {
+            Some(0) => "connected",
+            Some(1) => "dns_failed",
+            Some(2) => "https_failed",
+            _ => "unverified",
+        })
     }
 
     pub(crate) async fn worker_node_ip(
@@ -443,16 +488,16 @@ Match User ubuntu
         let mut diagnostic = [0; 2048];
         let mut stderr_open = true;
         let mut ready = false;
-        let mut heartbeat = interval(Duration::from_secs(15));
-        let lifetime = sleep(Duration::from_secs(30 * 60));
+        let mut heartbeat = interval(SESSION_HEARTBEAT);
+        let lifetime = sleep(SESSION_LIFETIME);
         tokio::pin!(lifetime);
         loop {
             tokio::select! {
                 received = socket.recv() => {
                     if !auth.accepts_session(&headers) { break; }
                     match received {
-                        Some(Ok(Message::Binary(data))) => timeout(Duration::from_secs(10), stdin.write_all(&data)).await??,
-                        Some(Ok(Message::Text(data))) => timeout(Duration::from_secs(10), stdin.write_all(data.as_bytes())).await??,
+                        Some(Ok(Message::Binary(data))) => timeout(SESSION_IO_TIMEOUT, stdin.write_all(&data)).await??,
+                        Some(Ok(Message::Text(data))) => timeout(SESSION_IO_TIMEOUT, stdin.write_all(data.as_bytes())).await??,
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                         _ => break,
                     }
@@ -465,21 +510,20 @@ Match User ubuntu
                         break;
                     }
                     if !ready {
-                        timeout(Duration::from_secs(10), socket.send(Message::Text("ready".into()))).await??;
+                        timeout(SESSION_IO_TIMEOUT, socket.send(Message::Text("ready".into()))).await??;
                         ready = true;
                     }
-                    timeout(Duration::from_secs(10), socket.send(Message::Binary(output[..size].to_vec().into()))).await??;
+                    timeout(SESSION_IO_TIMEOUT, socket.send(Message::Binary(output[..size].to_vec().into()))).await??;
                 }
                 size = stderr.read(&mut diagnostic), if stderr_open => {
                     let size = size?;
                     stderr_open = size != 0;
                     if stderr_open {
-                        timeout(Duration::from_secs(10), socket.send(Message::Binary(diagnostic[..size].to_vec().into()))).await??;
+                        timeout(SESSION_IO_TIMEOUT, socket.send(Message::Binary(diagnostic[..size].to_vec().into()))).await??;
                     }
                 }
                 _ = heartbeat.tick() => {
-                    if !auth.accepts_session(&headers) { break; }
-                    timeout(Duration::from_secs(10), socket.send(Message::Ping(Default::default()))).await??;
+                    if !session_ping(socket, &auth, &headers).await? { break; }
                 }
                 _ = &mut lifetime => break,
             }

@@ -1,0 +1,11 @@
+[Unit]
+Description=VMOtter shared internet DHCP and DNS
+Requires=vmotter-home-gateway.service
+After=vmotter-home-gateway.service
+
+[Service]
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/vmotter/shared-internet/dnsmasq.conf
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

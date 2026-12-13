@@ -14,5 +14,5 @@ pub use inventory::{Instance, instances};
 pub use metrics::{InstanceMetrics, instance_metrics};
 pub use provision::{
     PowerAction, create, create_with_cpu_allocation, create_with_size, create_with_ssh,
-    create_with_ssh_keys, delete, power,
+    create_with_network_policy, create_with_ssh_keys, delete, power,
 };

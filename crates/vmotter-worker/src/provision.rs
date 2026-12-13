@@ -23,6 +23,8 @@ struct Reservation {
     #[serde(default)]
     lan_network: Option<String>,
     #[serde(default)]
+    internal_only_gateway: Option<std::net::Ipv4Addr>,
+    #[serde(default)]
     ssh_user_ca: Option<String>,
     #[serde(default)]
     ssh_key_generation: i64,
@@ -184,6 +186,26 @@ pub fn create_with_ssh_keys(
     ssh_key_generation: i64,
     ssh_device_keys: &[String],
 ) -> Result<Instance> {
+    create_with_network_policy(
+        name, image, storage, os_profile, network, size, lan_network, cpu_allocation_percent,
+        ssh_user_ca, ssh_key_generation, ssh_device_keys, None,
+    )
+}
+
+pub fn create_with_network_policy(
+    name: &str,
+    image: &Path,
+    storage: &Path,
+    os_profile: &str,
+    network: Option<&str>,
+    size: VmSize,
+    lan_network: Option<&str>,
+    cpu_allocation_percent: u16,
+    ssh_user_ca: Option<&str>,
+    ssh_key_generation: i64,
+    ssh_device_keys: &[String],
+    internal_only_gateway: Option<std::net::Ipv4Addr>,
+) -> Result<Instance> {
     ensure!(
         ssh_key_generation >= 0 && (ssh_user_ca.is_some() || ssh_device_keys.is_empty()),
         "registered device keys require managed SSH"
@@ -212,6 +234,14 @@ pub fn create_with_ssh_keys(
         lan_network.is_none() || (network.is_some() && lan_network != network),
         "a LAN interface requires a separate private network"
     );
+    if let Some(gateway) = internal_only_gateway {
+        ensure!(
+            network.is_some() && lan_network.is_none() && gateway.is_private(),
+            "internal-only VMs require a private gateway and one private interface"
+        );
+        virsh(&["nwfilter-dumpxml", "vmotter-internal-only"])
+            .context("install the VMOtter internal-only network filter on this worker")?;
+    }
     let image = image
         .canonicalize()
         .context("locate the verified Ubuntu image")?;
@@ -250,6 +280,7 @@ pub fn create_with_ssh_keys(
                 network: network.map(str::to_owned),
                 size,
                 lan_network: lan_network.map(str::to_owned),
+                internal_only_gateway,
                 ssh_user_ca: ssh_user_ca.clone(),
                 ssh_key_generation,
                 ssh_device_keys,
@@ -263,7 +294,8 @@ pub fn create_with_ssh_keys(
             && reserved.os_profile == os_profile
             && reserved.network.as_deref() == network
             && reserved.size == size
-            && reserved.lan_network.as_deref() == lan_network,
+            && reserved.lan_network.as_deref() == lan_network
+            && reserved.internal_only_gateway == internal_only_gateway,
         "instance already reserved with a different image, OS profile, network, or size"
     );
 
@@ -303,6 +335,9 @@ pub fn create_with_ssh_keys(
         || "none".into(),
         |name| format!("network={name},model=virtio"),
     );
+    if internal_only_gateway.is_some() {
+        private_interface.push_str(",filterref.filter=vmotter-internal-only");
+    }
     if new_reservation {
         let staging = directory.join("instance.tmp");
         fs::write(&staging, serde_json::to_vec(&reserved)?)?;
@@ -379,6 +414,17 @@ pub fn create_with_ssh_keys(
     if let Some(lan_interface) = &lan_interface {
         args.extend(["--network", lan_interface]);
     }
+    let dhcp_parameter = internal_only_gateway.map(|gateway| format!(
+        "xpath.set=./devices/interface/filterref/parameter[2]/@value={gateway}"
+    ));
+    if let Some(dhcp_parameter) = &dhcp_parameter {
+        args.extend([
+            "--xml", "xpath.set=./devices/interface/filterref/parameter[1]/@name=CTRL_IP_LEARNING",
+            "--xml", "xpath.set=./devices/interface/filterref/parameter[1]/@value=dhcp",
+            "--xml", "xpath.set=./devices/interface/filterref/parameter[2]/@name=DHCPSERVER",
+            "--xml", dhcp_parameter,
+        ]);
+    }
     if let Some(seed_arg) = &seed_arg {
         args.extend(["--disk", seed_arg]);
     }
@@ -392,6 +438,17 @@ pub fn create_with_ssh_keys(
 }
 
 fn provisioned(instance: Instance, reserved: &Reservation, directory: &Path) -> Result<Instance> {
+    if let Some(gateway) = reserved.internal_only_gateway {
+        let filter = format!(
+            "/domain/devices[count(interface)=1]/interface/filterref[@filter='vmotter-internal-only'][parameter[@name='CTRL_IP_LEARNING' and @value='dhcp']][parameter[@name='DHCPSERVER' and @value='{gateway}']]"
+        );
+        let id = instance.id.to_string();
+        let definition = virsh(&["dumpxml", &id, "--inactive", "--xpath", &filter])?;
+        ensure!(
+            definition.contains("<filterref"),
+            "internal-only VM has no matching interface filter"
+        );
+    }
     let mut instance = with_network(
         instance,
         reserved.network.as_deref(),
@@ -404,6 +461,7 @@ fn provisioned(instance: Instance, reserved: &Reservation, directory: &Path) -> 
     }
     Ok(instance)
 }
+
 
 fn guest_mac(id: Uuid, prefix: u8) -> String {
     let value = id.as_bytes();

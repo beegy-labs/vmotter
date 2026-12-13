@@ -1,12 +1,133 @@
 # Guest networks and private DNS
 
 VMOtter connects each VM to an active libvirt network selected in
-the worker configuration. The operator configures the Linux bridges,
-VXLAN peers, guest DHCP, and routing on the hosts.
+the worker configuration.
+
+## Shared internet on one host
+
+On Ubuntu with KVM, libvirt, and a local VMOtter service account, use
+the [shared internet playbook](../examples/shared-internet/install.yml).
+Add the host to the Ansible inventory under `vmotter_gateway`. Install the
+`ansible.utils` collection and `netaddr` in the environment running Ansible.
+
+```sh
+ansible-playbook -i inventory.yml examples/shared-internet/install.yml
+```
+
+Set the worker's `network` to `vmotter-home` and add the following
+controller configuration when the controller runs on the same host.
+
+```json
+{
+  "dns": {
+    "suffix": "home.arpa",
+    "leases": "/var/lib/vmotter/shared-internet/leases",
+    "hosts": "/var/lib/vmotter/shared-internet/hosts/instances.hosts"
+  },
+  "guest_network": {
+    "management": "shared",
+    "gateway_host": "gateway-01",
+    "gateway": "172.29.40.1",
+    "prefix": 24,
+    "dhcp_range": ["172.29.40.40", "172.29.40.240"]
+  }
+}
+```
+
+For an existing guest network, use **Admin → Domains → Guest network →
+Register existing network**. Enter the gateway, subnet prefix, and the
+DHCP range if known. The controller stores this registration in PostgreSQL.
+It takes precedence over an external profile in the configuration file.
+An Ansible-managed shared profile stays read-only in Admin.
+
+Configure `dns.leases` on the controller when it can read the existing
+dnsmasq lease file. The remaining address count uses unexpired leases
+inside the registered pool. Registration updates what Admin displays.
+Configure DHCP, DNS, routing, and the workers separately.
+
+The installer starts with `172.29.40.0/24` and chooses another private /24
+from its candidate list if a route overlaps. It gives the gateway the first
+usable address and leases `.40` through `.240`. Set `vmotter_guest_cidr`
+to choose a particular free RFC 1918 /24. Include Pod and Service CIDRs under
+`vmotter_guest_reserved_cidrs` if they are absent from the host routing
+tables. The selected network is written to
+`/etc/vmotter/shared-internet/subnet` so subsequent runs preserve leases
+and reject accidental subnet changes. Set `vmotter_guest_suffix` to match the DNS settings in the
+controller. The playbook binds DHCP and DNS to the guest bridge and uses the
+host's IPv4 default uplink for NAT. A change of uplink interface requires
+restarting `vmotter-home-gateway`. Existing host firewall rules can still
+block traffic and must allow the guest DHCP, DNS, and forward paths.
+LAN and WAN clients cannot initiate routed connections into the guests
+through this gateway. VMs on the same bridge share its layer-2 network.
+
+From a new guest, check `ip -4 route`, resolve an external hostname, and
+run `curl -4 --fail https://example.com`. For Kubernetes, repeat DNS and
+HTTPS checks from a scheduled Pod. The worker VM uses the guest network
+and the configured CNI must route or masquerade Pod traffic through the
+worker's guest IP. For Cilium with BPF masquerading, check that the
+DHCP uplink appears under **Masquerading** in `cilium-dbg status`.
+The Kubernetes project example has an egress policy that permits
+cluster DNS and project-local traffic. Add the
+[internet policy](../examples/kubernetes-project/internet-egress.json)
+to that project's manifests to allow outbound public IPv4 traffic.
+Keep the existing DNS rule and include any additional non-public
+networks in the policy's exclusions when adapting it to another cluster.
+With the [project internet operator](../examples/kubernetes-project/internet-operator.yaml)
+configured, **Console → Connectivity → Pod internet** switches the
+project-wide policy between shared and internal modes. The controller
+uses a dedicated kubeconfig through `project_internet.kubeconfig` and
+an absolute executable path through `project_internet.kubectl`.
+The selected mode covers the project namespace, including its Pods on
+differently placed workers.
+
+For a VM with managed SSH, open its Console details and select
+**Check internet from VM**. VMOtter connects using the VM's active DHCP
+lease and its pinned SSH host key, then checks IPv4 DNS and HTTPS from
+inside the VM. The default probe is `example.com`. Set
+`internet_probe_host` in the controller configuration to use another
+HTTPS hostname with a valid certificate. If the guest cannot be reached
+over managed SSH, the check remains unverified.
+
+### Internal-only VMs
+
+After applying the shared internet playbook, set
+`internal_only_gateway` in each eligible controller worker configuration
+to the private IPv4 address of its DHCP server. For the example network it
+is `172.29.40.1`. The Console offers **Internal only** at launch when at
+least one configured worker supports it.
+
+Libvirt applies the filter at the virtual interface before the VM boots.
+It learns the guest address through DHCP, keeps IPv4 traffic inside the
+guest subnet, and drops IPv6. Private DNS and shared-subnet communication
+remain available. VMOtter omits the public hostname and prevents edge rules
+and public load balancers from publishing an internal-only VM. This mode
+uses a shared subnet. An application listening on another VM can still
+choose to forward traffic outside that subnet.
+
+For launches using the CLI directly, pass
+`--internal-only-gateway 172.29.40.1` with the private network.
 
 ## VXLAN
 
-Use a guest subnet separate from the physical LAN. Create a dedicated
+To expand a shared internet installation, keep exactly one
+`vmotter_gateway` and add KVM hosts to `vmotter_workers`. Assign a
+unique `vmotter_vxlan_address` to each participant, including the
+gateway, using its LAN IPv4 address. Router DHCP reservations keep
+these underlay addresses stable. Allow UDP 4798 between those LAN
+addresses. The VXLAN port is for a trusted LAN.
+
+```sh
+ansible-playbook -i inventory.yml examples/shared-internet/expand.yml
+```
+
+Use the same `vmotter-home` libvirt network for all workers. They share one
+DHCP service, DNS resolver, and NAT gateway. The guest MTU is 1450,
+which requires an underlay MTU of at least 1500. Rerun the playbook
+on every participant after changing a peer address. Existing guests may
+need to renew DHCP after an MTU change.
+
+For an operator-managed multihost network, use a guest subnet separate from
+the physical LAN. Create a dedicated
 bridge on each worker, then attach a VXLAN port with the same VNI and
 UDP destination port on each side. A two-host lab can use unicast peers.
 Choose an MTU that accounts for VXLAN encapsulation and validate it

@@ -1,0 +1,22 @@
+---
+- name: Read active and policy routing tables
+  ansible.builtin.command: ip -4 -json route show table all
+  register: guest_route_output
+  changed_when: false
+  check_mode: false
+
+- name: Record routes and ranges that may overlap a guest subnet
+  ansible.builtin.set_fact:
+    vmotter_conflict_routes: >-
+      {{ (guest_route_output.stdout | from_json | rejectattr('dev', 'undefined') |
+      rejectattr('dev', 'equalto', guest_bridge) | map(attribute='dst') |
+      reject('equalto', 'default') | list +
+      (guest_route_output.stdout | from_json | selectattr('dev', 'undefined') |
+      map(attribute='dst') | reject('equalto', 'default') | list) +
+      guest_reserved_cidrs) | unique }}
+
+- name: Validate reserved IPv4 ranges
+  ansible.builtin.assert:
+    that: (item | ansible.utils.ipv4) is string
+    quiet: true
+  loop: "{{ vmotter_conflict_routes }}"

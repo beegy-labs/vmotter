@@ -104,11 +104,7 @@ impl Auth {
     }
 
     fn accepts_bearer(&self, headers: &HeaderMap) -> bool {
-        headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .is_some_and(|value| bool::from(value.as_bytes().ct_eq(self.token.as_bytes())))
+        matches_bearer(headers, &self.token)
     }
 
     pub(crate) fn accepts_session(&self, headers: &HeaderMap) -> bool {
@@ -147,6 +143,18 @@ fn session_cookie(headers: &HeaderMap) -> Option<Uuid> {
                 .then(|| Uuid::parse_str(value).ok())
                 .flatten()
         })
+}
+
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+}
+
+pub(crate) fn matches_bearer(headers: &HeaderMap, token: &str) -> bool {
+    bearer_token(headers)
+        .is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes())))
 }
 
 pub(crate) fn same_origin(headers: &HeaderMap) -> bool {

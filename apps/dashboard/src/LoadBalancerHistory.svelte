@@ -1,5 +1,5 @@
 <script>
-  import { formatBytes } from './format-bytes.js';
+  import { formatBytes, formatMetricNumber } from './format-metrics.js';
   import HistoryChart from './HistoryChart.svelte';
   import { trafficHistoryPoints, trafficPlotGap } from './history-series.js';
   let { api, id, t } = $props();
@@ -14,11 +14,10 @@
   const labels = {
     requests: 'Requests per minute', error_rate: '5xx rate', received_bytes: 'RX per minute', sent_bytes: 'TX per minute'
   };
-  const formatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 
   function format(value) {
     if (metric === 'received_bytes' || metric === 'sent_bytes') return formatBytes(value);
-    return formatter.format(value) + (metric === 'error_rate' ? '%' : '');
+    return formatMetricNumber(value) + (metric === 'error_rate' ? '%' : '');
   }
   let error = $state('');
 

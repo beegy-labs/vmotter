@@ -1,5 +1,5 @@
 <script>
-  import { formatBytes } from './format-bytes.js';
+  import { formatBytes, formatMetricNumber } from './format-metrics.js';
   import HistoryChart from './HistoryChart.svelte';
   import { counterRate, cpuUtilization, instanceHistoryPoints, instancePlotGap } from './history-series.js';
   let { id, api, t } = $props();
@@ -84,11 +84,9 @@
     return () => cancellation.abort();
   });
 
-  const operationFormatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
-
   function format(value, operations) {
     if (value == null) return '—';
-    return operations ? operationFormatter.format(value) : formatBytes(value);
+    return operations ? formatMetricNumber(value) : formatBytes(value);
   }
 </script>
 
@@ -140,7 +138,7 @@
       {#key historyMetric}
         <HistoryChart points={instanceHistoryPoints(historyRows, historyMetric)} hours={historyHours}
           end={historyEnd} {label} {t} maximumGap={instancePlotGap}
-          format={(value) => historyMetric === 'cpu' ? operationFormatter.format(value) + '%' : format(value, metric?.[2]) + '/s'} />
+          format={(value) => historyMetric === 'cpu' ? formatMetricNumber(value) + '%' : format(value, metric?.[2]) + '/s'} />
       {/key}
       <p>{t('Recorded samples')} · {historyRows.length} <small>({t('Latest 12 shown')})</small></p>
       <div class="table-scroll"><table>

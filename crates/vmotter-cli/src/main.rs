@@ -83,6 +83,9 @@ enum Command {
         /// Optionally attach the guest to the physical LAN DHCP network
         #[arg(long)]
         lan_network: Option<String>,
+        /// Restrict guest traffic to the private network and this DHCP server
+        #[arg(long, conflicts_with = "lan_network")]
+        internal_only_gateway: Option<std::net::Ipv4Addr>,
         #[arg(long)]
         ssh_user_ca: Option<String>,
         #[arg(long, default_value_t = 0)]
@@ -183,6 +186,7 @@ fn main() -> Result<()> {
             os_profile,
             network,
             lan_network,
+            internal_only_gateway,
             ssh_user_ca,
             ssh_key_generation,
             ssh_device_keys,
@@ -201,7 +205,7 @@ fn main() -> Result<()> {
                     "Worker image SHA-256 does not match the published release."
                 );
             }
-            serde_json::to_value(vmotter_worker::create_with_ssh_keys(
+            serde_json::to_value(vmotter_worker::create_with_network_policy(
                 &name,
                 &image,
                 &storage,
@@ -218,6 +222,7 @@ fn main() -> Result<()> {
                 ssh_user_ca.as_deref(),
                 ssh_key_generation,
                 &ssh_device_keys,
+                internal_only_gateway,
             )?)?
         }
         Command::Delete { target, uuid } => {

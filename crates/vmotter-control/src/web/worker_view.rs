@@ -29,10 +29,7 @@ pub(super) async fn read(
     Path(path): Path<String>,
     headers: HeaderMap,
 ) -> Result<([(header::HeaderName, &'static str); 1], Json<Value>), StatusCode> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|s| s.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
+    let token = auth::bearer_token(&headers)
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or(StatusCode::UNAUTHORIZED)?;
     if app

@@ -1,0 +1,13 @@
+[Unit]
+Description=VMOtter shared internet bridge and NAT
+Wants=network-online.target
+After=network-online.target nftables.service
+Before=libvirtd.service virtnetworkd.service libvirt-guests.service
+
+[Service]
+Type=oneshot
+ExecStart=/etc/vmotter/shared-internet/gateway
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

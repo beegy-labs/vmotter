@@ -1,0 +1,135 @@
+---
+- name: Set up shared internet on a single Ubuntu KVM host
+  hosts: vmotter_gateway
+  become: true
+  gather_facts: false
+  vars_files: [defaults.yml]
+  tasks:
+    - name: Validate the DNS suffix
+      ansible.builtin.assert:
+        that:
+          - guest_suffix is match('^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$')
+          - guest_suffix | length <= 190
+
+    - name: Read the current bridge addresses
+      ansible.builtin.command: "ip -4 -json address show dev {{ guest_bridge }}"
+      register: bridge_addresses
+      failed_when: bridge_addresses.rc not in [0, 1]
+      changed_when: false
+      check_mode: false
+
+    - name: Check whether the bridge is already managed by this installer
+      ansible.builtin.stat:
+        path: /etc/systemd/system/vmotter-home-gateway.service
+      register: gateway_unit
+
+    - name: Check bridge ownership and preserve an existing installation's subnet
+      ansible.builtin.assert:
+        that:
+          - >-
+            bridge_addresses.rc != 0 or
+            (gateway_unit.stat.exists and
+            (bridge_addresses.stdout | from_json | map(attribute='addr_info') | flatten |
+            map(attribute='local') | list) == [guest_ip])
+        fail_msg: "Bridge {{ guest_bridge }} already exists with another owner or subnet."
+
+    - name: Verify the VMOtter service account exists
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ service_user }}"
+
+    - name: Find libvirt networks before reserving the network name
+      ansible.builtin.command: virsh --connect qemu:///system net-list --all --name
+      register: networks
+      changed_when: false
+      check_mode: false
+
+    - name: Reserve the libvirt network name for this gateway
+      ansible.builtin.assert:
+        that:
+          - guest_network not in networks.stdout_lines or gateway_unit.stat.exists
+        fail_msg: "Libvirt already has a network named {{ guest_network }}."
+
+    - name: Install gateway packages
+      ansible.builtin.apt:
+        name: [dnsmasq-base, nftables]
+        install_recommends: false
+        policy_rc_d: 101
+        cache_valid_time: 3600
+
+    - name: Create the gateway configuration directory
+      ansible.builtin.file:
+        path: "{{ guest_config }}"
+        state: directory
+        mode: '0755'
+
+    - name: Persist the selected guest subnet
+      ansible.builtin.copy:
+        dest: "{{ guest_config }}/subnet"
+        content: |
+          {{ guest_cidr }}
+        mode: '0644'
+
+    - name: Create service-owned lease and DNS directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ service_user }}"
+        mode: '0750'
+      loop:
+        - "{{ guest_state }}"
+        - "{{ guest_state }}/hosts"
+
+    - name: Create the lease file while preserving existing leases
+      ansible.builtin.file:
+        path: "{{ guest_state }}/leases"
+        state: touch
+        owner: "{{ service_user }}"
+        mode: '0640'
+        access_time: preserve
+        modification_time: preserve
+
+    - name: Install the guest DNS and DHCP configuration
+      ansible.builtin.template:
+        src: dnsmasq.conf.j2
+        dest: "{{ guest_config }}/dnsmasq.conf"
+        mode: '0644'
+        validate: /usr/sbin/dnsmasq --test --conf-file=%s
+      register: dnsmasq_config
+
+    - name: Install the private bridge and firewall script
+      ansible.builtin.template:
+        src: gateway.sh.j2
+        dest: "{{ guest_config }}/gateway"
+        mode: '0755'
+        validate: /bin/sh -n %s
+      register: gateway_config
+
+    - name: Install gateway service units
+      ansible.builtin.copy:
+        src: "{{ item }}.service"
+        dest: "/etc/systemd/system/{{ item }}.service"
+        mode: '0644'
+      loop:
+        - vmotter-home-gateway
+        - vmotter-home-dnsmasq
+      register: units
+
+    - name: Start the guest bridge and forwarding
+      ansible.builtin.systemd_service:
+        name: vmotter-home-gateway
+        daemon_reload: "{{ units.changed }}"
+        enabled: true
+        state: "{{ 'restarted' if gateway_config.changed or units.changed else 'started' }}"
+
+    - name: Start the private DHCP and DNS service
+      ansible.builtin.systemd_service:
+        name: vmotter-home-dnsmasq
+        enabled: true
+        state: "{{ 'restarted' if dnsmasq_config.changed or units.changed else 'started' }}"
+
+    - name: Register the shared network with libvirt
+      ansible.builtin.import_tasks: libvirt.yml
+
+    - name: Install the internal-only guest network filter
+      ansible.builtin.import_tasks: private-filter.yml

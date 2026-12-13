@@ -6,6 +6,7 @@ use uuid::Uuid;
 use vmotter_worker::VmSize;
 
 pub(crate) const UNASSIGNED_WORKER: &str = "auto";
+const JOB_LOCK_SEED: i64 = 45170;
 
 #[derive(Serialize)]
 pub struct Job {
@@ -25,6 +26,7 @@ pub struct Job {
     pub(crate) status: String,
     pub(crate) automatic: bool,
     pub(crate) lan: bool,
+    pub(crate) internal_only: bool,
     pub(crate) dns_alias: Option<String>,
     pub(crate) private_dns_label: String,
     pub(crate) public_dns_label: String,
@@ -37,6 +39,15 @@ pub struct Job {
     pub(crate) size: VmSize,
     error: Option<String>,
     pub(crate) result: Option<serde_json::Value>,
+}
+
+pub(crate) fn vm_size(row: &Row) -> VmSize {
+    VmSize {
+        vcpus: row.get::<_, i32>("vcpus") as u32,
+        memory_mib: row.get::<_, i32>("memory_mib") as u32,
+        root_disk_gib: row.get::<_, i32>("root_disk_gib") as u32,
+        data_disk_gib: row.get::<_, i32>("data_disk_gib") as u32,
+    }
 }
 
 impl From<Row> for Job {
@@ -60,6 +71,7 @@ impl From<Row> for Job {
             status: row.get("status"),
             automatic: row.get("automatic"),
             lan: row.get("lan"),
+            internal_only: row.get("internal_only"),
             dns_alias: dns_alias.filter(|alias| Some(alias) != legacy_alias.as_ref()),
             private_dns_label: row.get("private_dns_label"),
             public_dns_label: row.get("public_dns_label"),
@@ -68,12 +80,7 @@ impl From<Row> for Job {
             public_http_port: row.get("public_http_port"),
             deletion_state: row.get("deletion_state"),
             deletion_error: row.get("deletion_error"),
-            size: VmSize {
-                vcpus: row.get::<_, i32>("vcpus") as u32,
-                memory_mib: row.get::<_, i32>("memory_mib") as u32,
-                root_disk_gib: row.get::<_, i32>("root_disk_gib") as u32,
-                data_disk_gib: row.get::<_, i32>("data_disk_gib") as u32,
-            },
+            size: vm_size(&row),
             error: row.get("error"),
             result: row.get("result"),
         }
@@ -135,6 +142,8 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/025_projects.sql"))?;
     transaction.batch_execute(include_str!("../migrations/026_load_balancer_samples.sql"))?;
     transaction.batch_execute(include_str!("../migrations/027_monitoring.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/028_internal_only.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/029_guest_network.sql"))?;
     transaction.commit()?;
     Ok(())
 }
@@ -301,6 +310,7 @@ pub fn queue_create(request_id: Uuid, host: &str, name: &str, image: &str) -> Re
 #[derive(Default)]
 pub(crate) struct LaunchOptions {
     pub(crate) lan: bool,
+    pub(crate) internal_only: bool,
     pub(crate) template_id: Option<Uuid>,
     pub(crate) worker_release_id: Option<String>,
     pub(crate) worker_group_id: Option<String>,
@@ -332,6 +342,15 @@ pub(crate) fn queue_sized(
     Ok(job)
 }
 
+pub(crate) fn locked_dns_region(tx: &mut postgres::Transaction<'_>) -> Result<Option<String>> {
+    Ok(tx
+        .query_one(
+            "SELECT default_dns_region FROM vmotter.domain_settings WHERE id FOR SHARE",
+            &[],
+        )?
+        .get(0))
+}
+
 pub(crate) fn queue_sized_in(
     transaction: &mut postgres::Transaction<'_>,
     request_id: Uuid,
@@ -352,12 +371,7 @@ pub(crate) fn queue_sized_in(
     );
     let id = Uuid::new_v4();
     let (private_dns_label, public_dns_label) = crate::dns::new_labels();
-    let region: Option<String> = transaction
-        .query_one(
-            "SELECT default_dns_region FROM vmotter.domain_settings WHERE id FOR SHARE",
-            &[],
-        )?
-        .get(0);
+    let region = locked_dns_region(transaction)?;
     let public_hostname = options
         .public_zone
         .as_ref()
@@ -365,8 +379,8 @@ pub(crate) fn queue_sized_in(
     let public_http_port = options.public_http_port.map(i32::from);
     let inserted = transaction.execute(
         "INSERT INTO vmotter.jobs (id, request_id, host, name, image, vcpus, memory_mib, automatic, lan,
-         private_dns_label, public_dns_label, public_hostname, public_http_port, dns_region, template_id, worker_release_id, root_disk_gib, data_disk_gib, worker_group_id, monitoring_slot)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+         private_dns_label, public_dns_label, public_hostname, public_http_port, dns_region, template_id, worker_release_id, root_disk_gib, data_disk_gib, worker_group_id, monitoring_slot, internal_only)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
          ON CONFLICT (request_id) DO NOTHING",
         &[
             &id,
@@ -389,6 +403,7 @@ pub(crate) fn queue_sized_in(
             &(size.data_disk_gib as i32),
             &options.worker_group_id,
             &options.monitoring_slot,
+            &options.internal_only,
         ],
     )?;
     if inserted != 0
@@ -412,6 +427,7 @@ pub(crate) fn queue_sized_in(
             && job.image == image
             && job.size == size
             && job.lan == options.lan
+            && job.internal_only == options.internal_only
             && job.template_id == options.template_id
             && job.worker_release_id == options.worker_release_id
             && job.worker_group_id == options.worker_group_id
@@ -438,19 +454,22 @@ pub(crate) fn get(id: Uuid) -> Result<Option<Job>> {
         .map(Job::from))
 }
 
+fn try_lock_job(client: &mut Client, id: Uuid) -> Result<bool> {
+    Ok(client
+        .query_one(
+            "SELECT pg_try_advisory_lock(hashtextextended($1, $2))",
+            &[&id.to_string(), &JOB_LOCK_SEED],
+        )?
+        .get(0))
+}
+
 /// Keep the database-session lock through dispatch. Restarting the controller releases it.
 pub(crate) fn dispatch(
     id: Uuid,
     execute: impl FnOnce(&mut Client, &mut Job) -> Result<serde_json::Value>,
 ) -> Result<()> {
     let mut client = connect()?;
-    let locked: bool = client
-        .query_one(
-            "SELECT pg_try_advisory_lock(hashtextextended($1, 45170))",
-            &[&id.to_string()],
-        )?
-        .get(0);
-    if !locked {
+    if !try_lock_job(&mut client, id)? {
         return Ok(());
     }
     let Some(mut job) = client
@@ -519,8 +538,8 @@ pub(crate) fn retry(id: Uuid) -> Result<Option<Job>> {
     let mut transaction = client.transaction()?;
     let locked: bool = transaction
         .query_one(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 45170))",
-            &[&id.to_string()],
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1, $2))",
+            &[&id.to_string(), &JOB_LOCK_SEED],
         )?
         .get(0);
     if locked {
@@ -612,13 +631,7 @@ pub(crate) fn next_deletion() -> Result<Option<Uuid>> {
 
 pub(crate) fn dispatch_deletion(id: Uuid, execute: impl FnOnce(&Job) -> Result<()>) -> Result<()> {
     let mut client = connect()?;
-    let locked: bool = client
-        .query_one(
-            "SELECT pg_try_advisory_lock(hashtextextended($1, 45170))",
-            &[&id.to_string()],
-        )?
-        .get(0);
-    if !locked {
+    if !try_lock_job(&mut client, id)? {
         return Ok(());
     }
     let Some(row) = client.query_opt(
