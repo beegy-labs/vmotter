@@ -26,7 +26,6 @@
   import Infrastructure from './features/monitoring/Infrastructure.svelte';
   import AdminFleet from './features/monitoring/AdminFleet.svelte';
   import FleetRegistry from './features/monitoring/FleetRegistry.svelte';
-  import ClusterOverview from './features/vks/ClusterOverview.svelte';
   import WorkerGroup from './features/vks/WorkerGroup.svelte';
   import LogStorageStatus from './features/monitoring/LogStorageStatus.svelte';
   import Monitoring from './features/monitoring/Monitoring.svelte';
@@ -131,7 +130,7 @@
     'instance-metrics': 'Instance metrics', 'balancer-traffic': 'Load balancer traffic',
     instances: 'Instances', launch: 'Launch instance', jobs: 'Tasks', 'ssh-keys': 'SSH access', overview: 'Kubernetes diagnostics', fleet: 'Infrastructure overview', metal: 'Physical servers', vks: 'VKS capacity', 'fleet-hosts': 'KVM hosts', 'fleet-events': 'Events', 'fleet-networks': 'VPCs and network ports', 'log-storage-status': 'Log storage status', 'fleet-registration': 'Host registration', 'network-settings': 'Network settings', 'port-verification': 'Port verification',
     access: 'Access rules', 'load-balancers': 'Load balancers', nodes: 'vCPU allocation', monitoring: 'Log storage & gateways', templates: 'VM templates',
-    domains: 'Domains', account: 'Account', 'worker-group': 'VKS', connectivity: 'Connectivity'
+    domains: 'Domains', 'patch-notes': 'Patch notes', account: 'Account', 'worker-group': 'VKS', connectivity: 'Connectivity'
   };
   let taskStatuses = $derived([...new Set(jobs.map(instanceState))].sort());
   let filteredTasks = $derived(jobs.filter(job => {
@@ -614,6 +613,16 @@
 </script>
 
 
+{#snippet deferredView(load, props)}
+  {#await load()}
+    <p class="muted" role="status">{t('Loading…')}</p>
+  {:then { default: View }}
+    <View {...props} />
+  {:catch failure}
+    <p class="error" role="alert">{t(failure.message)}</p>
+  {/await}
+{/snippet}
+
 {#snippet brand()}
   <div class="brand"><img class="brand-mark" src="/vmotter-mark.png?v=2" alt="" />VMOtter</div>
 {/snippet}
@@ -740,7 +749,9 @@
         {/key}
       {:else if page === 'overview'}
         {#key JSON.stringify([overviewCluster, overviewRegion])}
-          <ClusterOverview {api} {t} cluster={overviewCluster} region={overviewRegion} />
+          {@render deferredView(() => import('./features/vks/ClusterOverview.svelte'), {
+            api, t, cluster: overviewCluster, region: overviewRegion
+          })}
         {/key}
       {:else if page === 'jobs'}
         <header class="page-title">
@@ -812,6 +823,8 @@
         <NetworkEvidence {api} {t} manage />
       {:else if page === 'ssh-keys'}
         <SshAccess {api} {t} instances={networkTargets} bind:id={sshAccessInstanceId} />
+      {:else if page === 'patch-notes' && management}
+        {@render deferredView(() => import('./features/patch-notes/PatchNotes.svelte'), { api, t })}
       {:else if page === 'account'}
         <Account {t} {changePassword} {passwordMax} {passwordMin} {busy} bind:currentPassword bind:newPassword bind:confirmPassword />
       {:else}

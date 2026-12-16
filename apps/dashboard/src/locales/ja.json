@@ -741,5 +741,22 @@
   "Log policy": "ログポリシー",
   "Load balancer traffic": "ロードバランサーの通信量",
   "VPC · DHCP": "VPC · DHCP",
-  "DNS · Edge": "DNS · Edge"
+  "DNS · Edge": "DNS · Edge",
+  "Patch notes": "パッチノート",
+  "New patch note": "新しいパッチノート",
+  "Edit patch note": "パッチノートを編集",
+  "Added": "追加",
+  "Changed": "変更",
+  "Fixed": "修正",
+  "Publish on the homepage": "ホームページに公開",
+  "Patch note history": "パッチノート履歴",
+  "Draft": "下書き",
+  "No patch notes.": "パッチノートはありません。",
+  "Patch note published.": "パッチノートを公開しました。",
+  "Patch note draft saved.": "下書きを保存しました。",
+  "This patch note changed. Refresh before saving.": "パッチノートが変更されました。更新してから保存してください。",
+  "Enter a date, title, and at least one patch note section.": "日付、タイトル、変更内容を入力してください。",
+  "Enter a valid patch note date.": "有効な日付を入力してください。",
+  "Title": "タイトル",
+  "Date": "日付"
 }

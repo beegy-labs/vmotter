@@ -1,6 +1,6 @@
 # VMOtter
 
-**한국어** · [English](README.md) · [프로젝트 홈페이지](https://vmotter.com/)
+**한국어** · [English](README.md) · [프로젝트 홈페이지](https://vmotter.com/) · [패치 노트](https://vmotter.com/patch-notes)
 
 **가지고 있는 KVM 서버로 작은 프라이빗 클라우드를 직접 만든다.**
 

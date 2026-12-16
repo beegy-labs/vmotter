@@ -1,6 +1,6 @@
 # VMOtter
 
-**English** · [한국어](README.ko.md) · [Project homepage](https://vmotter.com/)
+**English** · [한국어](README.ko.md) · [Project homepage](https://vmotter.com/) · [Patch notes](https://vmotter.com/patch-notes)
 
 **Build a small private cloud on the KVM hosts you already have.**
 

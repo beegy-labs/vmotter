@@ -1,3 +1,4 @@
+mod patch_notes;
 mod startup;
 use startup::{Startup, load_startup};
 mod edge_routes;
@@ -453,6 +454,8 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/monitor/{resource}", get(admin_fleet::resources))
                 .route("/kubernetes/overview", get(admin_fleet::legacy_overview));
             let management = Router::new()
+                .route("/settings/patch-notes", get(patch_notes::admin_list).post(patch_notes::create))
+                .route("/settings/patch-notes/{id}", axum::routing::put(patch_notes::update))
                 .route("/settings/fleet-sites", get(fleet_registry::locations).post(fleet_registry::register_site))
                 .route("/settings/fleet-hosts/{id}", axum::routing::put(fleet_registry::update_host))
                 .route("/settings/internal-network", get(internal_network::list).post(internal_network::register))
@@ -595,6 +598,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 combined
             };
             eprintln!("VMOtter listening on {bind}");
+            let router = router.route("/patch-notes", get(patch_notes::public_page));
             axum::serve(TcpListener::bind(bind).await?, router).await?;
             Ok(())
         })

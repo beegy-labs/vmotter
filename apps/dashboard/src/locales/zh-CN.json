@@ -741,5 +741,22 @@
   "Log policy": "日志策略",
   "Load balancer traffic": "负载均衡器流量",
   "VPC · DHCP": "VPC · DHCP",
-  "DNS · Edge": "DNS · Edge"
+  "DNS · Edge": "DNS · Edge",
+  "Patch notes": "更新日志",
+  "New patch note": "新建更新日志",
+  "Edit patch note": "编辑更新日志",
+  "Added": "新增",
+  "Changed": "变更",
+  "Fixed": "修复",
+  "Publish on the homepage": "发布到首页",
+  "Patch note history": "更新日志历史",
+  "Draft": "草稿",
+  "No patch notes.": "暂无更新日志。",
+  "Patch note published.": "更新日志已发布。",
+  "Patch note draft saved.": "草稿已保存。",
+  "This patch note changed. Refresh before saving.": "此更新日志已更改，请刷新后再保存。",
+  "Enter a date, title, and at least one patch note section.": "请输入日期、标题和至少一项变更。",
+  "Enter a valid patch note date.": "请输入有效日期。",
+  "Title": "标题",
+  "Date": "日期"
 }

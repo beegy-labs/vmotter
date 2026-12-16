@@ -6,6 +6,7 @@ const admin = {
     ['DNS · Edge', 'domains', 'access', 'connectivity'],
     ['Log policy', 'monitoring'],
     ['Tasks', 'jobs'],
+    ['Patch notes', 'patch-notes'],
     ['Account', 'account']
   ],
   monitor: [
