@@ -28,49 +28,9 @@ pub fn initialize() -> Result<()> {
     let mut client = connect()?;
     let mut transaction = client.transaction()?;
     transaction.query_one("SELECT pg_advisory_xact_lock(197011, 1)", &[])?;
-    transaction.batch_execute(include_str!("../migrations/001_jobs.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/002_job_result.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/003_job_placement.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/004_edge_policy.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/005_instance_deletion.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/006_worker_cpu_allocation.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/007_instance_domains.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/008_admin_password.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/009_admin_sessions.sql"))?;
-    transaction.batch_execute(include_str!(
-        "../migrations/010_instance_endpoint_labels.sql"
-    ))?;
-    transaction.batch_execute(include_str!("../migrations/011_separate_dns_labels.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/schema_before_dns_backfill.sql"))?;
     backfill_dns_labels(&mut transaction)?;
-    transaction.batch_execute(include_str!("../migrations/012_cloudflare_dns.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/013_dns_regions.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/014_device_ssh_keys.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/015_instance_templates.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/016_worker_releases.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/017_worker_group.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/018_worker_group_template.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/019_worker_membership.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/020_worker_rollout.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/021_worker_retirement.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/022_worker_handoffs.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/023_disk_sizes.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/024_named_groups.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/025_projects.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/026_load_balancer_samples.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/027_monitoring.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/028_internal_only.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/029_guest_network.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/030_internal_network.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/031_network_ports.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/032_monitoring_logs.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/033_fleet_registry.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/034_viewer_sessions.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/035_port_evidence.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/036_observation_snapshots.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/037_dns_sync.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/038_job_execution.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/039_explicit_log_policy.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/040_site_inventory.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/schema_after_dns_backfill.sql"))?;
     transaction.commit()?;
     Ok(())
 }
@@ -105,4 +65,40 @@ fn backfill_dns_labels(transaction: &mut postgres::Transaction<'_>) -> Result<()
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn consolidated_schema_upgrades_existing_dns_labels() -> Result<()> {
+        let mut client = connect()?;
+        client.batch_execute(include_str!("../migrations/schema_before_dns_backfill.sql"))?;
+        let id = Uuid::new_v4();
+        client.execute(
+            "INSERT INTO vmotter.jobs (id, request_id, host, name, image, public_hostname)
+             VALUES ($1, $2, 'node-1', 'legacy', 'ubuntu', 'vm-legacy.example.net')",
+            &[&id, &Uuid::new_v4()],
+        )?;
+        initialize()?;
+        let query = "SELECT name, host, private_dns_label, public_dns_label, public_hostname
+                     FROM vmotter.jobs WHERE id = $1";
+        let row = client.query_one(query, &[&id])?;
+        let private: String = row.get("private_dns_label");
+        let public: String = row.get("public_dns_label");
+        let hostname: String = row.get("public_hostname");
+        assert_eq!(row.get::<_, String>("name"), "legacy");
+        assert_eq!(row.get::<_, String>("host"), "node-1");
+        assert_ne!(private, public);
+        assert_eq!(hostname, format!("{public}.public.example.net"));
+
+        initialize()?;
+        let row = client.query_one(query, &[&id])?;
+        assert_eq!(row.get::<_, String>("private_dns_label"), private);
+        assert_eq!(row.get::<_, String>("public_dns_label"), public);
+        assert_eq!(row.get::<_, String>("public_hostname"), hostname);
+        Ok(())
+    }
 }
