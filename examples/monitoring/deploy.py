@@ -51,10 +51,40 @@ def main():
         }
         inventory_path = root / "inventory.json"
         inventory_path.write_text(json.dumps(inventory))
-        return subprocess.call([
-            "ansible-playbook", "-i", str(inventory_path), "-e", f"@{variables}",
+        extra = []
+        if "logs" in manifest:
+            policy = manifest["logs"]
+            if (type(policy["enabled"]) is not bool or type(policy["days"]) is not int
+                    or not 1 <= policy["days"] <= 30):
+                raise ValueError("invalid log policy")
+            extra = ["-e", json.dumps({
+                "vmotter_log_policy": policy,
+                "vmotter_keep_log_ttl": manifest.get("keep_log_ttl", False),
+            })]
+        playbook = [
+            "ansible-playbook", "-i", str(inventory_path), "-e", f"@{variables}", *extra,
             str(directory / "configure.yml"),
-        ])
+        ]
+        if "logs" not in manifest or not manifest.get("logs_only"):
+            return subprocess.call(playbook)
+
+        verified = subprocess.call([*playbook, "--tags", "log_policy_preflight"])
+        if verified:
+            return verified
+
+        snapshot = root / "collector-configs"
+        snapshot.mkdir(mode=0o700)
+        playbook.extend(["-e", json.dumps({"vmotter_log_policy_snapshot_dir": str(snapshot)})])
+        saved = subprocess.call([*playbook, "--tags", "log_policy_snapshot"])
+        if saved:
+            return saved
+
+        applied = subprocess.call([*playbook, "--tags", "log_policy"])
+        if applied:
+            restored = subprocess.call([*playbook, "--tags", "log_policy_restore"])
+            if restored:
+                print("Failed to restore the previous Collector configuration.", file=sys.stderr)
+        return applied
 
 
 if __name__ == "__main__":

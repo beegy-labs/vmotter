@@ -1,0 +1,135 @@
+---
+- name: Install an isolated subnet on a dedicated lab worker
+  hosts: vmotter_isolated_subnet
+  become: true
+  vars:
+    vmotter_binary: /usr/local/bin/vmotter
+    bridge: "{{ vmotter_subnet_policy.bridge }}"
+    gateway: "{{ vmotter_subnet_policy.dhcp.gateway }}"
+    prefix: "{{ vmotter_subnet_policy.dhcp.prefix }}"
+    gateway_mac: "{{ vmotter_subnet_policy.dhcp.mac | lower }}"
+    service_port: "{{ bridge | regex_replace('^vmo_', 'vms_') }}"
+    state_dir: "/var/lib/vmotter/isolated-network/{{ bridge }}"
+    unit: "vmotter-isolated-{{ bridge }}.service"
+  tasks:
+    - name: Validate the dedicated worker and subnet inputs
+      ansible.builtin.assert:
+        that:
+          - groups['vmotter_isolated_subnet'] | length == 1
+          - bridge is match('^vmo_[a-zA-Z0-9_]{1,11}$')
+          - gateway is match('^[0-9.]+$')
+          - prefix | int >= 8 and prefix | int <= 30
+          - gateway_mac is match('^([a-f0-9]{2}:){5}[a-f0-9]{2}$')
+          - vmotter_binary is match('^/[a-zA-Z0-9_./-]+$')
+
+    - name: Install subnet tools
+      ansible.builtin.apt:
+        name: [iproute2, nftables, dnsmasq-base]
+        state: present
+
+    - name: Create the subnet state directory
+      ansible.builtin.file:
+        path: "{{ state_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Store the controller-generated policy
+      ansible.builtin.copy:
+        dest: "{{ state_dir }}/policy.json"
+        content: "{{ vmotter_subnet_policy | to_nice_json }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart isolated subnet
+
+    - name: Render the DHCP and DNS configuration
+      ansible.builtin.command:
+        argv: ["{{ vmotter_binary }}", bridge-policy, --policy, "{{ state_dir }}/policy.json", --print-dhcp]
+      register: vmotter_dns_config
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Install the validated DHCP and DNS configuration
+      ansible.builtin.copy:
+        dest: "{{ state_dir }}/dnsmasq.conf"
+        content: "{{ vmotter_dns_config.stdout }}\n"
+        mode: "0644"
+        validate: /usr/sbin/dnsmasq --test --conf-file=%s
+      notify: Restart isolated subnet
+      when: not ansible_check_mode
+
+    - name: Install the isolated bridge startup script
+      ansible.builtin.copy:
+        dest: "{{ state_dir }}/start-network"
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          set -eu
+          if /usr/sbin/ip link show dev {{ bridge }} >/dev/null 2>&1; then
+            test -f /run/vmotter-isolated-{{ bridge }}
+            test -d /sys/class/net/{{ bridge }}/bridge
+          else
+            test ! -e /run/netns/{{ bridge }}
+            /usr/sbin/ip link add name {{ bridge }} type bridge
+            touch /run/vmotter-isolated-{{ bridge }}
+          fi
+          test -z "$(/usr/sbin/ip -4 -o address show dev {{ bridge }})"
+          if test ! -e /run/netns/{{ bridge }}; then
+            /usr/sbin/ip netns add {{ bridge }}
+          fi
+          if /usr/sbin/ip link show dev {{ service_port }} >/dev/null 2>&1; then
+            test -e /sys/class/net/{{ bridge }}/brif/{{ service_port }}
+            /usr/sbin/ip -n {{ bridge }} link show dev svc0 >/dev/null
+          else
+            /usr/sbin/ip link add {{ service_port }} type veth peer name svc0 netns {{ bridge }}
+            /usr/sbin/ip link set dev {{ service_port }} master {{ bridge }}
+          fi
+          {{ vmotter_binary }} bridge-policy --policy {{ state_dir }}/policy.json
+          /usr/sbin/ip -n {{ bridge }} link set dev svc0 address {{ gateway_mac }}
+          /usr/sbin/ip -n {{ bridge }} address replace {{ gateway }}/{{ prefix | int }} dev svc0
+          /usr/sbin/ip netns exec {{ bridge }} /usr/sbin/sysctl -q -w net.ipv4.ip_forward=0
+          /usr/sbin/ip -n {{ bridge }} link set dev lo up
+          /usr/sbin/ip -n {{ bridge }} link set dev svc0 up
+          /usr/sbin/ip link set dev {{ service_port }} up
+          /usr/sbin/ip link set dev {{ bridge }} up
+      notify: Restart isolated subnet
+
+    - name: Install the isolated subnet service
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ unit }}"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=VMOtter single-host isolated subnet {{ bridge }}
+          After=network.target
+          Before=libvirtd.service virtqemud.service
+
+          [Service]
+          Type=simple
+          ExecStartPre={{ state_dir }}/start-network
+          ExecStart=/usr/sbin/ip netns exec {{ bridge }} /usr/sbin/dnsmasq --keep-in-foreground --conf-file={{ state_dir }}/dnsmasq.conf --dhcp-leasefile={{ state_dir }}/leases
+          Restart=on-failure
+          RestartSec=3
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart isolated subnet
+
+    - name: Apply service changes before checking startup
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable the isolated subnet
+      ansible.builtin.systemd_service:
+        name: "{{ unit }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+
+  handlers:
+    - name: Restart isolated subnet
+      ansible.builtin.systemd_service:
+        name: "{{ unit }}"
+        state: restarted
+        daemon_reload: true

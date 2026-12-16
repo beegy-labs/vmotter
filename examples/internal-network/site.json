@@ -1,0 +1,16 @@
+{
+  "region": "home",
+  "zone": "home-a",
+  "site": "rack-a",
+  "vpc": "default",
+  "subnet": "guests",
+  "external_prefix": "10.72.0.0/24",
+  "servers": [
+    {
+      "id": "d358d8f8-121c-4a98-8485-18becf329332",
+      "name": "host-01",
+      "worker": "worker-01",
+      "roles": ["compute", "controller", "postgresql"]
+    }
+  ]
+}

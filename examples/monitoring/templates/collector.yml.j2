@@ -21,14 +21,16 @@ processors:
     spike_limit_mib: 48
 
 exporters:
-  clickhouse:
+{% set policy = vmotter_log_policy | default({'enabled': true, 'days': 3}) %}
+{% for signal in (['traces', 'logs'] if policy.enabled else ['traces']) %}
+  {{ 'clickhouse/logs' if signal == 'logs' else 'clickhouse' }}:
     endpoint: "https://{{ hostvars[groups.monitoring_storage[0]].monitoring_hostname }}:8443"
     database: vmotter_otel
     username: vmotter_otel
     password: "${env:VMOTTER_OTEL_CLICKHOUSE_PASSWORD}"
     tls:
       ca_file: /etc/vmotter-otel/db-ca.crt
-    ttl: 168h
+    ttl: {{ policy.days * 24 if signal == 'logs' else 168 }}h
     sending_queue:
       storage: file_storage
       queue_size: 2048
@@ -37,13 +39,17 @@ exporters:
       enabled: true
       max_elapsed_time: 300s
 
+{% endfor %}
+{% if not policy.enabled %}
+  nop: {}
+{% endif %}
 service:
   extensions: [file_storage, health_check]
   pipelines:
     logs:
       receivers: [otlp]
       processors: [memory_limiter]
-      exporters: [clickhouse]
+      exporters: [{{ 'clickhouse/logs' if policy.enabled else 'nop' }}]
     traces:
       receivers: [otlp]
       processors: [memory_limiter]

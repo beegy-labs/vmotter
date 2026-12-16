@@ -91,10 +91,11 @@ destinations, and updates its own Nginx instance and nftables table. It reports
 the applied revision to the controller. Jobs with no active private lease
 are omitted from forwarding rules.
 
-Public DNS entries and routed ingress addresses are provisioned separately.
-TCP rules require an explicitly allowed ingress address. A dedicated ingress
-address can map its default SSH port to one VM. Browser operators can list,
-add and remove edge routes without changing unrelated host forwarding rules.
+TCP rules require an allowed public ingress endpoint. An applied route from
+public TCP 22 to guest TCP 22 can publish the VM's exact DNS-only A record
+through the configured Cloudflare integration. Guests that share one
+public IPv4 use separate forwarded ports. See [guest SSH through the
+Edge](guest-network.md#guest-ssh-through-the-edge).
 
 ## Persistence and service deployment
 

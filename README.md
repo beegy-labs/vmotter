@@ -2,83 +2,91 @@
 
 **English** · [한국어](README.ko.md)
 
-VMOtter is an open-source tool for running Ubuntu VMs on a few KVM
-hosts. Create VMs from the web dashboard and run them on existing Ubuntu
-workers with libvirt. The management node uses PostgreSQL for job history.
+**Build a small private cloud on the KVM hosts you already have.**
 
-## Try it
+VMOtter provisions Ubuntu VMs on KVM and gives you a web console for
+instances and a separate Admin workspace for infrastructure. Start with
+one machine and add workers as you need them.
 
-Install `virtinst`, `qemu-utils`, and `libvirt-clients` on the worker.
-Use an account with access to libvirt and the VM storage directory.
-On the management node, build the CLI and dashboard:
+## Start small
+
+| What you want | What to run |
+| --- | --- |
+| Inspect one KVM host or create a VM locally | The `vmotter` CLI and libvirt |
+| Launch VMs from a browser | Add a Rust controller, local PostgreSQL and the Svelte dashboard |
+| Manage more hosts | Install the same binary on each worker and add its SSH target to `workers` |
+
+[Install on Ubuntu and launch your first VM](docs/install.md) · [Minimal controller configuration](examples/controller.minimal.json)
+
+The Ubuntu worker installer includes Node Exporter for host metrics and reuses existing local exporters.
+
+After configuring the controller and database, run `vmotter doctor --config <file>` to check worker connectivity and storage.
+
+Already have a configured KVM host? From the repository root, try two read-only checks.
 
 ```sh
 cargo build --locked
-npm --prefix apps/dashboard ci
-npm --prefix apps/dashboard run build
+target/debug/vmotter capacity
+target/debug/vmotter instances
 ```
 
-Install the `vmotter` binary on the workers and verify their SSH host
-keys. Copy [the example config](examples/controller.json) outside the
-repository and set the worker addresses, storage paths, and verified
-Ubuntu images. Keep the original qcow2 images in place because the
-VMs use them as backing files.
+## How it works
 
-Set `VMOTTER_DATABASE_URL` to a PostgreSQL Unix socket connection and
-`VMOTTER_ADMIN_TOKEN` to a random token of at least 32 characters. Sign in as `admin` with the
-token, or set `VMOTTER_ADMIN_PASSWORD_HASH` to use a separate Argon2id
-password hash. Set a separate password before exposing the dashboard
-through an HTTPS proxy.
+```text
+Browser → VMOtter controller → PostgreSQL on a local Unix socket
+               └── SSH → vmotter on each KVM host → libvirt → Ubuntu VMs
+```
 
-Change the administrator password under **Settings → Account**. The change
-revokes active sessions. Password hashes and sessions are stored in
-PostgreSQL, so users stay signed in after controller restarts. The dashboard uses the browser language by default and remembers its language
-selector between visits.
+The controller picks a worker with the requested image and enough CPU and
+memory. Disks stay on that host. The worker CLI runs on demand over SSH.
+A controller and worker can share one machine.
+
+**Console** is where you launch instances, inspect usage and connect to
+guests. **Admin** shows the fleet, host registrations, events, tasks,
+templates and network settings. Both share one dashboard by default.
+
+Use **Manage** to change settings and **Monitor** to inspect capacity or
+traffic. [Preview Admin and Console](https://vmotter.com/) with read-only
+screenshots from a sample installation.
+
+## Connect to a VM with SSH
+
+For a VM with an applied Edge route from its public IPv4 address on TCP
+22 to guest TCP 22 and a published public DNS record, use OpenSSH:
 
 ```sh
-target/debug/vmotter serve --config /path/to/controller.json
+ssh ubuntu@a1b2c3d4e5f6g7h8.seoul.public.example.com
 ```
 
-Open `http://127.0.0.1:8088` on the management node or via an SSH
-tunnel. Choose a VM template to launch an instance. VMOtter selects the worker.
-In **VM templates**, edit the images and sizes available for future launches.
-
-For separate HTTPS dashboards, set `dashboard_hosts.console` and
-`dashboard_hosts.admin` in the controller config. Send each hostname to
-the controller with its own verified Host header. The instance console
-handles instances, SSH keys, and load balancers. The infrastructure dashboard handles
-task history, VM templates, node capacity, networking, and account settings.
-
-In the instance console, open **SSH keys** or the SSH section of the VM
-launch form. Paste an Ed25519 or RSA public key, or select a PEM or public
-key file. The browser extracts the public key locally. VMOtter adds the key to `ubuntu` on new VMs and syncs reachable managed
-VMs. Removing a key revokes it when each managed guest next syncs. Keep
-the private key on the device. With network access to the VM and the
-device's default SSH key, use `ssh ubuntu@VM_HOSTNAME`.
-
-Select **Open browser SSH** to open a terminal in the console.
-The VMOtter CLI also supports access over the console HTTPS endpoint:
+Use the VM's public hostname and a key authorized for its `ubuntu` account.
+OpenSSH connects through the Edge with no VMOtter CLI or Console login.
+If VMs share a public IPv4 address, use the VM's assigned external port:
 
 ```sh
-vmotter ssh --console https://console.example.com VM_NAME_OR_UUID
+ssh -p 2201 ubuntu@ssh.example.com
 ```
 
-Use the console's `admin` password at the prompt. VMOtter issues a temporary
-SSH certificate and connects to the VM's private DHCP address over HTTPS.
-Set `ssh_user_ca` to the path of an Ed25519 CA created for guest SSH, configure
-private DHCP, and enable WebSocket upgrades in the console proxy. Existing
-VMs must have the guest SSH configuration before they can connect.
+Console also provides browser SSH. See [guest SSH through the Edge](docs/guest-network.md#guest-ssh-through-the-edge) for routing, DNS and authentication.
 
-Set a new worker's initial vCPU allocation with `cpu_allocation_percent` in
-its registration config, or change it under **Nodes** after registration.
-The default is 100%. VMOtter reserves one logical CPU on workers with more
-than two, then applies the percentage to the remaining CPU count. The vCPU
-budget includes stopped VMs. Changes under **Nodes** persist in PostgreSQL
-and override the registration value.
+## Add what you need
 
-[Guest networking and DNS](docs/guest-network.md) ·
-[Release scope](docs/scope.md)
+- [Private DHCP, DNS, shared internet and load balancing](docs/guest-network.md)
+- [Isolated subnet on a single host](examples/internal-network/README.md)
+- [Project access to an existing Kubernetes cluster](examples/kubernetes-project/README.md)
+- [VM and load balancer history in ClickHouse](examples/clickhouse/README.md)
+- [OpenTelemetry gateways and log retention](examples/monitoring/README.md)
 
-## License
+The basic VM path runs without Ansible, Kubernetes, OpenTelemetry or
+ClickHouse. Use `worker_cluster` for the cluster whose workers VMOtter manages.
+Fleet can also read reports from additional clusters in `admin_clusters`.
+The isolated subnet example uses the worker CLI. Web placement on managed
+subnets is still under development.
+
+## Make it yours
+
+Follow a VM request from the [dashboard](apps/dashboard/src/App.svelte)
+through the [controller](crates/vmotter-control/src/web.rs) to
+[libvirt provisioning](crates/vmotter-worker/src/provision.rs).
+The [CLI](crates/vmotter-cli/src/main.rs) exposes the host operations directly.
 
 [Apache-2.0](LICENSE)

@@ -1,4 +1,35 @@
 ---
+- name: Check managed log verification before changing gateways
+  hosts: localhost
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  tags: [log_policy, log_policy_preflight]
+  tasks:
+    - name: Require ingestion verification for a managed log policy
+      ansible.builtin.assert:
+        that:
+          - monitoring_probe_ingestion | default(true) | bool
+        fail_msg: Managed log policies require OTLP ingestion verification.
+      when: vmotter_log_policy is defined
+
+    - name: Check the Controller's OTLP probe certificate files
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        get_attributes: false
+        get_checksum: false
+        get_mime: false
+      loop:
+        - "{{ monitoring_otlp_server_ca_file }}"
+        - "{{ monitoring_otlp_probe_cert_file }}"
+        - "{{ monitoring_otlp_probe_key_file }}"
+      register: probe_file
+      failed_when: >-
+        not (probe_file.stat.isreg | default(false) and probe_file.stat.readable | default(false)
+        and probe_file.stat.size | default(0) > 0)
+      when: vmotter_log_policy is defined
+      no_log: true
+
 - name: Configure the private monitoring store
   hosts: monitoring_storage
   become: true
@@ -214,6 +245,7 @@
       notify: Restart Collector
 
     - name: Render the OTLP gateway configuration
+      tags: [log_policy]
       ansible.builtin.template:
         src: collector.yml.j2
         dest: /etc/vmotter-otel/collector.yml
@@ -249,15 +281,18 @@
       notify: Restart Collector
 
     - name: Apply the Collector configuration
+      tags: [log_policy]
       ansible.builtin.meta: flush_handlers
 
     - name: Start the Collector
+      tags: [log_policy]
       ansible.builtin.systemd:
         name: vmotter-monitoring
         enabled: true
         state: started
 
     - name: Check the Collector health endpoint
+      tags: [log_policy]
       ansible.builtin.uri:
         url: http://127.0.0.1:13133/
       register: ready
@@ -272,16 +307,33 @@
         daemon_reload: true
         state: restarted
 
-- name: Verify log ingestion from the deployment runner
+- name: Verify telemetry and apply the log retention policy
   hosts: monitoring_storage
+  tags: [log_policy]
   any_errors_fatal: true
   tasks:
-    - name: Allocate a unique log marker
+    - name: Allocate unique telemetry markers
       ansible.builtin.set_fact:
         probe_marker: "vmotter-monitoring-{{ lookup('ansible.builtin.password', '/dev/null', length=24, chars=['ascii_lowercase', 'digits']) }}"
-        probe_time_unix_nano: "{{ now(utc=true, fmt='%s') }}000000000"
+        probe_trace_id: "{{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['abcdef0123456789']) }}"
+        probe_time_unix_nano: "{{ lookup('ansible.builtin.pipe', 'date +%s') }}000000000"
 
-    - name: Send a test log to every private gateway using mutual TLS
+    - name: Send telemetry markers to every private gateway using mutual TLS
+      delegate_to: localhost
+      become: false
+      vars:
+        gateway: "{{ item.0 }}"
+        signal: "{{ item.1 }}"
+        marker: "{{ probe_marker }}-{{ gateway }}"
+        log_payload: >-
+          {{ {'resourceLogs': [{'scopeLogs': [{'logRecords': [{
+          'timeUnixNano': probe_time_unix_nano | string,
+          'body': {'stringValue': marker}}]}]}]} }}
+        trace_payload: >-
+          {{ {'resourceSpans': [{'scopeSpans': [{'spans': [{
+          'traceId': probe_trace_id, 'spanId': ((probe_trace_id ~ gateway) | hash('sha256'))[:16],
+          'name': marker, 'startTimeUnixNano': probe_time_unix_nano | string,
+          'endTimeUnixNano': (probe_time_unix_nano | int + 1000000) | string}]}]}]} }}
       ansible.builtin.command:
         argv:
           - curl
@@ -291,7 +343,7 @@
           - --max-time
           - '10'
           - --resolve
-          - "{{ hostvars[item].monitoring_hostname }}:4318:{{ hostvars[item].ansible_host }}"
+          - "{{ hostvars[gateway].monitoring_hostname }}:4318:{{ hostvars[gateway].ansible_host }}"
           - --cacert
           - "{{ monitoring_otlp_server_ca_file }}"
           - --cert
@@ -302,13 +354,29 @@
           - 'Content-Type: application/json'
           - --data-binary
           - '@-'
-          - "https://{{ hostvars[item].monitoring_hostname }}:4318/v1/logs"
-        stdin: >-
-          {{ {'resourceLogs': [{'scopeLogs': [{'logRecords': [{
-          'timeUnixNano': probe_time_unix_nano | string,
-          'body': {'stringValue': probe_marker ~ '-' ~ item}}]}]}]} | to_json }}
+          - "https://{{ hostvars[gateway].monitoring_hostname }}:4318/v1/{{ signal }}"
+        stdin: "{{ (log_payload if signal == 'logs' else trace_payload) | to_json }}"
+      register: delivery
+      failed_when: >-
+        delivery.rc != 0 or (delivery.stdout | from_json).get('partialSuccess', {}).get(
+        'rejectedLogRecords' if signal == 'logs' else 'rejectedSpans', 0) | int > 0
       changed_when: false
-      delegate_to: localhost
+      when: monitoring_probe_ingestion | default(true) | bool
+      loop: "{{ groups.monitoring_gateways | product(['logs', 'traces']) | list }}"
+
+    - name: Verify each gateway's trace marker in ClickHouse
+      ansible.builtin.command:
+        argv:
+          - clickhouse-client
+          - --query
+          - "SELECT count() FROM vmotter_otel.otel_traces WHERE TraceId = {trace:String} AND SpanName = {marker:String}"
+          - "--param_trace={{ probe_trace_id }}"
+          - "--param_marker={{ probe_marker }}-{{ item }}"
+      register: trace_probe
+      changed_when: false
+      until: trace_probe.rc == 0 and trace_probe.stdout | int > 0
+      retries: 15
+      delay: 2
       when: monitoring_probe_ingestion | default(true) | bool
       loop: "{{ groups.monitoring_gateways }}"
 
@@ -317,12 +385,95 @@
         argv:
           - clickhouse-client
           - --query
-          - "SELECT count() FROM vmotter_otel.otel_logs WHERE Body = {marker:String}"
+          - "SELECT count() FROM vmotter_otel.otel_logs WHERE Timestamp >= now() - INTERVAL 5 MINUTE AND Body = {marker:String}"
           - "--param_marker={{ probe_marker }}-{{ item }}"
       register: probe
       changed_when: false
       until: probe.rc == 0 and probe.stdout | int > 0
       retries: 15
       delay: 2
-      when: monitoring_probe_ingestion | default(true) | bool
+      when: (monitoring_probe_ingestion | default(true) | bool) and (vmotter_log_policy is not defined or vmotter_log_policy.enabled)
       loop: "{{ groups.monitoring_gateways }}"
+
+    - name: Check the managed log table
+      ansible.builtin.command:
+        argv: [clickhouse-client, --query, "EXISTS TABLE vmotter_otel.otel_logs"]
+      register: log_table
+      changed_when: false
+      when: vmotter_log_policy is defined
+
+    - name: Verify that disabled gateways did not persist the new log markers
+      ansible.builtin.command:
+        argv:
+          - clickhouse-client
+          - --query
+          - "SELECT count() FROM vmotter_otel.otel_logs WHERE Timestamp >= now() - INTERVAL 5 MINUTE AND startsWith(Body, {prefix:String})"
+          - "--param_prefix={{ probe_marker }}-"
+      register: dropped_log_probe
+      changed_when: false
+      failed_when: dropped_log_probe.rc != 0 or dropped_log_probe.stdout | int != 0
+      when:
+        - monitoring_probe_ingestion | default(true) | bool
+        - vmotter_log_policy is defined and not vmotter_log_policy.enabled
+        - log_table.stdout | trim == '1'
+
+    # CREATE TABLE IF NOT EXISTS in the exporter cannot update an existing TTL.
+    - name: Update the existing log TTL only for a managed policy
+      ansible.builtin.command:
+        argv:
+          - clickhouse-client
+          - --query
+          - "ALTER TABLE vmotter_otel.otel_logs MODIFY TTL toDateTime(Timestamp) + INTERVAL {{ vmotter_log_policy.days | int }} DAY DELETE"
+      when:
+        - vmotter_log_policy is defined
+        - log_table.stdout | trim == '1'
+        - not (vmotter_keep_log_ttl | default(false) | bool)
+
+
+- name: Save the current gateway configuration for a policy-only change
+  hosts: monitoring_gateways
+  become: true
+  gather_facts: false
+  tags: [never, log_policy_snapshot]
+  tasks:
+    - name: Save the installed Collector configuration
+      ansible.builtin.fetch:
+        src: /etc/vmotter-otel/collector.yml
+        dest: "{{ vmotter_log_policy_snapshot_dir }}/{{ inventory_hostname }}.yml"
+        flat: true
+        fail_on_missing: true
+      no_log: true
+
+- name: Restore gateway configuration after a failed policy-only change
+  hosts: monitoring_gateways
+  become: true
+  gather_facts: false
+  tags: [never, log_policy_restore]
+  tasks:
+    - name: Restore the previous Collector configuration
+      ansible.builtin.copy:
+        src: "{{ vmotter_log_policy_snapshot_dir }}/{{ inventory_hostname }}.yml"
+        dest: /etc/vmotter-otel/collector.yml
+        owner: root
+        group: vmotter-otel
+        mode: '0640'
+        validate: /opt/vmotter-otel/otelcol-contrib validate --config=%s
+      no_log: true
+      notify: Restart restored Collector
+
+    - name: Apply the restored Collector configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check the restored Collector health endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1:13133/
+      register: restored
+      until: restored.status | default(0) == 200
+      retries: 10
+      delay: 2
+
+  handlers:
+    - name: Restart restored Collector
+      ansible.builtin.systemd:
+        name: vmotter-monitoring
+        state: restarted

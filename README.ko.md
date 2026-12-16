@@ -2,80 +2,87 @@
 
 **한국어** · [English](README.md)
 
-VMOtter는 KVM 호스트 몇 대에서 Ubuntu VM을 돌리기 위한 오픈소스다.
-웹 관리 화면에서 VM을 만들면 기존 Ubuntu 워커가 libvirt로 VM을 실행한다.
-중앙 관리 노드는 작업 이력을 PostgreSQL에 기록한다.
+**가지고 있는 KVM 서버로 작은 프라이빗 클라우드를 직접 만든다.**
 
-## 실행
+VMOtter는 KVM에서 Ubuntu VM을 만들고, 웹에서 인스턴스와 인프라를 관리하는 도구다.
+서버 한 대에서 시작하고 자원이 필요해지면 워커를 추가한다.
 
-워커에 `virtinst`, `qemu-utils`, `libvirt-clients`를 설치한다.
-libvirt와 VM 저장 디렉터리에 접근할 수 있는 계정을 쓴다.
-관리 노드에서 CLI와 웹 화면을 빌드한다.
+## 작게 시작하기
+
+| 하고 싶은 일 | 필요한 구성 |
+| --- | --- |
+| KVM 한 대의 자원을 확인하고 VM 만들기 | `vmotter` CLI와 libvirt |
+| 웹에서 VM 만들기 | Rust 컨트롤러, 로컬 PostgreSQL, Svelte 대시보드 추가 |
+| 서버 여러 대 관리하기 | 각 워커에 같은 바이너리를 설치하고 컨트롤러에 SSH 접속 정보 등록 |
+
+[Ubuntu 설치부터 첫 VM 생성까지](docs/install.ko.md) · [최소 설정 예시](examples/controller.minimal.json)
+
+Ubuntu 워커 설치 스크립트는 물리 서버 지표 수집을 위해 Node Exporter를 함께 설치하며 기존 exporter가 있으면 재사용한다.
+
+컨트롤러 설정과 DB를 준비한 뒤 `vmotter doctor --config <설정 파일>`로 워커 연결과 저장 공간을 확인할 수 있다.
+
+이미 KVM 호스트가 준비되어 있다면 저장소 루트에서 아래 명령으로 가용 자원과 VM 목록을 확인할 수 있다.
 
 ```sh
 cargo build --locked
-npm --prefix apps/dashboard ci
-npm --prefix apps/dashboard run build
+target/debug/vmotter capacity
+target/debug/vmotter instances
 ```
 
-각 워커에 `vmotter` 바이너리를 설치하고 SSH 호스트 키를 확인한다.
-[설정 예시](examples/controller.json)를 저장소 밖에 복사해 워커 주소,
-저장 경로, 검증한 Ubuntu 이미지를 지정한다. VM이 원본 qcow2 이미지를
-참조하므로 이미지 파일은 같은 경로에 둔다.
+## 동작 방식
 
-`VMOTTER_DATABASE_URL`에는 PostgreSQL Unix 소켓 연결 문자열을,
-`VMOTTER_ADMIN_TOKEN`에는 32자 이상의 무작위 토큰을 설정한다.
-`admin` 계정으로 로그인한다. 기본 비밀번호는 이 토큰이다. HTTPS 프록시로
-공개하기 전 `VMOTTER_ADMIN_PASSWORD_HASH`에 별도의 Argon2id 비밀번호 해시를 설정한다.
+```text
+브라우저 → VMOtter 컨트롤러 → 로컬 Unix 소켓으로 PostgreSQL 연결
+                   └── SSH → 각 KVM 호스트의 vmotter → libvirt → Ubuntu VM
+```
+
+컨트롤러는 요청한 이미지가 있고 CPU와 메모리가 충분한 워커를 고른다.
+디스크는 해당 호스트에 남는다. 워커에서는 요청이 있을 때 SSH로 CLI를 실행한다.
+처음에는 한 서버에서 컨트롤러와 워커를 함께 실행해도 된다.
+
+**Console**에서는 VM 생성, 사용량 확인, 게스트 접속을 한다.
+**Admin**에서는 인프라 현황, 호스트 등록 정보, 이벤트, 작업, 템플릿과 네트워크를 관리한다.
+기본 설정에서는 두 영역을 한 대시보드에서 사용한다.
+
+**관리**에서 설정을 변경하고 **모니터**에서 자원과 트래픽을 확인한다.
+[Admin과 Console 미리보기](https://vmotter.com/)에서는 두 화면을 전환하며 예시 환경을 둘러볼 수 있다.
+
+## SSH로 VM에 접속하기
+
+공인 IPv4의 TCP 22를 VM의 TCP 22로 전달하는 Edge 규칙이 적용되고,
+VM의 공개 DNS 레코드가 게시되면 일반 OpenSSH로 접속한다.
 
 ```sh
-target/debug/vmotter serve --config /path/to/controller.json
+ssh ubuntu@a1b2c3d4e5f6g7h8.seoul.public.example.com
 ```
 
-관리 노드에서 `http://127.0.0.1:8088`을 열거나 SSH 터널로 접속한다.
-인스턴스 콘솔에서 VM 템플릿을 선택하면 VMOtter가 워커를 배정한다.
-어드민의 **VM 템플릿**에서 새 인스턴스에 쓸 이미지와 사양을 편집한다.
-
-HTTPS 대시보드를 분리할 때는 컨트롤러의 `dashboard_hosts.console`과
-`dashboard_hosts.admin`에 각 호스트 이름을 설정한다. 인스턴스 콘솔은
-VM, SSH 키, 로드 밸런서를 관리한다. 인프라 콘솔에서 작업 이력, VM 템플릿, 노드,
-네트워크, 관리자 계정을 관리한다.
-
-인스턴스 콘솔의 **SSH 키**나 VM 생성 화면에서 Ed25519 또는 RSA 공개키를
-등록한다. PEM 또는 공개키 파일을 선택하면 브라우저가 공개키만 추출한다.
-VMOtter는 새 VM의
-`ubuntu` 계정에 키를 넣고, 연결 가능한 기존 관리형 VM에도 동기화한다.
-키를 제거하면 각 VM이 다음에 동기화될 때 접속 권한이 사라진다. 개인키는
-기기에 둔다. VM에 도달할 수 있는 네트워크에서는 기기의 기본 SSH 키로
-`ssh ubuntu@VM_HOSTNAME`을 실행할 수 있다.
-
-**브라우저에서 SSH 연결**을 눌러 콘솔에서 터미널을 열 수 있다.
-VMOtter CLI를 사용하는 경우 콘솔의 HTTPS 경로로도 접속할 수 있다.
+VM에 할당된 공개 호스트 이름과 `ubuntu` 계정에 등록한 키를 사용한다.
+OpenSSH는 VMOtter CLI나 Console 로그인 없이 Edge를 경유해 접속한다.
+여러 VM이 공인 IPv4를 공유한다면 해당 VM에 배정한 외부 포트를 지정한다.
 
 ```sh
-vmotter ssh --console https://console.example.com VM_NAME_OR_UUID
+ssh -p 2201 ubuntu@ssh.example.com
 ```
 
-프롬프트에는 콘솔의 `admin` 비밀번호를 입력한다. VMOtter가 임시 SSH
-인증서를 발급하고 HTTPS를 통해 VM의 사설 DHCP 주소에 연결한다.
-컨트롤러의 `ssh_user_ca`에 VM 접속용 Ed25519 CA 경로를 설정하고, 사설
-DHCP와 콘솔 프록시의 WebSocket 업그레이드를 활성화한다. 기존 VM은
-게스트에 SSH 설정이 들어 있어야 접속할 수 있다.
+Console에서 브라우저 SSH도 쓸 수 있다. [SSH와 Edge 설정](docs/install.ko.md#ssh와-edge-설정)을 참고한다.
 
-관리자 비밀번호는 **설정 → 계정**에서 바꿀 수 있다. 변경하면 브라우저
-세션이 만료된다. 비밀번호 해시와 세션은 PostgreSQL에 저장되므로 컨트롤러를
-재시작해도 로그인 상태가 유지된다. 콘솔은 처음에
-브라우저 언어를 사용하고, 언어 선택기에서 바꾼 값은 이후 방문에도 유지한다.
+## 필요한 기능만 추가하기
 
-워커 등록 설정의 `cpu_allocation_percent`로 초기 vCPU 할당 배수를 정한다.
-기본값은 100%다. 논리 CPU가 3개 이상이면 호스트용 1개를 먼저 확보하고
-나머지에 배수를 적용한다. 정지한 VM에 할당된 vCPU도 합계에 포함된다.
-**Nodes** 화면에서 저장한 값은 PostgreSQL에 남고 등록 설정의 값보다
-우선한다.
+- [사설 DHCP, DNS와 로드 밸런서](docs/guest-network.md) · [VM과 Pod의 인터넷 공유](docs/shared-internet.ko.md)
+- [단일 호스트 격리 서브넷](examples/internal-network/README.md)
+- [기존 Kubernetes 클러스터의 프로젝트 접근 설정](examples/kubernetes-project/README.md)
+- [ClickHouse로 VM과 로드 밸런서 이력 저장](examples/clickhouse/README.md)
+- [OpenTelemetry 게이트웨이와 로그 보관](examples/monitoring/README.md)
 
-[게스트 네트워크와 DNS](docs/guest-network.md) ·
-[릴리스 범위](docs/scope.md)
+기본 VM 구성은 Ansible, Kubernetes, OpenTelemetry, ClickHouse 없이 동작한다.
+워커를 관리할 클러스터는 `worker_cluster`에 설정한다. 추가 클러스터는
+`admin_clusters`에 등록해 전체 현황에서 보고서를 조회할 수 있다.
+격리 서브넷 예제는 워커 CLI를 사용하며 웹에서 관리형 서브넷으로 배치하는 기능은 개발 중이다.
 
-## 라이선스
+## 직접 고쳐 쓰기
+
+VM 생성 요청을 따라가려면 [대시보드](apps/dashboard/src/App.svelte),
+[컨트롤러](crates/vmotter-control/src/web.rs), [libvirt 실행 코드](crates/vmotter-worker/src/provision.rs)
+순서로 읽으면 된다. 호스트 작업은 [CLI](crates/vmotter-cli/src/main.rs)에서도 실행할 수 있다.
 
 [Apache-2.0](LICENSE)

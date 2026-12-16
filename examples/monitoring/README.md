@@ -62,3 +62,70 @@ This playbook deploys the log and trace pipeline. Verify that the generated
 private endpoints accept traffic from the controller before moving any existing
 production sources. The controller keeps using its current history database and
 the preexisting Collector keeps its configured output until cutover.
+
+## Manage log storage
+
+Deploy the matching runner, playbook and Collector template together. Set
+`monitoring.deployment.manage_logs` to `true` only after the runner supports
+the policy. Existing gateways retain their current configuration until an
+administrator saves a log policy for the active gateways in the default DNS
+region. New gateways use the template default of **on, 3 days** until a
+managed policy is selected. Review the current retention before submitting
+the first policy. Shortening the TTL can permanently remove older data.
+
+In Admin → Management → Log storage & gateways, choose whether to store
+incoming logs and set retention to 1–30 days. Refresh to check the last
+successful deployment. Saving a policy queues a change. It does not certify
+that the gateways have applied it. Turning storage off routes incoming logs
+to the Collector's nop exporter. Existing rows still expire by event timestamp
+during ClickHouse background merges. This is not a disk quota or an immediate
+purge. Local system logs, queued batches, other ingestion paths, traces (7 days)
+and VM/load balancer samples (2 days) have separate lifecycles.
+
+Changing only the policy uses the `log_policy` tasks on existing hosts.
+For a policy-only change, the runner saves each gateway's current Collector
+configuration before editing it. With a managed policy, the playbook checks
+that ingestion verification is enabled and the Controller can read the probe
+credentials before changing any gateway. It sends mTLS probes from the
+Controller and rejects responses that report rejected telemetry. It verifies the resulting
+markers from the ClickHouse host before updating the log table's TTL. If the
+policy play fails, the runner restores the saved Collector configuration and
+reports the failure to the Controller.
+Disabling the editing option or reducing the VM count does not switch off
+log storage. Remove retained gateways from traffic separately. A custom
+deployment command can implement the same manifest contract without Ansible.
+Use the optional logs object with boolean enabled and integer days, honor
+logs_only on unchanged hosts, and return success only after applying the
+policy. The controller trusts that exit status.
+
+## Observe log storage
+
+Add an optional top-level `log_storage` connection to the Controller JSON.
+Point it to the ClickHouse server receiving the OTLP logs. This can be a
+different server from the instance-history endpoint.
+
+```json
+{
+  "log_storage": {
+    "endpoint": "https://logs.example.net:8443/",
+    "netrc": "/etc/vmotter/log-storage.netrc",
+    "ca_certificate": "/etc/vmotter/log-storage-ca.pem"
+  }
+}
+```
+
+The Controller uses fixed SELECT queries against `system.disks`,
+`system.parts` and `system.part_log`. The connection user needs read
+access to those tables. Keep the netrc and any private credentials outside
+the repository. Local HTTP is supported on a loopback endpoint.
+
+Admin shows the disks that hold active log parts and their shared filesystem
+space. The recent write count and bytes cover new parts in a five-minute
+window on the observed server. Availability depends on the part log and
+recent samples. A disk total does not define a storage quota. The last
+successful measurement remains visible if collection later fails.
+
+Set `VMOTTER_VIEWER_PASSWORD_HASH` to an Argon2id hash to enable the
+optional `viewer` account on the Admin or combined surface. It can read
+the fleet and storage status. Its sessions have no configuration or
+Console access.
