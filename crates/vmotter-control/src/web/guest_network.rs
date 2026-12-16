@@ -1,4 +1,4 @@
-use super::{ApiError, App, internal, jobs, reserve_ssh_slot, ssh_access, ssh_target};
+use super::{ApiError, App, internal, reserve_ssh_slot, ssh_access, ssh_target};
 use anyhow::{Result, ensure};
 use axum::{
     Json,
@@ -23,7 +23,7 @@ pub(super) struct Settings {
     gateway_host: String,
     gateway: Ipv4Addr,
     prefix: u8,
-    dhcp_range: Option<[Ipv4Addr; 2]>,
+    pub(super) dhcp_range: Option<[Ipv4Addr; 2]>,
 }
 
 impl Settings {
@@ -68,9 +68,38 @@ impl Settings {
         Ok(())
     }
 
+    pub(super) fn prefix(&self) -> String {
+        format!("{}/{}", Ipv4Addr::from(self.network()), self.prefix)
+    }
+
     fn network(&self) -> u32 {
         u32::from(self.gateway) & (u32::MAX << (32 - self.prefix))
     }
+}
+
+pub(super) fn effective_settings(
+    db: &mut impl postgres::GenericClient,
+    configured: Option<&Settings>,
+) -> Result<Option<Settings>> {
+    let registered = if Settings::registration_available(configured) {
+        db.query_opt("SELECT settings FROM vmotter.guest_network WHERE id", &[])?
+            .map(|row| serde_json::from_value::<Settings>(row.get(0)))
+            .transpose()?
+    } else {
+        None
+    };
+    let settings = registered.or_else(|| configured.cloned());
+    if let Some(settings) = &settings {
+        settings.validate()?;
+    }
+    Ok(settings)
+}
+
+pub(super) fn registered_prefix(
+    db: &mut impl postgres::GenericClient,
+    configured: Option<&Settings>,
+) -> Result<Option<String>> {
+    Ok(effective_settings(db, configured)?.map(|settings| settings.prefix()))
 }
 
 #[derive(Serialize)]
@@ -87,21 +116,8 @@ pub(super) async fn status(State(app): State<App>) -> Result<Json<Status>, ApiEr
     let response = tokio::task::spawn_blocking(move || -> Result<_> {
         let configured = &app.config.guest_network;
         let registration_available = Settings::registration_available(configured.as_ref());
-        let registered = if registration_available {
-            jobs::connect()?
-                .query_opt("SELECT settings FROM vmotter.guest_network WHERE id", &[])?
-                .map(|row| serde_json::from_value::<Settings>(row.get(0)))
-                .transpose()?
-        } else {
-            None
-        };
-        let settings = registered.or_else(|| configured.clone());
-        if let Some(settings) = &settings {
-            settings.validate()?;
-        }
-        let subnet = settings
-            .as_ref()
-            .map(|network| format!("{}/{}", Ipv4Addr::from(network.network()), network.prefix));
+        let settings = effective_settings(&mut crate::storage::connect()?, configured.as_ref())?;
+        let subnet = settings.as_ref().map(Settings::prefix);
         let range = settings.as_ref().and_then(|settings| settings.dhcp_range);
         let leases = app
             .config
@@ -153,18 +169,35 @@ pub(super) async fn register(
             "The address differs from the DHCP gateway configured on a worker.",
         ));
     }
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let value = serde_json::to_value(settings)?;
-        jobs::connect()?.execute(
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let prefix = settings.prefix();
+        let value = serde_json::to_value(settings).map_err(internal)?;
+        let mut client = crate::storage::connect().map_err(internal)?;
+        let mut tx = client.transaction().map_err(internal)?;
+        super::internal_network::lock_prefix_changes(&mut tx).map_err(internal)?;
+        if tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM vmotter.subnets WHERE (external_dhcp AND prefix <> $1::text::cidr) OR (NOT external_dhcp AND prefix && $1::text::cidr))",
+                &[&prefix],
+            )
+            .map_err(internal)?
+            .get(0)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "The guest network overlaps a registered subnet.",
+            ));
+        }
+        tx.execute(
             "INSERT INTO vmotter.guest_network (id, settings) VALUES (true, $1)
              ON CONFLICT (id) DO UPDATE SET settings = EXCLUDED.settings",
             &[&value],
-        )?;
-        Ok(())
+        )
+        .map_err(internal)?;
+        tx.commit().map_err(internal)
     })
     .await
-    .map_err(internal)?
-    .map_err(internal)?;
+    .map_err(internal)??;
     status(State(app)).await
 }
 

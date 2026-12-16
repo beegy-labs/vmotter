@@ -1,0 +1,157 @@
+use super::*;
+
+pub(super) struct Startup {
+    pub(super) config: Config,
+    pub(super) config_path: PathBuf,
+    pub(super) edge_token: Option<String>,
+    pub(super) managed_ssh: Option<Arc<ssh::Access>>,
+}
+
+pub(super) fn load_startup(config: &FilePath, dashboard: &FilePath) -> Result<Startup> {
+    ensure!(
+        dashboard.join("index.html").is_file(),
+        "build the dashboard before starting the server"
+    );
+    let edge_token = env::var("VMOTTER_EDGE_TOKEN").ok();
+    if let Some(token) = &edge_token {
+        ensure!(
+            token.len() >= 32
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+            "invalid edge credential"
+        );
+    }
+    let config_path = std::path::absolute(config)?;
+    let config: Config = serde_json::from_slice(&fs::read(&config_path)?)
+        .context("read the worker configuration")?;
+    if let Some(settings) = &config.monitoring {
+        settings.validate(&config)?;
+    }
+    if let Some(storage) = &config.log_storage {
+        storage.validate()?;
+    }
+    if let Some(history) = &config.instance_history {
+        history.validate()?;
+    }
+    if let Some(access) = &config.project_access {
+        access.validate()?;
+        ensure!(
+            config.worker_cluster.is_some() && config.kubernetes_edge.is_some(),
+            "project access requires a cluster and edge endpoint"
+        );
+    }
+    if let Some(internet) = &config.project_internet {
+        internet.validate()?;
+    }
+    if let Some(gateway) = &config.project_gateway {
+        gateway.validate()?;
+        ensure!(
+            config.worker_cluster.is_some() && config.dns.is_some() && edge_token.is_some(),
+            "project Gateway requires the cluster, guest leases, and an edge credential"
+        );
+    }
+    ensure!(!config.workers.is_empty(), "configure at least one worker");
+    ensure!(
+        !config.workers.contains_key(jobs::UNASSIGNED_WORKER),
+        "auto is reserved for unassigned jobs"
+    );
+    for worker in config.workers.values() {
+        validate_cpu_allocation_percent(worker.cpu_allocation_percent)
+            .context("invalid worker CPU allocation")?;
+        if let Some(gateway) = worker.internal_only_gateway {
+            ensure!(
+                gateway.is_private() && worker.network.is_some(),
+                "internal-only workers need a private IPv4 gateway and a guest network"
+            );
+        }
+        ensure!(
+            !worker.ssh_target.starts_with('-')
+                && !worker.ssh_target.is_empty()
+                && worker
+                    .ssh_target
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._@-:".contains(&c)),
+            "invalid worker SSH target"
+        );
+        ensure!(
+            worker.binary.is_absolute()
+                && worker.storage.is_absolute()
+                && !worker.images.is_empty()
+                && worker.images.values().all(|image| image.is_absolute()),
+            "worker binary, storage, and image paths must be absolute"
+        );
+    }
+    if let Some(dns) = &config.dns {
+        dns.validate()?;
+    }
+    if let Some(network) = &config.guest_network {
+        network.validate()?;
+    }
+    if let Some(host) = &config.internet_probe_host {
+        ensure!(
+            ssh::valid_probe_hostname(host),
+            "internet_probe_host must be a DNS hostname"
+        );
+    }
+    if let Some(hosts) = &config.dashboard_hosts {
+        hosts.validate()?;
+    }
+    if let Some(zone) = &config.cloudflare_zone {
+        ensure!(
+            config.dns.is_some()
+                && edge_token.is_some()
+                && zone.len() <= 182
+                && zone.contains('.')
+                && vmotter_edge::valid_hostname(zone),
+            "Cloudflare publishing requires a valid zone, private DNS, and an edge agent"
+        );
+    }
+    ensure!(
+        !config.public_vm_https || config.cloudflare_zone.is_some(),
+        "VM HTTPS requires an ingress zone"
+    );
+    let managed_ssh = config
+        .ssh_user_ca
+        .clone()
+        .map(ssh::Access::load)
+        .transpose()?
+        .map(Arc::new);
+    ensure!(
+        managed_ssh.is_none() || config.dns.is_some(),
+        "managed SSH requires private DHCP"
+    );
+    if let Some(cluster) = &config.worker_cluster {
+        cluster.validate()?;
+        if let Some(host) = &cluster.preferred_host {
+            ensure!(
+                config
+                    .workers
+                    .get(host)
+                    .is_some_and(|worker| worker.network.is_some()),
+                "the preferred Kubernetes host must have a private guest network"
+            );
+        }
+    }
+    ensure!(
+        config.admin_clusters.len() <= 64,
+        "configure at most 64 additional clusters"
+    );
+    for (id, cluster) in &config.admin_clusters {
+        ensure!(
+            id != "default" && crate::dns::valid_region(id),
+            "use a DNS label other than default for the cluster ID"
+        );
+        cluster.validate()?;
+        ensure!(
+            cluster.has_authority(),
+            "configure an admission report command for cluster {id}"
+        );
+    }
+    Ok(Startup {
+        config,
+        config_path,
+        edge_token,
+        managed_ssh,
+    })
+}

@@ -52,7 +52,7 @@ impl From<Row> for Template {
 }
 
 pub(crate) fn list(include_disabled: bool) -> Result<Vec<Template>> {
-    Ok(jobs::connect()?
+    Ok(crate::storage::connect()?
         .query(
             "SELECT * FROM vmotter.instance_templates WHERE enabled OR $1
              ORDER BY vcpus, memory_mib, name, id",
@@ -64,7 +64,7 @@ pub(crate) fn list(include_disabled: bool) -> Result<Vec<Template>> {
 }
 
 pub(crate) fn get(id: Uuid) -> Result<Option<Template>> {
-    Ok(jobs::connect()?
+    Ok(crate::storage::connect()?
         .query_opt(
             "SELECT * FROM vmotter.instance_templates WHERE id = $1",
             &[&id],
@@ -87,7 +87,7 @@ pub(crate) fn save(id: Option<Uuid>, input: TemplateInput) -> Result<Option<Temp
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *",
         ),
     };
-    Ok(jobs::connect()?
+    Ok(crate::storage::connect()?
         .query_opt(
             query,
             &[
@@ -105,7 +105,7 @@ pub(crate) fn save(id: Option<Uuid>, input: TemplateInput) -> Result<Option<Temp
 }
 
 pub(crate) fn seed(image: &str) -> Result<()> {
-    let mut client = jobs::connect()?;
+    let mut client = crate::storage::connect()?;
     let mut transaction = client.transaction()?;
     transaction.query_one("SELECT pg_advisory_xact_lock(197011, 1)", &[])?;
     if !transaction
@@ -132,7 +132,7 @@ pub(crate) fn seed(image: &str) -> Result<()> {
 }
 
 pub(crate) fn seed_worker(image: &str) -> Result<()> {
-    jobs::connect()?.execute(
+    crate::storage::connect()?.execute(
         "INSERT INTO vmotter.instance_templates (id, name, image, vcpus, memory_mib)
          VALUES ('df1c800d-f44e-46bf-a239-30f5d8975db7', 'Kubernetes worker', $1, 6, 12288)
          ON CONFLICT DO NOTHING",

@@ -1,0 +1,237 @@
+use super::*;
+
+pub(super) async fn worker_cluster_status(State(app): State<App>) -> Json<Value> {
+    let Some(cluster) = &app.config.worker_cluster else {
+        return Json(serde_json::json!({ "configured": false, "worker_join_enabled": false }));
+    };
+    let version = cluster
+        .version()
+        .await
+        .inspect_err(|error| eprintln!("VMOtter Kubernetes worker cluster: {error:#}"))
+        .ok();
+    let mut status = serde_json::json!({
+        "configured": true,
+        "worker_join_enabled": app.worker_join_enabled(),
+        "endpoint": app.config.kubernetes_edge,
+        "project_access": app.config.project_access.is_some(),
+        "reachable": version.is_some(),
+        "node_pool": cluster.node_pool,
+    });
+    if let Some(version) = version {
+        status["version"] = serde_json::json!(version.git_version);
+    }
+    Json(status)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DesiredWorkerGroup {
+    subnet_id: Option<Uuid>,
+    release_id: String,
+    template_id: Uuid,
+    template_revision: i32,
+    desired_count: i32,
+}
+
+#[derive(Deserialize)]
+pub(super) struct GroupQuery {
+    group: Option<String>,
+    #[serde(default)]
+    create: bool,
+}
+impl GroupQuery {
+    fn name(self) -> Result<String, ApiError> {
+        let name = self.group.unwrap_or_else(|| "default".into());
+        if name.len() > 63 || name.contains('.') || !vmotter_edge::valid_hostname(&name) {
+            return Err((StatusCode::BAD_REQUEST, "Invalid worker group name."));
+        }
+        Ok(name)
+    }
+}
+
+pub(super) async fn list_groups() -> Result<Json<Vec<Value>>, ApiError> {
+    task::spawn_blocking(worker_group::list)
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(internal)
+}
+
+pub(super) async fn get_worker_group(
+    State(app): State<App>,
+    Query(query): Query<GroupQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let name = query.name()?;
+    let group = task::spawn_blocking(move || worker_group::status(&name))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    let releases: &worker_releases::Catalog = &app.config.worker_releases;
+    let upgrade_targets = group
+        .group
+        .as_ref()
+        .map(|current| {
+            releases
+                .keys()
+                .filter(|candidate| {
+                    worker_releases::rollout_stages(releases, &current.release_id, candidate)
+                        .is_ok_and(|stages| !stages.is_empty())
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "state": group,
+        "releases": releases,
+        "upgrade_targets": upgrade_targets,
+        "configured": app.worker_join_enabled(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct WorkerUpgradeTarget {
+    release_id: String,
+}
+
+pub(super) async fn get_worker_rollout(
+    Query(query): Query<GroupQuery>,
+) -> Result<Json<Option<worker_rollout::Rollout>>, ApiError> {
+    let name = query.name()?;
+    task::spawn_blocking(move || worker_rollout::latest(&name))
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(internal)
+}
+
+pub(super) async fn resume_worker_rollout(Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
+    if task::spawn_blocking(move || worker_rollout::resume(id))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err((StatusCode::NOT_FOUND, "Active worker update not found."))
+    }
+}
+
+pub(super) async fn start_worker_rollout(
+    State(app): State<App>,
+    Query(query): Query<GroupQuery>,
+    Json(target): Json<WorkerUpgradeTarget>,
+) -> Result<Json<worker_rollout::Rollout>, ApiError> {
+    app.require_worker_join()?;
+    let config = app.config.clone();
+    let name = query.name()?;
+    task::spawn_blocking(move || {
+        worker_rollout::start(&config.worker_releases, &target.release_id, &name)
+    })
+    .await
+    .map_err(internal)?
+    .map(Json)
+    .map_err(|error| {
+        eprintln!("VMOtter worker rollout: {error:#}");
+        (
+            StatusCode::CONFLICT,
+            "Check worker readiness and the available upgrade path.",
+        )
+    })
+}
+
+pub(super) async fn worker_upgrade_plan(
+    State(app): State<App>,
+    Query(target): Query<WorkerUpgradeTarget>,
+    Query(query): Query<GroupQuery>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let name = query.name()?;
+    let state = task::spawn_blocking(move || worker_group::status(&name))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    let group = state
+        .group
+        .ok_or((StatusCode::CONFLICT, "Configure the worker group first."))?;
+    worker_releases::rollout_stages(
+        &app.config.worker_releases,
+        &group.release_id,
+        &target.release_id,
+    )
+    .map(Json)
+    .map_err(|error| {
+        eprintln!("VMOtter worker upgrade plan: {error:#}");
+        (
+            StatusCode::CONFLICT,
+            "Publish a compatible worker release for each version along the update path.",
+        )
+    })
+}
+
+pub(super) async fn set_worker_group(
+    State(app): State<App>,
+    Query(query): Query<GroupQuery>,
+    Json(input): Json<DesiredWorkerGroup>,
+) -> Result<StatusCode, ApiError> {
+    internal_network::require_legacy_placement(input.subnet_id)?;
+    app.require_worker_join()?;
+    let create = query.create;
+    let name = query.name()?;
+    if input.desired_count < 0 || (create && input.desired_count == 0) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Choose a published worker release and a valid node count.",
+        ));
+    }
+    let image = app
+        .config
+        .worker_releases
+        .get(&input.release_id)
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            "Choose a published worker release.",
+        ))?
+        .image
+        .clone();
+    let applied = task::spawn_blocking(move || {
+        worker_group::set_desired(
+            &name,
+            create,
+            &input.release_id,
+            &image,
+            input.template_id,
+            input.template_revision,
+            input.desired_count,
+        )
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    if !applied {
+        return Err((
+            StatusCode::CONFLICT,
+            "Check the selected template revision. Worker removal and release changes require a rollout.",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn list_worker_releases(State(app): State<App>) -> Json<worker_releases::Catalog> {
+    Json(app.config.worker_releases.clone())
+}
+
+pub(super) async fn kubeconfig(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    let cluster = app
+        .config
+        .worker_cluster
+        .as_ref()
+        .ok_or((StatusCode::CONFLICT, "Kubernetes is not configured."))?;
+    let edge = app.config.kubernetes_edge.as_deref().ok_or((
+        StatusCode::CONFLICT,
+        "Configure the Kubernetes edge endpoint.",
+    ))?;
+    cluster
+        .reader_config(edge)
+        .await
+        .map(Json)
+        .map_err(internal)
+}

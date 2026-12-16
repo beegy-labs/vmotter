@@ -10,7 +10,7 @@ struct Pending {
 }
 
 fn pending_batch() -> Result<Vec<Pending>> {
-    let mut client = jobs::connect()?;
+    let mut client = crate::storage::connect()?;
     client.execute(
         "DELETE FROM vmotter.load_balancer_samples_pending
          WHERE window_start < EXTRACT(EPOCH FROM now()) - 3600",
@@ -30,7 +30,7 @@ fn pending_batch() -> Result<Vec<Pending>> {
 }
 
 fn acknowledge(batch: Vec<Pending>) -> Result<()> {
-    let mut client = jobs::connect()?;
+    let mut client = crate::storage::connect()?;
     let entries = batch
         .iter()
         .map(|sample| {
@@ -91,15 +91,11 @@ pub(super) async fn flush(app: App) {
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct HistoryQuery {
-    hours: Option<u32>,
-}
 
 pub(super) async fn history(
     State(app): State<App>,
     Path(id): Path<Uuid>,
-    Query(query): Query<HistoryQuery>,
+    Query(query): Query<instance_history::HistoryQuery>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let unavailable = (
         StatusCode::NOT_FOUND,
@@ -111,15 +107,9 @@ pub(super) async fn history(
         .as_ref()
         .filter(|config| config.load_balancers)
         .ok_or(unavailable)?;
-    let hours = query.hours.unwrap_or(1);
-    if !matches!(hours, 1 | 24) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Choose a 1-hour or 24-hour window.",
-        ));
-    }
+    let hours = query.hours()?;
     let owned = task::spawn_blocking(move || -> Result<bool> {
-        Ok(jobs::connect()?.query_opt(
+        Ok(crate::storage::connect()?.query_opt(
             "SELECT 1 FROM vmotter.load_balancer_identities WHERE id=$1 AND project_id='default'",
             &[&id],
         )?.is_some())

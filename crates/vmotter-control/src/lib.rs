@@ -1,18 +1,16 @@
-mod gateway_publication;
-mod auth;
-mod cloudflare;
-mod device_keys;
-mod dns;
-mod edge;
-mod jobs;
-mod ssh;
-mod templates;
-mod worker_cluster;
-mod worker_group;
-mod worker_releases;
-mod worker_rollout;
+mod storage;
+pub use storage::initialize;
+mod vks;
+use vks::{worker_cluster, worker_group, worker_releases, worker_rollout};
+mod networking;
+use networking::{cloudflare, dns, edge, gateway_publication};
+mod identity;
+use identity::{auth, device_keys, ssh};
+mod compute;
+use compute::{jobs, templates};
+mod clock;
 
-pub use jobs::{Job, initialize, list, queue_create};
+pub use jobs::{Job, list, queue_create};
 
 mod web;
-pub use web::serve;
+pub use web::{doctor, register_site, serve};

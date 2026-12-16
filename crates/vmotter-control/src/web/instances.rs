@@ -1,0 +1,190 @@
+use super::*;
+
+#[derive(Serialize)]
+pub(super) struct JobView {
+    #[serde(flatten)]
+    job: Job,
+    dns_name: Option<String>,
+    dns_alias_name: Option<String>,
+    public_dns_name: Option<String>,
+    public_dns_linked: bool,
+    public_dns_wildcard: bool,
+    can_edit_dns: bool,
+    private_ip: Option<std::net::Ipv4Addr>,
+    managed_ssh: bool,
+}
+
+pub(super) async fn list_jobs(State(app): State<App>) -> Result<Json<Vec<JobView>>, ApiError> {
+    job_views(app, jobs::list).await
+}
+
+#[derive(Deserialize)]
+pub(super) struct InstanceQuery {
+    #[serde(default)]
+    include_launches: bool,
+}
+
+pub(super) async fn list_instances(
+    State(app): State<App>,
+    Query(query): Query<InstanceQuery>,
+) -> Result<Json<Vec<JobView>>, ApiError> {
+    let mut views = job_views(
+        app,
+        if query.include_launches {
+            jobs::list_console_instances
+        } else {
+            jobs::list_instances
+        },
+    )
+    .await?;
+    views
+        .0
+        .retain(|view| view.job.worker_release_id.is_none() && view.job.worker_group_id.is_none());
+    Ok(views)
+}
+
+pub(super) async fn network_targets(
+    State(app): State<App>,
+) -> Result<Json<Vec<JobView>>, ApiError> {
+    job_views(app, jobs::list_instances).await
+}
+
+pub(super) async fn instance_metrics(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+) -> Result<
+    (
+        [(&'static str, &'static str); 1],
+        Json<vmotter_worker::InstanceMetrics>,
+    ),
+    ApiError,
+> {
+    let unavailable = (StatusCode::NOT_FOUND, "Instance metrics are unavailable.");
+    let job = task::spawn_blocking(move || jobs::get(id))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?
+        .filter(|job| {
+            job.monitoring_slot.is_none()
+                && job.status == "succeeded"
+                && job.deletion_state.is_none()
+        })
+        .ok_or(unavailable)?;
+    let vm = instance_uuid(&job).ok_or(unavailable)?;
+    if !app.config.workers.contains_key(&job.host) {
+        return Err(unavailable);
+    }
+    let metrics = sample_instance(&app.config, &job, vm)
+        .await
+        .map_err(|error| {
+            eprintln!("VMOtter instance metrics: {error:#}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Instance metrics are temporarily unavailable.",
+            )
+        })?;
+    Ok(([("cache-control", "no-store")], Json(metrics)))
+}
+
+pub(super) fn instance_uuid(job: &Job) -> Option<Uuid> {
+    job.result
+        .as_ref()
+        .and_then(|data| data["id"].as_str())
+        .and_then(|id| Uuid::parse_str(id).ok())
+}
+
+pub(super) async fn sample_instance(
+    config: &Config,
+    job: &Job,
+    vm: Uuid,
+) -> Result<vmotter_worker::InstanceMetrics> {
+    let worker = config
+        .workers
+        .get(&job.host)
+        .context("instance host is not configured")?;
+    let stdout = worker_command(config, worker, &["instance-metrics", &vm.to_string()], 10).await?;
+    serde_json::from_slice(&stdout).context("decode instance metrics")
+}
+
+async fn job_views(
+    app: App,
+    load: fn() -> Result<Vec<Job>>,
+) -> Result<Json<Vec<JobView>>, ApiError> {
+    let views = task::spawn_blocking(move || -> Result<Vec<JobView>> {
+        let dns = app.config.dns.as_ref();
+        let published = dns.and_then(|dns| dns.published().ok()).unwrap_or_default();
+        let public_zone = public_zone(&app.config)?;
+        let cloudflare = app
+            .cloudflare
+            .as_ref()
+            .map(|integration| integration.status())
+            .transpose()?
+            .unwrap_or_default();
+        let linked = cloudflare.linked;
+        let wildcards = cloudflare.wildcards;
+        Ok(load()?
+            .into_iter()
+            .map(|job| {
+                let dns_name = dns.map(|dns| {
+                    crate::dns::private_name(
+                        &job.private_dns_label,
+                        job.dns_region.as_deref(),
+                        &dns.suffix,
+                    )
+                });
+                let public_dns_name =
+                    public_zone
+                        .as_ref()
+                        .filter(|_| !job.internal_only)
+                        .map(|zone| {
+                            crate::dns::public_name(
+                                &job.public_dns_label,
+                                job.dns_region.as_deref(),
+                                zone,
+                            )
+                        });
+                let private_ip = dns_name
+                    .as_ref()
+                    .and_then(|name| published.get(name))
+                    .copied();
+                let can_edit_dns = dns.is_some()
+                    && job.deletion_state.is_none()
+                    && job
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result["private_mac"].is_string());
+                let dns_alias_name = dns.and_then(|dns| {
+                    job.dns_alias
+                        .as_ref()
+                        .map(|alias| format!("{alias}.private.{}", dns.suffix))
+                });
+                let managed_ssh = app.managed_ssh.is_some()
+                    && job
+                        .result
+                        .as_ref()
+                        .is_some_and(|result| result["ssh_host_key"].is_string());
+                JobView {
+                    managed_ssh,
+                    can_edit_dns,
+                    dns_alias_name,
+                    dns_name,
+                    public_dns_linked: public_dns_name
+                        .as_ref()
+                        .is_some_and(|name| linked.contains(name)),
+                    public_dns_wildcard: public_zone.as_ref().is_some_and(|zone| {
+                        job.dns_region.as_deref().is_some_and(|region| {
+                            wildcards.contains(&crate::dns::public_name("*", Some(region), zone))
+                        })
+                    }),
+                    public_dns_name,
+                    private_ip,
+                    job,
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    Ok(Json(views))
+}

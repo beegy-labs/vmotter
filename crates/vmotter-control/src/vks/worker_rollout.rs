@@ -47,7 +47,7 @@ pub(crate) fn previous_host(
 }
 
 pub(crate) fn latest(name: &str) -> Result<Option<Rollout>> {
-    Ok(jobs::connect()?
+    Ok(crate::storage::connect()?
         .query_opt(
             "SELECT * FROM vmotter.worker_rollouts WHERE group_id=$1 ORDER BY created_at DESC, id DESC LIMIT 1",
             &[&name],
@@ -56,7 +56,7 @@ pub(crate) fn latest(name: &str) -> Result<Option<Rollout>> {
 }
 
 pub(crate) fn wait_for_finalized_control_plane() -> Result<()> {
-    jobs::connect()?.execute(
+    crate::storage::connect()?.execute(
         "UPDATE vmotter.worker_rollouts SET message = 'Waiting for the kubeadm control plane upgrade to finish' WHERE NOT completed",
         &[],
     )?;
@@ -73,7 +73,7 @@ pub(crate) fn active(tx: &mut Transaction<'_>) -> Result<Option<Rollout>> {
 }
 
 pub(crate) fn start(catalog: &Catalog, target: &str, name: &str) -> Result<Rollout> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     tx.query_one("SELECT pg_advisory_xact_lock(197011, 5)", &[])?;
     let group = tx
@@ -119,7 +119,7 @@ pub(crate) fn start(catalog: &Catalog, target: &str, name: &str) -> Result<Rollo
 
 /// Plans at most one extra VM while the group row is locked.
 pub(crate) fn advance(catalog: &Catalog, server: &str) -> Result<()> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     let Some(group) = tx.query_opt(
         "SELECT template_id, vcpus, memory_mib, root_disk_gib, data_disk_gib FROM vmotter.worker_group WHERE id = (SELECT group_id FROM vmotter.worker_rollouts WHERE NOT completed) FOR UPDATE",
@@ -289,7 +289,7 @@ pub(crate) fn queue_retirement(
 pub(crate) fn replacement_for_removal(
     old: Uuid,
 ) -> Result<(jobs::Job, Vec<crate::edge::LoadBalancerHandoff>)> {
-    let row = jobs::connect()?.query_one(
+    let row = crate::storage::connect()?.query_one(
         "SELECT new.*, step.verified_handoffs FROM vmotter.worker_replacements step
          JOIN vmotter.worker_rollouts run ON run.id = step.rollout_id
          JOIN vmotter.jobs new ON new.id = step.new_job
@@ -316,7 +316,7 @@ pub(crate) fn record_retirement(
 }
 
 pub(crate) fn resume(id: Uuid) -> Result<bool> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     let run = tx.query_opt(
         "SELECT id FROM vmotter.worker_rollouts WHERE id = $1 AND NOT completed FOR UPDATE",

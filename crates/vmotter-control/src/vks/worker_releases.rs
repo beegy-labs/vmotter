@@ -1,4 +1,3 @@
-use crate::jobs;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -101,7 +100,7 @@ pub(crate) fn register(releases: &Catalog, image_available: impl Fn(&str) -> boo
     if releases.is_empty() {
         return Ok(());
     }
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     for (id, release) in releases {
         ensure!(

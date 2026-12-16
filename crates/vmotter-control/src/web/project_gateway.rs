@@ -208,15 +208,11 @@ pub(super) async fn routes(
         ),
     );
     let (gateway, service, routes, nodes) = resources?;
-    let Some(port) = node_port(&gateway, &service) else {
-        return Ok(Vec::new());
-    };
+    let port = node_port(&gateway, &service).context("Gateway NodePort is not ready")?;
     let jobs = task::spawn_blocking(worker_group::provisioned).await??;
     let boundary = observed_at / 5 * 5;
     let from = boundary.saturating_sub(5);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
+    let now = crate::clock::epoch_seconds()?;
     let candidates: Vec<_> = targets(&nodes, &jobs, leases, &cluster.node_pool, port)
         .into_iter()
         .filter(|(_, expiry)| *expiry > now)
@@ -369,6 +365,7 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
     let descriptions = gateway_resources(&app, config);
     let slices = config.get(kubectl, &["-n", PROJECT_NAMESPACE, "endpointslices"]);
     let app_config = Arc::clone(&app.config);
+    let cloudflare = app.cloudflare.clone();
     let inventory = task::spawn_blocking(move || -> Result<_> {
         let (generation, policy) = edge::policy()?;
         let leases = app_config
@@ -376,7 +373,9 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
             .as_ref()
             .context("guest DHCP unavailable")?
             .active_leases()?;
-        Ok((generation, policy, leases, worker_group::provisioned()?))
+        let linked = cloudflare.as_ref().map(|integration| integration.status().map(|status| status.linked)).transpose()?;
+        let confirmation = crate::gateway_publication::current(&mut crate::storage::connect()?, generation)?;
+        Ok((policy, leases, worker_group::provisioned()?, linked, confirmation))
     });
     let (descriptions, slices, inventory) = tokio::join!(descriptions, slices, inventory);
     let (gateway, service, routes, nodes) = descriptions.map_err(|_| {
@@ -385,12 +384,9 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
             "Gateway status is temporarily unavailable.",
         )
     })?;
-    let (generation, policy, leases, jobs) = inventory.map_err(internal)?.map_err(internal)?;
+    let (policy, leases, jobs, linked, confirmation) = inventory.map_err(internal)?.map_err(internal)?;
     let port = node_port(&gateway, &service);
-    let observed_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(internal)?
-        .as_secs();
+    let observed_at = crate::clock::epoch_seconds().map_err(internal)?;
     let sockets: Vec<_> = port
         .map(|port| targets(&nodes, &jobs, &leases, &cluster.node_pool, port))
         .unwrap_or_default()
@@ -399,10 +395,6 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
         .take(vmotter_edge::MAX_BALANCER_TARGETS)
         .map(|(socket, _)| socket)
         .collect();
-    let linked = app
-        .cloudflare
-        .as_ref()
-        .map(|integration| integration.linked());
     let hosts = config
         .hostnames
         .iter()
@@ -426,8 +418,8 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
                     .map(|(route, slices)| endpoint_count(route, slices)),
                 worker_targets: eligible_targets.len(),
                 manual_override,
-                edge: app.gateway_publication.edge_status(
-                    generation,
+                edge: crate::gateway_publication::edge_status(
+                    confirmation.as_ref(),
                     hostname,
                     eligible_targets,
                     observed_at,

@@ -194,6 +194,12 @@ impl Cluster {
         Ok(())
     }
 
+    pub(crate) fn has_authority(&self) -> bool {
+        self.join
+            .as_ref()
+            .is_some_and(|join| join.admission_command.is_some())
+    }
+
     pub(crate) fn can_join(&self) -> bool {
         self.join.is_some()
     }

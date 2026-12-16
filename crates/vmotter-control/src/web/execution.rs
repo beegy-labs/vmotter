@@ -1,0 +1,322 @@
+use super::*;
+
+pub(super) async fn retry_job(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Job>, ApiError> {
+    let job = task::spawn_blocking(move || jobs::retry(id))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?
+        .ok_or((StatusCode::NOT_FOUND, "Job not found."))?;
+    enqueue(app, &job);
+    Ok(Json(job))
+}
+
+pub(super) async fn delete_instance(Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
+    if task::spawn_blocking(move || jobs::request_deletion(id))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?
+    {
+        Ok(StatusCode::ACCEPTED)
+    } else {
+        Err((StatusCode::NOT_FOUND, "Managed instance not found."))
+    }
+}
+
+async fn delete_on_worker(app: &App, job: &Job) -> Result<()> {
+    let config = &app.config;
+    if job.worker_release_id.is_some() {
+        let cluster = config
+            .worker_cluster
+            .as_ref()
+            .context("Kubernetes worker cluster is unavailable")?;
+        let uid = job
+            .worker_node_uid
+            .as_deref()
+            .context("missing previous worker Node UID")?;
+        cluster.ensure_no_local_volumes(&job.name, uid).await?;
+        let id = job.id;
+        let (replacement, verified) =
+            task::spawn_blocking(move || worker_rollout::replacement_for_removal(id)).await??;
+        let vm = replacement
+            .result
+            .as_ref()
+            .and_then(|result| result["id"].as_str())
+            .context("missing replacement worker VM UUID")?
+            .parse::<Uuid>()?;
+        let member = cluster
+            .member(
+                &replacement.name,
+                vm,
+                replacement.worker_node_uid.as_deref(),
+            )
+            .await?;
+        ensure!(
+            member.is_some_and(|member| member.ready),
+            "Replacement worker is no longer ready"
+        );
+        if !verified.is_empty() {
+            probe_load_balancer_replacement(app, replacement.id, vm, &verified).await?;
+        }
+    }
+    let worker = config
+        .workers
+        .get(&job.host)
+        .context("worker no longer configured")?;
+    let id = job
+        .result
+        .as_ref()
+        .and_then(|result| result["id"].as_str())
+        .context("missing VM UUID")?;
+    worker_command(
+        config,
+        worker,
+        &[
+            "delete",
+            &job.name,
+            "--uuid",
+            id,
+            "--storage",
+            worker
+                .storage
+                .to_str()
+                .context("invalid worker storage path")?,
+        ],
+        90,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) fn enqueue(app: App, job: &Job) {
+    if job.status == "succeeded" {
+        return;
+    }
+    let id = job.id;
+    if let Ok(permit) = app.slots.clone().try_acquire_owned() {
+        let runtime = runtime::Handle::current();
+        task::spawn_blocking(move || {
+            let _permit = permit;
+            match jobs::claim_creation(id) {
+                Ok(Some(claim)) => {
+                    if let Err(error) = run_claim(&app, &runtime, claim) {
+                        eprintln!("VMOtter could not dispatch job {id}: {error:#}");
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("VMOtter could not claim job {id}: {error:#}"),
+            }
+        });
+    }
+}
+
+pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobClaim) -> Result<()> {
+    if claim.deletion {
+        return jobs::dispatch_deletion(claim, |job| runtime.block_on(delete_on_worker(app, job)));
+    }
+    let id = claim.id;
+    jobs::dispatch(claim, |client, job| {
+        if job.automatic && job.host == jobs::UNASSIGNED_WORKER {
+            let previous_host = worker_rollout::previous_host(client, id)?;
+            let placements = if job.worker_release_id.is_some() {
+                worker_group::placement_counts(client, id)?
+            } else if job.monitoring_slot.is_some() {
+                monitoring::placement_counts(client, job.dns_region.as_deref())?
+            } else {
+                Default::default()
+            };
+            let worker = runtime.block_on(choose_worker(
+                app.config.clone(),
+                &job.image,
+                job.size,
+                job.lan,
+                job.internal_only,
+                job.worker_release_id.as_ref().and_then(|_| {
+                    app.config
+                        .worker_cluster
+                        .as_ref()?
+                        .preferred_host
+                        .as_deref()
+                }),
+                previous_host.as_deref(),
+                &placements,
+                job.monitoring_slot.is_some(),
+            ))?;
+            jobs::assign_worker(client, job, worker)?;
+        }
+        let percent = crate::compute::allocation::worker_cpu_allocation(client, &job.host)?;
+        let keys = app
+            .managed_ssh
+            .is_some()
+            .then(device_keys::snapshot)
+            .transpose()?;
+        runtime.block_on(execute(app, job, percent, keys.as_ref()))
+    })
+}
+
+pub(super) async fn check_monitoring_storage(
+    config: &Config,
+    worker: &Worker,
+    size: VmSize,
+) -> Result<()> {
+    let storage = worker
+        .storage
+        .to_str()
+        .context("invalid worker storage path")?;
+    let output =
+        worker_command(config, worker, &["storage-free", "--storage", storage], 12).await?;
+    let available: u64 =
+        serde_json::from_slice(&output).context("decode worker storage capacity")?;
+    let minimum = (u64::from(size.root_disk_gib) + u64::from(size.data_disk_gib) + 8) << 30;
+    ensure!(
+        available >= minimum,
+        "worker storage has less than {minimum} bytes available"
+    );
+    Ok(())
+}
+
+async fn execute(
+    app: &App,
+    job: &Job,
+    cpu_allocation_override: Option<u16>,
+    device_keys: Option<&device_keys::Snapshot>,
+) -> Result<Value> {
+    let config = &app.config;
+    let worker = config
+        .workers
+        .get(&job.host)
+        .context("worker no longer configured")?;
+    let image = worker
+        .images
+        .get(&job.image)
+        .context("image no longer configured")?;
+    let vcpus = job.size.vcpus.to_string();
+    let memory_mib = job.size.memory_mib.to_string();
+    let root_disk_gib = job.size.root_disk_gib.to_string();
+    let data_disk_gib = job.size.data_disk_gib.to_string();
+    let cpu_allocation_percent = cpu_allocation_override
+        .unwrap_or(worker.cpu_allocation_percent)
+        .to_string();
+    let mut args = vec![
+        "create",
+        &job.name,
+        "--image",
+        image.to_str().context("invalid worker image path")?,
+        "--storage",
+        worker
+            .storage
+            .to_str()
+            .context("invalid worker storage path")?,
+        "--vcpus",
+        &vcpus,
+        "--memory-mib",
+        &memory_mib,
+        "--root-disk-gib",
+        &root_disk_gib,
+        "--data-disk-gib",
+        &data_disk_gib,
+        "--cpu-allocation-percent",
+        &cpu_allocation_percent,
+    ];
+    if let Some(id) = &job.worker_release_id {
+        let release = config
+            .worker_releases
+            .get(id)
+            .context("worker release no longer configured")?;
+        ensure!(
+            worker.network.is_some(),
+            "Kubernetes workers require a private guest network"
+        );
+        args.extend(["--image-sha256", &release.image_sha256]);
+    }
+    let generation = device_keys.map(|keys| keys.generation.to_string());
+    let internal_gateway = if job.internal_only {
+        Some(
+            worker
+                .internal_only_gateway
+                .context("worker has no configured internal-only gateway")?
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    if let Some(gateway) = &internal_gateway {
+        args.extend(["--internal-only-gateway", gateway]);
+    }
+    if let Some(network) = &worker.network {
+        args.extend(["--network", network]);
+        if let Some(ssh) = &app.managed_ssh {
+            if job.monitoring_slot.is_some() {
+                if let Some(deployment) = config
+                    .monitoring
+                    .as_ref()
+                    .and_then(|settings| settings.deployment.as_ref())
+                {
+                    args.extend([
+                        "--ssh-user-ca",
+                        &ssh.public,
+                        "--ssh-key-generation",
+                        "0",
+                        "--ssh-device-key",
+                        &deployment.ssh_public_key,
+                    ]);
+                }
+            } else {
+                args.extend(["--ssh-user-ca", &ssh.public]);
+                if let (Some(keys), Some(generation)) = (device_keys, &generation) {
+                    args.extend(["--ssh-key-generation", generation]);
+                    for key in &keys.public_keys {
+                        args.extend(["--ssh-device-key", key]);
+                    }
+                }
+            }
+        }
+    }
+    if job.lan {
+        let lan = worker
+            .lan_network
+            .as_deref()
+            .context("worker has no configured LAN network")?;
+        args.extend(["--lan-network", lan]);
+    }
+    let output = worker_command(config, worker, &args, 180).await?;
+    let result: Value = serde_json::from_slice(&output).context("decode worker VM result")?;
+    let vm = result["id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .context("worker did not return a VM UUID")?;
+    if job.worker_release_id.is_some() {
+        ensure_worker_running(config, worker, &job.name, vm).await?;
+    }
+    Ok(result)
+}
+
+pub(super) async fn ensure_worker_running(
+    config: &Config,
+    worker: &Worker,
+    name: &str,
+    vm: Uuid,
+) -> Result<()> {
+    let storage = worker
+        .storage
+        .to_str()
+        .context("invalid worker storage path")?;
+    worker_command(
+        config,
+        worker,
+        &[
+            "ensure-worker-running",
+            name,
+            "--storage",
+            storage,
+            "--uuid",
+            &vm.to_string(),
+        ],
+        25,
+    )
+    .await
+    .context("restore the managed worker VM")?;
+    Ok(())
+}

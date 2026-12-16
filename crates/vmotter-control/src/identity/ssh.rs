@@ -26,13 +26,30 @@ const SESSION_HEARTBEAT: Duration = Duration::from_secs(15);
 const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn spawn_guest_stdin(command: &mut Command, script: &str) -> std::io::Result<tokio::process::Child> {
+    command
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+}
+
 async fn session_ping(socket: &mut WebSocket, auth: &Auth, headers: &HeaderMap) -> Result<bool> {
-    if !auth.accepts_session(headers) {
+    if !auth.check_session(headers).await? {
         return Ok(false);
     }
-    timeout(SESSION_IO_TIMEOUT, socket.send(Message::Ping(Default::default()))).await??;
+    timeout(
+        SESSION_IO_TIMEOUT,
+        socket.send(Message::Ping(Default::default())),
+    )
+    .await??;
     Ok(true)
 }
+
+pub(crate) const PASSWORD_USER: &str = "vmotter-access";
+const PASSWORD_ACCOUNT_DESCRIPTION: &str = "VMOtter SSH access";
 
 pub(crate) struct Access {
     authority: PathBuf,
@@ -205,7 +222,11 @@ impl Access {
         Ok((session, command))
     }
 
-    pub(crate) async fn internet_status(&self, target: &Target, host: &str) -> Result<&'static str> {
+    pub(crate) async fn internet_status(
+        &self,
+        target: &Target,
+        host: &str,
+    ) -> Result<&'static str> {
         ensure!(
             valid_probe_hostname(host),
             "invalid internet probe hostname"
@@ -331,6 +352,33 @@ impl Access {
         .context("enroll worker in the tailnet")
     }
 
+    pub(crate) async fn configure_worker_boot(&self, target: &Target) -> Result<()> {
+        self.worker_bootstrap(
+            target,
+            r#"sudo -n flock -w 5 /run/vmotter-worker-boot.lock /bin/sh -c '
+                set -eu
+                dir=/etc/systemd/system/kubelet.service.d
+                file=$dir/90-vmotter-yurthub.conf
+                if ! printf "[Unit]\nWants=yurthub.service\n" | cmp -s - "$file"; then
+                    install -d -m 0755 "$dir"
+                    f=$(mktemp "$dir/.vmotter-yurthub.XXXXXX")
+                    trap "rm -f -- $f" EXIT
+                    printf "[Unit]\nWants=yurthub.service\n" > "$f"
+                    chmod 0644 "$f"
+                    mv -f -- "$f" "$file"
+                    systemctl daemon-reload
+                fi
+                if test "$(systemctl show -p LoadState --value yurthub.service)" = loaded; then
+                    systemctl start yurthub.service
+                fi
+            '"#,
+            &[],
+            25,
+        )
+        .await
+        .context("configure Kubernetes worker services for restart")
+    }
+
     pub(crate) async fn join_worker(&self, target: &Target, config: &[u8]) -> Result<()> {
         self.worker_bootstrap(
             target,
@@ -359,14 +407,7 @@ impl Access {
     ) -> Result<()> {
         let (_session, mut command) = self.guest_command(target, false).await?;
         // Keep credentials off the remote command line and out of logs.
-        let mut child = command
-            .arg(script)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("start Kubernetes worker bootstrap")?;
+        let mut child = spawn_guest_stdin(&mut command, script).context("start guest bootstrap")?;
         let mut stdin = child
             .stdin
             .take()
@@ -382,13 +423,29 @@ impl Access {
             if let Err(error) = sent {
                 ensure!(
                     error.kind() == std::io::ErrorKind::BrokenPipe,
-                    "send Kubernetes bootstrap configuration: {error}"
+                    "send guest bootstrap input: {error}"
                 );
             }
             Ok(())
         })
         .await
         .context("guest bootstrap command timed out")?
+    }
+
+    pub(crate) async fn issue_one_time_password(&self, target: &Target) -> Result<String> {
+        let password = Uuid::new_v4().simple().to_string();
+        let body = include_str!("guest_password.sh");
+        // Shell arguments are fixed account identifiers. The credential only travels on stdin.
+        let script = format!(
+            "sudo -n flock -w 5 /run/vmotter-login.lock sh -ec '{}' -- '{}' '{}'",
+            body.replace('\'', "'\"'\"'"),
+            PASSWORD_USER,
+            PASSWORD_ACCOUNT_DESCRIPTION,
+        );
+        self.worker_bootstrap(target, &script, format!("{password}\n").as_bytes(), 25)
+            .await
+            .context("issue one-time SSH password")?;
+        Ok(password)
     }
 
     pub(crate) async fn set_login(&self, target: &Target, password: Option<&str>) -> Result<()> {
@@ -414,12 +471,22 @@ Match User ubuntu
                 exit 1
             fi
             rm -f "$temp"
+            if test "{}" = yes; then
+                account=$(getent passwd "{}" || true)
+                if test "$(printf "%s" "$account" | cut -d: -f5)" = "{}"; then
+                    chage -E 1 "{}"
+                fi
+            fi
         '"##,
             if password.is_some() {
                 "chpasswd"
             } else {
                 "true"
-            }
+            },
+            if password.is_none() { "yes" } else { "no" },
+            PASSWORD_USER,
+            PASSWORD_ACCOUNT_DESCRIPTION,
+            PASSWORD_USER,
         );
         let input = password
             .map(|value| format!("ubuntu:{value}\n"))
@@ -436,14 +503,7 @@ Match User ubuntu
     ) -> Result<()> {
         let script = vmotter_worker::device_keys_script(generation, public_keys)?;
         let (_session, mut command) = self.guest_command(&target, false).await?;
-        let mut child = command
-            .arg("sh -s")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("start SSH key synchronization")?;
+        let mut child = spawn_guest_stdin(&mut command, "sh -s").context("start SSH key synchronization")?;
         let mut stdin = child
             .stdin
             .take()

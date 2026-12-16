@@ -1,4 +1,3 @@
-use crate::jobs;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,7 +78,10 @@ struct TcpRule {
 impl Desired {
     pub(crate) fn has_http_hostname(&self, hostname: &str) -> bool {
         self.http.iter().any(|rule| rule.hostname == hostname)
-            || self.load_balancers.iter().any(|pool| pool.hostname == hostname)
+            || self
+                .load_balancers
+                .iter()
+                .any(|pool| pool.hostname == hostname)
     }
 
     pub(crate) fn private_load_balancer_names<'a>(
@@ -126,7 +128,11 @@ impl Desired {
             .http
             .iter()
             .map(|rule| rule.hostname.as_str())
-            .chain(self.load_balancers.iter().map(|pool| pool.hostname.as_str()))
+            .chain(
+                self.load_balancers
+                    .iter()
+                    .map(|pool| pool.hostname.as_str()),
+            )
             .collect();
         let capacity =
             MAX_ROUTES.saturating_sub(self.http.len() + self.tcp.len() + self.load_balancers.len());
@@ -191,7 +197,7 @@ impl Desired {
 }
 
 pub(crate) fn public_ssh_routes() -> Result<Option<BTreeMap<Uuid, Ipv4Addr>>> {
-    let row = jobs::connect()?.query_one(
+    let row = crate::storage::connect()?.query_one(
         "SELECT policy, COALESCE(status->>'applied' = 'true', false)
          FROM vmotter.edge_policy WHERE id",
         &[],
@@ -227,13 +233,14 @@ pub(crate) fn public_address(address: Ipv4Addr) -> bool {
 #[derive(Serialize)]
 pub(crate) struct LoadBalancerView {
     id: Uuid,
+    private_hostname: Option<String>,
     project_id: String,
     #[serde(flatten)]
     configuration: LoadBalancer,
 }
 
-pub(crate) fn list_load_balancers() -> Result<Vec<LoadBalancerView>> {
-    let rows = jobs::connect()?.query(
+pub(crate) fn list_load_balancers(private_suffix: Option<&str>) -> Result<Vec<LoadBalancerView>> {
+    let rows = crate::storage::connect()?.query(
         "SELECT identity.id, identity.project_id, pool.configuration
          FROM vmotter.edge_policy AS edge
          CROSS JOIN LATERAL jsonb_array_elements(
@@ -247,17 +254,20 @@ pub(crate) fn list_load_balancers() -> Result<Vec<LoadBalancerView>> {
     )?;
     rows.into_iter()
         .map(|row| {
+            let configuration: LoadBalancer = serde_json::from_value(row.get(2))?;
             Ok(LoadBalancerView {
                 id: row.get(0),
+                private_hostname: private_suffix
+                    .map(|suffix| private_load_balancer_name(&configuration.hostname, suffix)),
                 project_id: row.get(1),
-                configuration: serde_json::from_value(row.get(2))?,
+                configuration,
             })
         })
         .collect()
 }
 
 pub(crate) fn state() -> Result<Value> {
-    let row = jobs::connect()?.query_one(
+    let row = crate::storage::connect()?.query_one(
         "SELECT jsonb_build_object('generation', generation, 'policy', policy, 'status', status, 'reported_at', reported_at)
          FROM vmotter.edge_policy WHERE id",
         &[],
@@ -266,7 +276,7 @@ pub(crate) fn state() -> Result<Value> {
 }
 
 pub(crate) fn policy() -> Result<(i64, Desired)> {
-    let row = jobs::connect()?.query_one(
+    let row = crate::storage::connect()?.query_one(
         "SELECT generation, policy FROM vmotter.edge_policy WHERE id",
         &[],
     )?;
@@ -275,7 +285,7 @@ pub(crate) fn policy() -> Result<(i64, Desired)> {
 }
 
 pub(crate) fn save(mut desired: Desired) -> Result<()> {
-    let mut client = jobs::connect()?;
+    let mut client = crate::storage::connect()?;
     let mut tx = client.transaction()?;
     let current = locked_policy(&mut tx)?;
     desired.load_balancers = current.load_balancers;
@@ -318,10 +328,13 @@ pub(crate) fn save_load_balancer(
     public: bool,
     private_enabled: bool,
 ) -> Result<()> {
-    let mut client = jobs::connect()?;
+    let mut client = crate::storage::connect()?;
     let mut tx = client.transaction()?;
     let mut desired = locked_policy(&mut tx)?;
-    let exists = desired.load_balancers.iter().any(|pool| pool.hostname == hostname);
+    let exists = desired
+        .load_balancers
+        .iter()
+        .any(|pool| pool.hostname == hostname);
     if create_only {
         ensure!(!exists, "a load balancer already uses this hostname");
     } else {
@@ -368,7 +381,7 @@ pub(crate) fn save_load_balancer(
 }
 
 pub(crate) fn delete_load_balancer(hostname: &str) -> Result<()> {
-    let mut client = jobs::connect()?;
+    let mut client = crate::storage::connect()?;
     let mut tx = client.transaction()?;
     let mut desired = locked_policy(&mut tx)?;
     let before = desired.load_balancers.len();
@@ -578,7 +591,7 @@ pub(crate) fn retire_instance(tx: &mut postgres::Transaction<'_>, vm: Uuid) -> R
 }
 
 pub(crate) fn load_balancer_traffic() -> Result<Option<vmotter_edge::Traffic>> {
-    let row = jobs::connect()?.query_one(
+    let row = crate::storage::connect()?.query_one(
         "SELECT (SELECT status->'traffic' FROM vmotter.edge_policy WHERE id
          AND reported_at >= now() - interval '90 seconds' AND status->>'applied' = 'true')",
         &[],
@@ -590,7 +603,7 @@ pub(crate) fn load_balancer_traffic() -> Result<Option<vmotter_edge::Traffic>> {
 }
 
 pub(crate) fn policy_with_identities() -> Result<(i64, Desired, HashMap<String, Uuid>)> {
-    let mut client = jobs::connect()?;
+    let mut client = crate::storage::connect()?;
     let row = client.query_one(
         "SELECT generation, policy, COALESCE(
             (SELECT jsonb_object_agg(hostname, id) FROM vmotter.load_balancer_identities),
@@ -608,10 +621,18 @@ pub(crate) fn policy_with_identities() -> Result<(i64, Desired, HashMap<String, 
 pub(crate) fn report(status: Status, archive: bool, private_suffix: Option<&str>) -> Result<bool> {
     ensure!(
         status.http_routes.saturating_add(status.tcp_routes) <= MAX_ROUTES
+            && status.edge_bytes.as_ref().is_none_or(|sample| {
+                sample.seconds.is_finite()
+                    && sample.seconds >= 1.0
+                    && sample.host.as_deref().is_none_or(valid_hostname)
+            })
             && status.traffic.as_ref().is_none_or(|traffic| {
                 traffic.window_seconds == 60
                     && traffic.endpoints.len() <= 2 * MAX_ROUTES
-                    && traffic.endpoints.keys().all(|hostname| valid_hostname(hostname))
+                    && traffic
+                        .endpoints
+                        .keys()
+                        .all(|hostname| valid_hostname(hostname))
             })
             && status.traffic_window.as_ref().is_none_or(|window| {
                 window.start.is_multiple_of(60)
@@ -623,14 +644,21 @@ pub(crate) fn report(status: Status, archive: bool, private_suffix: Option<&str>
             }),
         "invalid edge status"
     );
-    let mut client = jobs::connect()?;
+    let mut client = crate::storage::connect()?;
     let mut tx = client.transaction()?;
     let value = serde_json::to_value(&status)?;
     let updated = tx.execute(
         "UPDATE vmotter.edge_policy SET status = $1, reported_at = now() WHERE id AND generation = $2",
         &[&value, &status.generation],
     )?;
-    if updated == 1 && archive && status.applied
+    if updated == 1
+        && let Some(offer) = status.gateway_offer
+    {
+        crate::gateway_publication::acknowledge(&mut tx, offer, status.generation, status.applied)?;
+    }
+    if updated == 1
+        && archive
+        && status.applied
         && let Some(window) = status.traffic_window.filter(|window| !window.truncated)
     {
         let start = i64::try_from(window.start)?;

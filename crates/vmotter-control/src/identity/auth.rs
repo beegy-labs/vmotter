@@ -1,14 +1,13 @@
-use crate::jobs;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Request, State},
     http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -28,22 +27,47 @@ fn session_hash(session: Uuid) -> SessionHash {
     Sha256::digest(session.as_bytes()).into()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Role {
+    Admin,
+    Viewer,
+}
+
+struct Session {
+    expires_at: Instant,
+    role: Role,
+}
+
 fn read_sessions(
     client: &mut impl postgres::GenericClient,
-) -> Result<HashMap<SessionHash, Instant>> {
+    viewer_fingerprint: Option<&SessionHash>,
+) -> Result<HashMap<SessionHash, Session>> {
     let now = Instant::now();
+    let fingerprint = viewer_fingerprint.map(|hash| hash.as_slice());
     let rows = client.query(
-        "SELECT token_hash, EXTRACT(EPOCH FROM expires_at - now())::bigint
-         FROM vmotter.admin_sessions WHERE expires_at > now()",
-        &[],
+        "SELECT token_hash, EXTRACT(EPOCH FROM expires_at - now())::bigint, 'admin'::text
+         FROM vmotter.admin_sessions WHERE expires_at > now()
+         UNION ALL
+         SELECT token_hash, EXTRACT(EPOCH FROM expires_at - now())::bigint, 'viewer'::text
+         FROM vmotter.viewer_sessions WHERE expires_at > now() AND credential_fingerprint = $1",
+        &[&fingerprint],
     )?;
     rows.into_iter()
         .map(|row| {
             let key: &[u8] = row.get(0);
             let remaining: i64 = row.get(1);
+            let role = if row.get::<_, &str>(2) == "viewer" {
+                Role::Viewer
+            } else {
+                Role::Admin
+            };
             Ok((
                 key.try_into()?,
-                now + Duration::from_secs(remaining.max(0) as u64),
+                Session {
+                    expires_at: now + Duration::from_secs(remaining.max(0) as u64),
+                    role,
+                },
             ))
         })
         .collect()
@@ -51,14 +75,17 @@ fn read_sessions(
 
 #[derive(Default)]
 struct SessionState {
-    active: HashMap<SessionHash, Instant>,
+    active: HashMap<SessionHash, Session>,
     last_login_attempt: Option<Instant>,
     last_password_attempt: Option<Instant>,
 }
 
 pub(crate) struct Auth {
     token: String,
+    shared_sessions: bool,
     password_hash: Option<String>,
+    viewer_hash: Option<String>,
+    viewer_fingerprint: Option<SessionHash>,
     sessions: Mutex<SessionState>,
     credential_gate: Arc<tokio::sync::Mutex<()>>,
 }
@@ -77,7 +104,7 @@ pub(crate) struct ChangePassword {
 }
 
 impl Auth {
-    pub(crate) fn from_env() -> Result<Self> {
+    pub(crate) fn from_env(shared_sessions: bool) -> Result<Self> {
         let token = env::var("VMOTTER_ADMIN_TOKEN").context("set VMOTTER_ADMIN_TOKEN")?;
         ensure!(
             token.len() >= 32 && token.bytes().all(|c| c.is_ascii_graphic()),
@@ -92,11 +119,28 @@ impl Auth {
                 "use an Argon2id admin password hash"
             );
         }
+        let viewer_hash = env::var("VMOTTER_VIEWER_PASSWORD_HASH").ok();
+        if let Some(hash) = &viewer_hash {
+            let parsed = PasswordHash::new(hash)
+                .map_err(|_| anyhow::anyhow!("invalid viewer password hash"))?;
+            ensure!(
+                parsed.algorithm.as_str() == "argon2id"
+                    && parsed.hash.is_some()
+                    && parsed.salt.is_some(),
+                "use an Argon2id viewer password hash"
+            );
+        }
+        let viewer_fingerprint = viewer_hash
+            .as_ref()
+            .map(|hash| Sha256::digest(hash.as_bytes()).into());
         Ok(Self {
             token,
+            shared_sessions,
             password_hash,
+            viewer_hash,
+            viewer_fingerprint,
             sessions: Mutex::new(SessionState {
-                active: read_sessions(&mut jobs::connect()?)?,
+                active: read_sessions(&mut crate::storage::connect()?, viewer_fingerprint.as_ref())?,
                 ..SessionState::default()
             }),
             credential_gate: Arc::default(),
@@ -108,27 +152,83 @@ impl Auth {
     }
 
     pub(crate) fn accepts_session(&self, headers: &HeaderMap) -> bool {
-        let Some(session) = session_cookie(headers) else {
-            return false;
-        };
+        self.session_role(headers) == Some(Role::Admin)
+    }
+
+    fn session_role(&self, headers: &HeaderMap) -> Option<Role> {
+        let session = session_cookie(headers)?;
         self.sessions
             .lock()
             .expect("session state")
             .active
             .get(&session_hash(session))
-            .is_some_and(|expiry| *expiry > Instant::now())
+            .filter(|session| session.expires_at > Instant::now())
+            .map(|session| session.role)
+    }
+
+    async fn request_role(&self, headers: &HeaderMap) -> Result<Option<Role>> {
+        if !self.shared_sessions {
+            return Ok(self.session_role(headers));
+        }
+        let Some(cookie) = session_cookie(headers) else {
+            return Ok(None);
+        };
+        let key = session_hash(cookie);
+        let viewer = self.viewer_fingerprint;
+        let session = tokio::task::spawn_blocking(move || -> Result<Option<Session>> {
+            let fingerprint = viewer.as_ref().map(|hash| hash.as_slice());
+            let row = crate::storage::connect()?.query_opt(
+                "SELECT 'admin'::text AS role, floor(extract(epoch FROM expires_at - now()))::bigint
+                 FROM vmotter.admin_sessions WHERE token_hash=$1 AND expires_at>now()
+                 UNION ALL
+                 SELECT 'viewer'::text, floor(extract(epoch FROM expires_at - now()))::bigint
+                 FROM vmotter.viewer_sessions WHERE token_hash=$1 AND expires_at>now()
+                     AND credential_fingerprint=$2",
+                &[&&key[..], &fingerprint],
+            )?;
+            Ok(row.map(|row| Session {
+                role: if row.get::<_, &str>(0) == "admin" {
+                    Role::Admin
+                } else {
+                    Role::Viewer
+                },
+                expires_at: Instant::now()
+                    + Duration::from_secs(row.get::<_, i64>(1).max(0) as u64),
+            }))
+        })
+        .await??;
+        let mut sessions = self.sessions.lock().expect("session state");
+        if let Some(session) = session {
+            let role = session.role;
+            sessions
+                .active
+                .retain(|_, cached| cached.expires_at > Instant::now());
+            sessions.active.insert(key, session);
+            Ok(Some(role))
+        } else {
+            sessions.active.remove(&key);
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn check_session(&self, headers: &HeaderMap) -> Result<bool> {
+        Ok(self.request_role(headers).await? == Some(Role::Admin))
     }
 
     fn verify_password(&self, password: &str, stored: Option<&str>) -> bool {
         match stored.or(self.password_hash.as_deref()) {
-            Some(hash) => PasswordHash::new(hash).ok().is_some_and(|hash| {
-                Argon2::default()
-                    .verify_password(password.as_bytes(), &hash)
-                    .is_ok()
-            }),
+            Some(hash) => verify_argon2(password, hash),
             None => bool::from(password.as_bytes().ct_eq(self.token.as_bytes())),
         }
     }
+}
+
+fn verify_argon2(password: &str, hash: &str) -> bool {
+    PasswordHash::new(hash).ok().is_some_and(|hash| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), &hash)
+            .is_ok()
+    })
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<Uuid> {
@@ -153,8 +253,7 @@ pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub(crate) fn matches_bearer(headers: &HeaderMap, token: &str) -> bool {
-    bearer_token(headers)
-        .is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes())))
+    bearer_token(headers).is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes())))
 }
 
 pub(crate) fn same_origin(headers: &HeaderMap) -> bool {
@@ -181,20 +280,32 @@ pub(crate) fn same_origin(headers: &HeaderMap) -> bool {
 }
 
 pub(crate) async fn authenticate(
-    State(auth): State<std::sync::Arc<Auth>>,
-    request: Request,
+    State(auth): State<Arc<Auth>>,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    if !auth.accepts_bearer(request.headers()) {
-        if !auth.accepts_session(request.headers()) {
-            return (StatusCode::UNAUTHORIZED, "Sign in to VMOtter.").into_response();
+    let role = if auth.accepts_bearer(request.headers()) {
+        Role::Admin
+    } else {
+        let role = match auth.request_role(request.headers()).await {
+            Ok(Some(role)) => role,
+            Ok(None) => return (StatusCode::UNAUTHORIZED, "Sign in to VMOtter.").into_response(),
+            Err(error) => {
+                eprintln!("VMOtter session verification: {error:#}");
+                return credential_error(StatusCode::SERVICE_UNAVAILABLE, "account_unavailable");
+            }
+        };
+        if !matches!(*request.method(), Method::GET | Method::HEAD) {
+            if role == Role::Viewer {
+                return (StatusCode::FORBIDDEN, "Viewer access is read only.").into_response();
+            }
+            if !same_origin(request.headers()) {
+                return (StatusCode::FORBIDDEN, "Invalid request origin.").into_response();
+            }
         }
-        if !matches!(*request.method(), Method::GET | Method::HEAD)
-            && !same_origin(request.headers())
-        {
-            return (StatusCode::FORBIDDEN, "Invalid request origin.").into_response();
-        }
-    }
+        role
+    };
+    request.extensions_mut().insert(role);
     let mut response = next.run(request).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -203,15 +314,43 @@ pub(crate) async fn authenticate(
     response
 }
 
+pub(crate) async fn require_admin(request: Request, next: Next) -> Response {
+    if request.extensions().get::<Role>() != Some(&Role::Admin) {
+        return (StatusCode::FORBIDDEN, "Administrator access is required.").into_response();
+    }
+    next.run(request).await
+}
+
+pub(crate) async fn session(Extension(role): Extension<Role>) -> Json<serde_json::Value> {
+    Json(json!({ "role": role }))
+}
+
 pub(crate) async fn login(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
     Json(input): Json<Login>,
 ) -> Response {
+    login_on_surface(auth, headers, input, true).await
+}
+
+pub(crate) async fn console_login(
+    State(auth): State<Arc<Auth>>,
+    headers: HeaderMap,
+    Json(input): Json<Login>,
+) -> Response {
+    login_on_surface(auth, headers, input, false).await
+}
+
+async fn login_on_surface(
+    auth: Arc<Auth>,
+    headers: HeaderMap,
+    input: Login,
+    allow_viewer: bool,
+) -> Response {
     if !same_origin(&headers) {
         return (StatusCode::FORBIDDEN, "Invalid request origin.").into_response();
     }
-    if input.username.len() > 100 || input.password.len() > 512 {
+    if input.username.len() > 100 || input.password.len() > PASSWORD_MAX_BYTES {
         return (StatusCode::BAD_REQUEST, "Invalid credentials.").into_response();
     }
     {
@@ -233,39 +372,53 @@ pub(crate) async fn login(
     let previous = session_cookie(&headers).map(session_hash);
     let verified = tokio::task::spawn_blocking(move || -> Result<Option<Uuid>> {
         let _gate = gate;
-        let mut db = jobs::connect()?;
+        let mut db = crate::storage::connect()?;
         let mut tx = db.transaction()?;
-        let row = tx.query_one(
-            "SELECT password_hash FROM vmotter.admin_password WHERE id",
-            &[],
-        )?;
-        if !(auth.verify_password(&input.password, row.get(0)) && input.username == "admin") {
-            return Ok(None);
-        }
-
+        let role = match input.username.as_str() {
+            "admin" => {
+                let row = tx.query_one("SELECT password_hash FROM vmotter.admin_password WHERE id FOR UPDATE", &[])?;
+                if !auth.verify_password(&input.password, row.get(0)) { return Ok(None); }
+                Role::Admin
+            }
+            "viewer" if allow_viewer && auth.viewer_hash.as_ref()
+                .is_some_and(|hash| verify_argon2(&input.password, hash)) => Role::Viewer,
+            _ => return Ok(None),
+        };
         let id = Uuid::new_v4();
-        tx.execute(
-            "DELETE FROM vmotter.admin_sessions WHERE expires_at <= now()",
-            &[],
-        )?;
+        let key = session_hash(id);
         if let Some(previous) = previous {
-            tx.execute(
-                "DELETE FROM vmotter.admin_sessions WHERE token_hash = $1",
-                &[&&previous[..]],
-            )?;
+            revoke_session(&mut tx, &previous)?;
         }
-        tx.execute(
-            "INSERT INTO vmotter.admin_sessions (token_hash, expires_at)
-             VALUES ($1, now() + make_interval(secs => $2))",
-            &[&&session_hash(id)[..], &(SESSION_SECONDS as f64)],
-        )?;
-        tx.execute(
-            "DELETE FROM vmotter.admin_sessions WHERE token_hash IN (
-                SELECT token_hash FROM vmotter.admin_sessions ORDER BY expires_at DESC OFFSET 64
-            )",
-            &[],
-        )?;
-        let active = read_sessions(&mut tx)?;
+        match role {
+            Role::Admin => {
+                tx.execute("DELETE FROM vmotter.admin_sessions WHERE expires_at <= now()", &[])?;
+                tx.execute(
+                    "INSERT INTO vmotter.admin_sessions (token_hash, expires_at)
+                     VALUES ($1, now() + make_interval(secs => $2))",
+                    &[&&key[..], &(SESSION_SECONDS as f64)],
+                )?;
+                tx.execute(
+                    "DELETE FROM vmotter.admin_sessions WHERE token_hash IN (
+                         SELECT token_hash FROM vmotter.admin_sessions ORDER BY expires_at DESC OFFSET 64
+                     )", &[],
+                )?;
+            }
+            Role::Viewer => {
+                let fingerprint = auth.viewer_fingerprint.context("viewer credential missing")?;
+                tx.execute("DELETE FROM vmotter.viewer_sessions WHERE expires_at <= now()", &[])?;
+                tx.execute(
+                    "INSERT INTO vmotter.viewer_sessions (token_hash, expires_at, credential_fingerprint)
+                     VALUES ($1, now() + make_interval(secs => $2), $3)",
+                    &[&&key[..], &(SESSION_SECONDS as f64), &&fingerprint[..]],
+                )?;
+                tx.execute(
+                    "DELETE FROM vmotter.viewer_sessions WHERE token_hash IN (
+                         SELECT token_hash FROM vmotter.viewer_sessions ORDER BY expires_at DESC OFFSET 64
+                     )", &[],
+                )?;
+            }
+        }
+        let active = read_sessions(&mut tx, auth.viewer_fingerprint.as_ref())?;
         tx.commit()?;
         auth.sessions.lock().expect("session state").active = active;
         Ok(Some(id))
@@ -280,6 +433,9 @@ pub(crate) async fn login(
     }
 }
 
+pub(crate) const PASSWORD_MIN_CHARACTERS: usize = 12;
+pub(crate) const PASSWORD_MAX_BYTES: usize = 512;
+
 pub(crate) async fn change_password(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
@@ -293,9 +449,9 @@ pub(crate) async fn change_password(
         return credential_error(StatusCode::UNAUTHORIZED, "sign_in_required");
     }
     if input.current_password.is_empty()
-        || input.current_password.len() > 512
-        || input.new_password.chars().count() < 12
-        || input.new_password.len() > 512
+        || input.current_password.len() > PASSWORD_MAX_BYTES
+        || input.new_password.chars().count() < PASSWORD_MIN_CHARACTERS
+        || input.new_password.len() > PASSWORD_MAX_BYTES
     {
         return credential_error(StatusCode::BAD_REQUEST, "invalid_password_length");
     }
@@ -316,7 +472,7 @@ pub(crate) async fn change_password(
     let verifier = auth.clone();
     let updated = tokio::task::spawn_blocking(move || -> Result<bool> {
         let _gate = gate;
-        let mut db = jobs::connect()?;
+        let mut db = crate::storage::connect()?;
         let mut tx = db.transaction()?;
         let row = tx.query_one(
             "SELECT password_hash FROM vmotter.admin_password WHERE id FOR UPDATE",
@@ -335,14 +491,17 @@ pub(crate) async fn change_password(
             "UPDATE vmotter.admin_password SET password_hash = $1 WHERE id",
             &[&hash],
         )?;
-        tx.execute("DELETE FROM vmotter.admin_sessions", &[])?;
+        tx.execute(
+            "DELETE FROM vmotter.admin_sessions WHERE role = 'admin'",
+            &[],
+        )?;
         tx.commit()?;
         verifier
             .sessions
             .lock()
             .expect("session state")
             .active
-            .clear();
+            .retain(|_, session| session.role == Role::Viewer);
         Ok(true)
     })
     .await;
@@ -357,6 +516,15 @@ fn credential_error(status: StatusCode, code: &'static str) -> Response {
     (status, Json(json!({ "code": code }))).into_response()
 }
 
+fn revoke_session(client: &mut impl postgres::GenericClient, key: &SessionHash) -> Result<()> {
+    client.execute(
+        "WITH revoked AS (DELETE FROM vmotter.admin_sessions WHERE token_hash = $1)
+         DELETE FROM vmotter.viewer_sessions WHERE token_hash = $1",
+        &[&&key[..]],
+    )?;
+    Ok(())
+}
+
 pub(crate) async fn logout(
     State(auth): State<std::sync::Arc<Auth>>,
     headers: HeaderMap,
@@ -369,10 +537,7 @@ pub(crate) async fn logout(
         let revoked = tokio::task::spawn_blocking(move || -> Result<()> {
             let _gate = gate;
             let key = session_hash(session);
-            jobs::connect()?.execute(
-                "DELETE FROM vmotter.admin_sessions WHERE token_hash = $1",
-                &[&&key[..]],
-            )?;
+            revoke_session(&mut crate::storage::connect()?, &key)?;
             auth.sessions
                 .lock()
                 .expect("session state")

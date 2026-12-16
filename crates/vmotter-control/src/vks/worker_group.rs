@@ -35,7 +35,7 @@ pub(crate) struct Status {
 }
 
 pub(crate) fn status(name: &str) -> Result<Status> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let mut tx = db
         .build_transaction()
         .isolation_level(postgres::IsolationLevel::RepeatableRead)
@@ -70,7 +70,7 @@ pub(crate) fn status(name: &str) -> Result<Status> {
 }
 
 pub(crate) fn list() -> Result<Vec<serde_json::Value>> {
-    Ok(jobs::connect()?.query(
+    Ok(crate::storage::connect()?.query(
         "SELECT jsonb_build_object('name', g.id, 'id', g.resource_id, 'project_id', g.project_id, 'release_id', g.release_id, 'desired', g.desired_count,
           'ready', count(j.id) FILTER (WHERE j.worker_node_ready AND j.deletion_state IS NULL),
           'vcpus', g.vcpus, 'memory_mib', g.memory_mib)
@@ -87,7 +87,7 @@ pub(crate) fn set_desired(
     template_revision: i32,
     desired_count: i32,
 ) -> Result<bool> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     tx.query_one("SELECT pg_advisory_xact_lock(197011, 5)", &[])?;
     let existing = tx.query_opt(
@@ -147,7 +147,7 @@ pub(crate) fn set_desired(
 
 /// Queue one member while holding the group row lock. The job itself is the durable reservation.
 pub(crate) fn reconcile(releases: &Catalog, supported: impl Fn(&Release) -> bool) -> Result<()> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     if worker_rollout::active(&mut tx)?.is_some() {
         return Ok(());
@@ -225,7 +225,7 @@ pub(crate) fn placement_counts(db: &mut Client, job: Uuid) -> Result<BTreeMap<St
 }
 
 pub(crate) fn provisioned() -> Result<Vec<jobs::Job>> {
-    Ok(jobs::connect()?
+    Ok(crate::storage::connect()?
         .query(
             "SELECT * FROM vmotter.jobs WHERE worker_release_id IS NOT NULL
          AND status = 'succeeded' AND deletion_state IS NULL ORDER BY created_at, id",

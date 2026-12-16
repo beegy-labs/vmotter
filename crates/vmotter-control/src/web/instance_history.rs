@@ -7,6 +7,8 @@ use std::{
 use tokio::io::AsyncWriteExt;
 use vmotter_worker::InstanceMetrics;
 
+pub(super) const HISTORY_WINDOWS_HOURS: [u32; 2] = [1, 24];
+
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_BUFFERED_SAMPLES: usize = 360;
 const INSERT_BATCH: usize = 120;
@@ -24,6 +26,38 @@ pub(super) struct Settings {
     pub(super) load_balancers: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Endpoint {
+    endpoint: String,
+    netrc: Option<PathBuf>,
+    ca_certificate: Option<PathBuf>,
+}
+
+struct Connection<'a> {
+    endpoint: &'a str,
+    netrc: Option<&'a FilePath>,
+    ca_certificate: Option<&'a FilePath>,
+}
+
+impl Endpoint {
+    fn connection(&self) -> Connection<'_> {
+        Connection {
+            endpoint: &self.endpoint,
+            netrc: self.netrc.as_deref(),
+            ca_certificate: self.ca_certificate.as_deref(),
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        self.connection().validate()
+    }
+
+    pub(super) async fn query(&self, body: &[u8]) -> Result<Vec<u8>> {
+        self.connection().query(body).await
+    }
+}
+
 #[derive(Serialize)]
 struct Sample {
     project_id: String,
@@ -32,8 +66,8 @@ struct Sample {
     metrics: InstanceMetrics,
 }
 
-impl Settings {
-    pub(super) fn validate(&self) -> Result<()> {
+impl Connection<'_> {
+    fn validate(&self) -> Result<()> {
         let endpoint: Uri = self.endpoint.parse().context("invalid metrics endpoint")?;
         let host = endpoint
             .host()
@@ -65,15 +99,10 @@ impl Settings {
             }),
             "the ClickHouse CA requires HTTPS and an absolute certificate path"
         );
-        ensure!(
-            self.instances.len() <= MAX_TRACKED_VMS
-                && (self.load_balancers || !self.instances.is_empty()),
-            "configure between one and {MAX_TRACKED_VMS} telemetry VM IDs"
-        );
         Ok(())
     }
 
-    pub(super) async fn query(&self, body: &[u8]) -> Result<Vec<u8>> {
+    async fn query(&self, body: &[u8]) -> Result<Vec<u8>> {
         let mut command = Command::new("curl");
         command.args([
             "-q",
@@ -100,7 +129,7 @@ impl Settings {
         }
         let mut child = command
             .arg("--url")
-            .arg(&self.endpoint)
+            .arg(self.endpoint)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -117,6 +146,30 @@ impl Settings {
         })
         .await
         .context("ClickHouse request timed out")?
+    }
+}
+
+impl Settings {
+    fn connection(&self) -> Connection<'_> {
+        Connection {
+            endpoint: &self.endpoint,
+            netrc: self.netrc.as_deref(),
+            ca_certificate: self.ca_certificate.as_deref(),
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        self.connection().validate()?;
+        ensure!(
+            self.instances.len() <= MAX_TRACKED_VMS
+                && (self.load_balancers || !self.instances.is_empty()),
+            "configure between one and {MAX_TRACKED_VMS} telemetry VM IDs"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn query(&self, body: &[u8]) -> Result<Vec<u8>> {
+        self.connection().query(body).await
     }
 
     async fn insert(&self, samples: impl Iterator<Item = &Sample>) -> Result<()> {
@@ -199,6 +252,19 @@ pub(super) struct HistoryQuery {
     hours: Option<u32>,
 }
 
+impl HistoryQuery {
+    pub(super) fn hours(self) -> Result<u32, ApiError> {
+        let hours = self.hours.unwrap_or(HISTORY_WINDOWS_HOURS[0]);
+        if !HISTORY_WINDOWS_HOURS.contains(&hours) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Choose a 1-hour or 24-hour window.",
+            ));
+        }
+        Ok(hours)
+    }
+}
+
 pub(super) async fn history(
     State(app): State<App>,
     Path(id): Path<Uuid>,
@@ -206,13 +272,7 @@ pub(super) async fn history(
 ) -> Result<Json<Vec<InstanceMetrics>>, ApiError> {
     let unavailable = (StatusCode::NOT_FOUND, "Instance history is not enabled.");
     let config = app.config.instance_history.as_ref().ok_or(unavailable)?;
-    let hours = query.hours.unwrap_or(1);
-    if !matches!(hours, 1 | 24) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Choose a 1-hour or 24-hour window.",
-        ));
-    }
+    let hours = query.hours()?;
     let job = task::spawn_blocking(move || jobs::get(id))
         .await
         .map_err(internal)?

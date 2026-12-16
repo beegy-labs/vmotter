@@ -34,6 +34,22 @@ enum Command {
     #[cfg(feature = "ssh-client")]
     #[command(hide = true)]
     SshProxy,
+    /// Preview physical inventory and an existing guest subnet. Use --apply to register
+    RegisterSite {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        inventory: PathBuf,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Check controller prerequisites and worker connectivity without provisioning
+    Doctor {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = "apps/dashboard/dist")]
+        dashboard: PathBuf,
+    },
     /// Serve the management API and Svelte admin dashboard
     Serve {
         #[arg(long, default_value = "127.0.0.1:8088")]
@@ -43,10 +59,26 @@ enum Command {
         #[arg(long, default_value = "apps/dashboard/dist")]
         dashboard: PathBuf,
     },
+    /// Apply IPv4 port policy to a dedicated single-host bridge
+    BridgePolicy {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        check: bool,
+        #[arg(long, conflicts_with = "check")]
+        print_rules: bool,
+        #[arg(long, conflicts_with_all = ["check", "print_rules"])]
+        print_dhcp: bool,
+    },
     /// Read local libvirt inventory without a database
     Instances,
     /// Read network and disk counters for a local libvirt guest
     InstanceMetrics { uuid: Uuid },
+    /// Check explicitly registered guest NICs on this host
+    PortInventory {
+        #[arg(long)]
+        checks: String,
+    },
     /// Report local capacity for new virtual machines
     Capacity {
         #[arg(long, default_value_t = DEFAULT_CPU_ALLOCATION_PERCENT)]
@@ -77,6 +109,11 @@ enum Command {
         storage: PathBuf,
         #[arg(long, default_value = "generic")]
         os_profile: String,
+        /// Attach one reserved port on a dedicated managed bridge
+        #[arg(long, requires = "bridge_port", conflicts_with_all = ["network", "lan_network", "internal_only_gateway"])]
+        bridge_policy: Option<PathBuf>,
+        #[arg(long, requires = "bridge_policy")]
+        bridge_port: Option<String>,
         /// Attach the VM to an active libvirt network
         #[arg(long)]
         network: Option<String>,
@@ -112,6 +149,13 @@ enum Command {
     },
     /// Start a locally managed VM
     Start(InstanceTarget),
+    /// Restore and enable automatic startup for an identified Kubernetes worker VM
+    EnsureWorkerRunning {
+        #[command(flatten)]
+        target: InstanceTarget,
+        #[arg(long)]
+        uuid: Uuid,
+    },
     /// Request a graceful shutdown and wait for the VM to stop
     Stop(InstanceTarget),
     /// Request a graceful guest reboot
@@ -139,6 +183,14 @@ fn main() -> Result<()> {
         Command::Ssh { instance, console } => return ssh::connect(&console, &instance),
         #[cfg(feature = "ssh-client")]
         Command::SshProxy => return ssh::proxy(),
+        Command::RegisterSite {
+            config,
+            inventory,
+            apply,
+        } => vmotter_control::register_site(&config, &inventory, apply)?,
+        Command::Doctor { config, dashboard } => {
+            return vmotter_control::doctor(&config, &dashboard);
+        }
         Command::Serve {
             bind,
             config,
@@ -146,9 +198,29 @@ fn main() -> Result<()> {
         } => {
             return vmotter_control::serve(bind, &config, &dashboard);
         }
+        Command::BridgePolicy {
+            policy,
+            check,
+            print_rules,
+            print_dhcp,
+        } => {
+            if print_dhcp {
+                print!("{}", vmotter_worker::render_bridge_dhcp(&policy)?);
+                return Ok(());
+            }
+            if print_rules {
+                print!("{}", vmotter_worker::render_bridge_policy(&policy)?);
+                return Ok(());
+            }
+            return vmotter_worker::apply_bridge_policy(&policy, check);
+        }
         Command::Instances => serde_json::to_value(vmotter_worker::instances()?)?,
         Command::InstanceMetrics { uuid } => {
             serde_json::to_value(vmotter_worker::instance_metrics(uuid)?)?
+        }
+        Command::PortInventory { checks } => {
+            let checks: Vec<vmotter_worker::PortCheck> = serde_json::from_str(&checks)?;
+            serde_json::to_value(vmotter_worker::port_inventory(&checks)?)?
         }
         Command::Capacity {
             cpu_allocation_percent,
@@ -162,7 +234,9 @@ fn main() -> Result<()> {
                 .output()?;
             anyhow::ensure!(output.status.success(), "df could not read the VM storage");
             let stdout = String::from_utf8(output.stdout)?;
-            let available_kib: u64 = stdout.lines().last()
+            let available_kib: u64 = stdout
+                .lines()
+                .last()
                 .and_then(|line| line.split_whitespace().nth(3))
                 .ok_or_else(|| anyhow::anyhow!("df did not report available space"))?
                 .parse()?;
@@ -182,6 +256,8 @@ fn main() -> Result<()> {
             name,
             image,
             image_sha256,
+            bridge_policy,
+            bridge_port,
             storage,
             os_profile,
             network,
@@ -205,18 +281,36 @@ fn main() -> Result<()> {
                     "Worker image SHA-256 does not match the published release."
                 );
             }
+            let size = VmSize {
+                vcpus,
+                memory_mib,
+                root_disk_gib,
+                data_disk_gib,
+            };
+            if let (Some(policy), Some(port)) = (bridge_policy, bridge_port) {
+                let instance = vmotter_worker::create_on_bridge(
+                    &name,
+                    &image,
+                    &storage,
+                    &os_profile,
+                    size,
+                    cpu_allocation_percent,
+                    &policy,
+                    &port,
+                    ssh_user_ca.as_deref(),
+                    ssh_key_generation,
+                    &ssh_device_keys,
+                )?;
+                println!("{}", serde_json::to_string(&instance)?);
+                return Ok(());
+            }
             serde_json::to_value(vmotter_worker::create_with_network_policy(
                 &name,
                 &image,
                 &storage,
                 &os_profile,
                 network.as_deref(),
-                VmSize {
-                    vcpus,
-                    memory_mib,
-                    root_disk_gib,
-                    data_disk_gib,
-                },
+                size,
                 lan_network.as_deref(),
                 cpu_allocation_percent,
                 ssh_user_ca.as_deref(),
@@ -230,6 +324,9 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Command::Start(target) => run_power(target, PowerAction::Start)?,
+        Command::EnsureWorkerRunning { target, uuid } => serde_json::to_value(
+            vmotter_worker::ensure_worker_running(&target.name, &target.storage, uuid)?,
+        )?,
         Command::Stop(target) => run_power(target, PowerAction::Stop)?,
         Command::Reboot(target) => run_power(target, PowerAction::Reboot)?,
         Command::InitDb => {

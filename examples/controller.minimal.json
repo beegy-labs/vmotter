@@ -1,0 +1,13 @@
+{
+  "workers": {
+    "worker-01": {
+      "ssh_target": "vmotter@worker-01",
+      "binary": "/usr/local/bin/vmotter",
+      "storage": "/var/lib/libvirt/images/vmotter/guests",
+      "network": "default",
+      "images": {
+        "ubuntu-24.04": "/var/lib/libvirt/images/vmotter/noble-server-cloudimg-amd64.img"
+      }
+    }
+  }
+}

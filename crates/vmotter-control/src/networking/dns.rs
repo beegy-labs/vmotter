@@ -8,7 +8,6 @@ use std::{
     io::{ErrorKind, Write},
     net::Ipv4Addr,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -100,6 +99,22 @@ impl DnsConfig {
     }
 
     pub(crate) fn reconcile(&self) -> Result<()> {
+        // Lock the destination's sidecar rather than the hosts file inode,
+        // which is replaced atomically after every change.
+        let filename = self
+            .hosts
+            .file_name()
+            .context("locate the DNS hosts file")?;
+        let mut lock_name = std::ffi::OsString::from(".");
+        lock_name.push(filename);
+        lock_name.push(".lock");
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.hosts.with_file_name(lock_name))
+            .context("open the internal DNS hosts lock")?;
+        lock.lock().context("lock the internal DNS hosts file")?;
         let (leases, now) = self.lease_snapshot()?;
         let instances = jobs::created_instances()?;
         let mut output = records(&self.suffix, &leases, &instances, now);
@@ -135,7 +150,7 @@ impl DnsConfig {
 
     fn lease_snapshot(&self) -> Result<(String, u64)> {
         let leases = fs::read_to_string(&self.leases).context("read the DHCP lease file")?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let now = crate::clock::epoch_seconds()?;
         Ok((leases, now))
     }
 }

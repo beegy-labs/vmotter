@@ -3,7 +3,6 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEPLOYER: &str = "vmotter-deployer";
 
@@ -33,7 +32,7 @@ fn expires_within_pilot_limit(token: &str) -> Result<()> {
     let payload = token.split('.').nth(1).context("missing token claims")?;
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload)?)?;
     let expires = claims["exp"].as_u64().context("missing token expiration")?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let now = crate::clock::epoch_seconds()?;
     ensure!(
         expires > now && expires <= now.saturating_add(20 * 60),
         "project token expiration is outside the configured limit"

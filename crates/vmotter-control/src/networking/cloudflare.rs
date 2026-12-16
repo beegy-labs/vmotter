@@ -1,4 +1,4 @@
-use crate::gateway_publication::Publication;
+use crate::gateway_publication;
 use crate::{dns, edge, jobs};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chacha20poly1305::{
@@ -12,7 +12,6 @@ use std::{
     io::Write,
     net::IpAddr,
     process::{Command, Stdio},
-    sync::Mutex,
 };
 use uuid::Uuid;
 
@@ -20,8 +19,6 @@ const BASE: &str = "https://api.cloudflare.com/client/v4";
 
 pub(crate) struct Integration {
     key: XChaCha20Poly1305,
-    operation: Mutex<()>,
-    status: Mutex<SyncStatus>,
 }
 
 struct Profile {
@@ -36,11 +33,11 @@ pub(crate) struct Zone {
     pub(crate) name: String,
 }
 
-#[derive(Clone, Default, Serialize)]
-struct SyncStatus {
-    linked: BTreeSet<String>,
-    wildcards: Vec<String>,
-    problem: Option<&'static str>,
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct SyncStatus {
+    pub(crate) linked: BTreeSet<String>,
+    pub(crate) wildcards: Vec<String>,
+    problem: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -50,7 +47,7 @@ pub(crate) struct Settings {
     linked: usize,
     wildcards: Vec<String>,
     regional_ingress: BTreeMap<String, IpAddr>,
-    problem: Option<&'static str>,
+    problem: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -113,64 +110,52 @@ impl Integration {
         let key = fs::read(path).context("read the Cloudflare credential key")?;
         let key = XChaCha20Poly1305::new_from_slice(&key)
             .map_err(|_| anyhow!("the Cloudflare credential key must be 32 bytes"))?;
-        Ok(Some(Self {
-            key,
-            operation: Mutex::default(),
-            status: Mutex::default(),
-        }))
+        Ok(Some(Self { key }))
     }
 
     pub(crate) fn view(integration: Option<&Self>) -> Result<Settings> {
-        let zone = profile()?.map(|profile| profile.zone);
-        let status = integration
-            .map(|integration| {
-                integration
-                    .status
-                    .lock()
-                    .expect("Cloudflare sync status")
-                    .clone()
-            })
-            .unwrap_or_default();
+        let row = crate::storage::connect()?.query_one(
+            "SELECT zone_id, zone_name, sync_status FROM vmotter.cloudflare_dns WHERE id",
+            &[],
+        )?;
+        let zone = row.get::<_, Option<String>>(0).map(|id| Zone {
+            id,
+            name: row.get(1),
+        });
+        let status = if integration.is_some() {
+            status_from_value(row.get(2))?
+        } else {
+            SyncStatus::default()
+        };
         Ok(Settings {
             supported: integration.is_some(),
             zone,
             linked: status.linked.len(),
             wildcards: status.wildcards,
-            regional_ingress: jobs::regional_ingress()?,
+            regional_ingress: crate::networking::settings::regional_ingress()?,
             problem: status.problem,
         })
     }
 
-    pub(crate) fn linked(&self) -> BTreeSet<String> {
-        self.status
-            .lock()
-            .expect("Cloudflare sync status")
-            .linked
-            .clone()
-    }
-
-    pub(crate) fn wildcards(&self) -> Vec<String> {
-        self.status
-            .lock()
-            .expect("Cloudflare sync status")
-            .wildcards
-            .clone()
+    pub(crate) fn status(&self) -> Result<SyncStatus> {
+        load_status(&mut crate::storage::connect()?)
     }
 
     pub(crate) fn verify(&self, request: VerifyRequest) -> Result<Vec<Zone>> {
         let token = match request.token {
             Some(token) => token,
-            None => self.decrypt(&profile()?.context("enter a Cloudflare API token")?)?,
+            None => self.decrypt(
+                &profile(&mut crate::storage::connect()?)?.context("enter a Cloudflare API token")?,
+            )?,
         };
         zones(&token)
     }
 
-    pub(crate) fn save(&self, request: SaveRequest) -> Result<()> {
-        let _guard = self
-            .operation
-            .lock()
-            .expect("Cloudflare reconciliation lock");
-        let original = profile()?;
+    pub(crate) fn save(&self, request: SaveRequest) -> Result<bool> {
+        let Some(mut db) = lock_sync()? else {
+            return Ok(false);
+        };
+        let original = profile(&mut db)?;
         let token = match request.token {
             Some(token) => token,
             None => self.decrypt(original.as_ref().context("enter a Cloudflare API token")?)?,
@@ -182,7 +167,7 @@ impl Integration {
         managed_records(&token, &zone, Uuid::nil())
             .context("the token needs DNS access for the selected zone")?;
 
-        let owner: Uuid = jobs::connect()?
+        let owner: Uuid = db
             .query_one("SELECT owner FROM vmotter.cloudflare_dns WHERE id", &[])?
             .get(0);
         let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
@@ -210,12 +195,12 @@ impl Integration {
             }
         }
 
-        jobs::connect()?.execute(
-            "UPDATE vmotter.cloudflare_dns SET zone_id = $1, zone_name = $2, token = $3 WHERE id AND owner = $4",
+        db.execute(
+            "UPDATE vmotter.cloudflare_dns SET zone_id = $1, zone_name = $2, token = $3,
+             sync_status = NULL, sync_checked_at = NULL WHERE id AND owner = $4",
             &[&zone.id, &zone.name, &encrypted, &owner],
         )?;
-        *self.status.lock().expect("Cloudflare sync status") = SyncStatus::default();
-        Ok(())
+        Ok(true)
     }
 
     fn decrypt(&self, profile: &Profile) -> Result<String> {
@@ -240,39 +225,48 @@ impl Integration {
     pub(crate) fn sync(
         &self,
         dns_config: Option<&dns::DnsConfig>,
-        gateway: Option<(Uuid, &Publication)>,
+        gateway: Option<Uuid>,
+        periodic: bool,
     ) -> Result<()> {
-        let _guard = self
-            .operation
-            .lock()
-            .expect("Cloudflare reconciliation lock");
-        match self.reconcile(dns_config, gateway) {
-            Ok(status) => {
-                *self.status.lock().expect("Cloudflare sync status") = status;
-                Ok(())
-            }
-            Err(error) => {
-                *self.status.lock().expect("Cloudflare sync status") = SyncStatus {
-                    problem: Some("Cloudflare DNS sync failed."),
-                    ..SyncStatus::default()
-                };
-                Err(error)
-            }
+        let Some(mut db) = lock_sync()? else {
+            return Ok(());
+        };
+        if periodic && db.query_one(
+            "SELECT COALESCE(sync_checked_at > clock_timestamp() - interval '25 seconds', false)
+             FROM vmotter.cloudflare_dns WHERE id",
+            &[],
+        )?.get::<_, bool>(0) {
+            return Ok(());
         }
+        let result = self.reconcile(&mut db, dns_config, gateway);
+        let status = match &result {
+            Ok(status) => serde_json::to_value(status)?,
+            Err(_) => {
+                let mut last = load_status(&mut db)?;
+                last.problem = Some("Cloudflare DNS sync failed.".into());
+                serde_json::to_value(last)?
+            }
+        };
+        db.execute(
+            "UPDATE vmotter.cloudflare_dns SET sync_status = $1, sync_checked_at = clock_timestamp() WHERE id",
+            &[&status],
+        )?;
+        result.map(|_| ())
     }
 
     fn reconcile(
         &self,
+        db: &mut postgres::Client,
         dns_config: Option<&dns::DnsConfig>,
-        gateway: Option<(Uuid, &Publication)>,
+        gateway: Option<Uuid>,
     ) -> Result<SyncStatus> {
-        let Some(profile) = profile()? else {
+        let Some(profile) = profile(db)? else {
             return Ok(SyncStatus::default());
         };
         let token = self.decrypt(&profile)?;
         let routes = edge::public_ssh_routes()?;
         let mut wanted = BTreeMap::new();
-        for (region, address) in jobs::regional_ingress()? {
+        for (region, address) in crate::networking::settings::regional_ingress()? {
             let kind = if address.is_ipv4() { "A" } else { "AAAA" };
             wanted.insert(
                 dns::public_name("*", Some(&region), &profile.zone.name),
@@ -303,7 +297,7 @@ impl Integration {
         let existing = managed_records(&token, &profile.zone, profile.owner)?;
         let mut active = SyncStatus::default();
         if routes.is_none() {
-            active.problem = Some("Waiting for the edge to apply SSH routing.");
+            active.problem = Some("Waiting for the edge to apply SSH routing.".into());
         }
         for record in &existing {
             if wanted
@@ -321,22 +315,23 @@ impl Integration {
                     active.linked.insert(name);
                 }
                 Ok(false) => {
-                    active.problem = Some("A DNS name is already in use.");
+                    active.problem = Some("A DNS name is already in use.".into());
                 }
                 Err(error) => {
                     eprintln!("VMOtter could not sync Cloudflare record {name}: {error:#}");
-                    active.problem = Some("Cloudflare DNS sync failed.");
+                    active.problem = Some("Cloudflare DNS sync failed.".into());
                 }
             }
         }
-        if let Some((tunnel_id, publication)) = gateway {
+        if let Some(tunnel_id) = gateway {
             let (generation, _) = edge::policy()?;
-            if let Some(hosts) = publication.confirmed(generation) {
+            if let Some(hosts) = gateway_publication::confirmed(db, generation)? {
                 let resource_marker = gateway_marker(profile.owner);
                 let (desired, rejected) = gateway_dns_records(&profile.zone.name, tunnel_id, hosts);
                 if rejected {
-                    active.problem =
-                        Some("Gateway hostnames need first-level names in the selected TLS zone.");
+                    active.problem = Some(
+                        "Gateway hostnames need first-level names in the selected TLS zone.".into(),
+                    );
                 }
                 for record in records_with_marker(&token, &profile.zone, &resource_marker)? {
                     if !desired.contains_key(&record.name) {
@@ -354,18 +349,18 @@ impl Integration {
                         Ok(true) => {
                             active.linked.insert(name);
                         }
-                        Ok(false) => active.problem = Some("A DNS name is already in use."),
+                        Ok(false) => active.problem = Some("A DNS name is already in use.".into()),
                         Err(error) => {
                             eprintln!(
                                 "VMOtter could not sync Gateway DNS record {name}: {error:#}"
                             );
-                            active.problem = Some("Cloudflare Gateway DNS sync failed.");
+                            active.problem = Some("Cloudflare Gateway DNS sync failed.".into());
                         }
                     }
                 }
             } else {
                 active.problem =
-                    Some("Waiting for a current Gateway policy confirmation from Edge.");
+                    Some("Waiting for a current Gateway policy confirmation from Edge.".into());
             }
         }
         Ok(active)
@@ -373,13 +368,39 @@ impl Integration {
 }
 
 pub(crate) fn selected_zone() -> Result<Option<String>> {
-    Ok(jobs::connect()?
+    Ok(crate::storage::connect()?
         .query_one("SELECT zone_name FROM vmotter.cloudflare_dns WHERE id", &[])?
         .get(0))
 }
 
-fn profile() -> Result<Option<Profile>> {
-    let row = jobs::connect()?.query_one(
+fn lock_sync() -> Result<Option<postgres::Client>> {
+    let mut db = crate::storage::connect()?;
+    let locked: bool = db
+        .query_one("SELECT pg_try_advisory_lock(197011, 28)", &[])?
+        .get(0);
+    Ok(locked.then_some(db))
+}
+
+fn load_status(db: &mut postgres::Client) -> Result<SyncStatus> {
+    status_from_value(
+        db.query_one(
+            "SELECT sync_status FROM vmotter.cloudflare_dns WHERE id",
+            &[],
+        )?
+        .get(0),
+    )
+}
+
+fn status_from_value(value: Option<serde_json::Value>) -> Result<SyncStatus> {
+    value
+        .map(serde_json::from_value)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .context("read the shared Cloudflare sync status")
+}
+
+fn profile(db: &mut postgres::Client) -> Result<Option<Profile>> {
+    let row = db.query_one(
         "SELECT owner, zone_id, zone_name, token FROM vmotter.cloudflare_dns WHERE id",
         &[],
     )?;

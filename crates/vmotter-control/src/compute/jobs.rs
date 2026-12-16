@@ -1,7 +1,10 @@
+use crate::storage::connect;
 use anyhow::{Context, Result, ensure};
-use postgres::{Client, Config, NoTls, Row, config::Host};
+use postgres::{Client, Row};
 use serde::Serialize;
-use std::{collections::BTreeMap, env, net::IpAddr, time::Duration};
+use std::{
+    time::{SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 use vmotter_worker::VmSize;
 
@@ -35,6 +38,10 @@ pub struct Job {
     pub(crate) public_http_port: Option<i32>,
     pub(crate) deletion_state: Option<String>,
     deletion_error: Option<String>,
+    creation_attempts: i32,
+    deletion_attempts: i32,
+    last_started_at: Option<u64>,
+    last_finished_at: Option<u64>,
     #[serde(flatten)]
     pub(crate) size: VmSize,
     error: Option<String>,
@@ -48,6 +55,13 @@ pub(crate) fn vm_size(row: &Row) -> VmSize {
         root_disk_gib: row.get::<_, i32>("root_disk_gib") as u32,
         data_disk_gib: row.get::<_, i32>("data_disk_gib") as u32,
     }
+}
+
+fn epoch_seconds(time: Option<SystemTime>) -> Option<u64> {
+    time?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
 }
 
 impl From<Row> for Job {
@@ -80,211 +94,15 @@ impl From<Row> for Job {
             public_http_port: row.get("public_http_port"),
             deletion_state: row.get("deletion_state"),
             deletion_error: row.get("deletion_error"),
+            creation_attempts: row.get("creation_attempts"),
+            deletion_attempts: row.get("deletion_attempts"),
+            last_started_at: epoch_seconds(row.get("last_started_at")),
+            last_finished_at: epoch_seconds(row.get("last_finished_at")),
             size: vm_size(&row),
             error: row.get("error"),
             result: row.get("result"),
         }
     }
-}
-
-pub(crate) fn connect() -> Result<Client> {
-    let settings =
-        env::var("VMOTTER_DATABASE_URL").context("set VMOTTER_DATABASE_URL for PostgreSQL jobs")?;
-    let mut config = settings.parse::<Config>().map_err(|_| {
-        anyhow::anyhow!("VMOTTER_DATABASE_URL is not a valid PostgreSQL connection string")
-    })?;
-    ensure!(
-        !config.get_hosts().is_empty()
-            && config.get_hostaddrs().is_empty()
-            && config
-                .get_hosts()
-                .iter()
-                .all(|host| matches!(host, Host::Unix(_))),
-        "use a local PostgreSQL Unix socket for this release"
-    );
-    config
-        .connect_timeout(Duration::from_secs(5))
-        .connect(NoTls)
-        .context("connect to the PostgreSQL job store")
-}
-
-pub fn initialize() -> Result<()> {
-    let mut client = connect()?;
-    let mut transaction = client.transaction()?;
-    transaction.query_one("SELECT pg_advisory_xact_lock(197011, 1)", &[])?;
-    transaction.batch_execute(include_str!("../migrations/001_jobs.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/002_job_result.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/003_job_placement.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/004_edge_policy.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/005_instance_deletion.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/006_worker_cpu_allocation.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/007_instance_domains.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/008_admin_password.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/009_admin_sessions.sql"))?;
-    transaction.batch_execute(include_str!(
-        "../migrations/010_instance_endpoint_labels.sql"
-    ))?;
-    transaction.batch_execute(include_str!("../migrations/011_separate_dns_labels.sql"))?;
-    backfill_dns_labels(&mut transaction)?;
-    transaction.batch_execute(include_str!("../migrations/012_cloudflare_dns.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/013_dns_regions.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/014_device_ssh_keys.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/015_instance_templates.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/016_worker_releases.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/017_worker_group.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/018_worker_group_template.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/019_worker_membership.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/020_worker_rollout.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/021_worker_retirement.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/022_worker_handoffs.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/023_disk_sizes.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/024_named_groups.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/025_projects.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/026_load_balancer_samples.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/027_monitoring.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/028_internal_only.sql"))?;
-    transaction.batch_execute(include_str!("../migrations/029_guest_network.sql"))?;
-    transaction.commit()?;
-    Ok(())
-}
-
-fn backfill_dns_labels(transaction: &mut postgres::Transaction<'_>) -> Result<()> {
-    for row in transaction.query(
-        "SELECT id, name, endpoint_label, public_hostname, public_http_port
-         FROM vmotter.jobs WHERE private_dns_label IS NULL OR public_dns_label IS NULL",
-        &[],
-    )? {
-        let id: Uuid = row.get("id");
-        let old_label: &str = row.get("endpoint_label");
-        let name: &str = row.get("name");
-        let old_public: Option<&str> = row.get("public_hostname");
-        let public_http_port: Option<i32> = row.get("public_http_port");
-        let (private, public) = crate::dns::new_labels();
-        let public_hostname = old_public.map(|old| {
-            if public_http_port.is_none() {
-                let zone = old
-                    .strip_prefix(&format!("{old_label}.public."))
-                    .or_else(|| old.strip_prefix(&format!("vm-{name}.")));
-                if let Some(zone) = zone {
-                    return crate::dns::public_name(&public, None, zone);
-                }
-            }
-            old.to_owned()
-        });
-        transaction.execute(
-            "UPDATE vmotter.jobs SET private_dns_label = $2, public_dns_label = $3,
-             public_hostname = $4 WHERE id = $1",
-            &[&id, &private, &public, &public_hostname],
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) fn domain_settings() -> Result<(bool, u16)> {
-    let row = connect()?.query_one(
-        "SELECT cloudflare_enabled, http_port FROM vmotter.domain_settings WHERE id",
-        &[],
-    )?;
-    Ok((row.get(0), row.get::<_, i32>(1) as u16))
-}
-
-pub(crate) fn default_dns_region() -> Result<Option<String>> {
-    Ok(connect()?
-        .query_one(
-            "SELECT default_dns_region FROM vmotter.domain_settings WHERE id",
-            &[],
-        )?
-        .get(0))
-}
-
-pub(crate) fn save_dns_region(region: &str) -> Result<()> {
-    let mut client = connect()?;
-    let mut tx = client.transaction()?;
-    tx.execute(
-        "UPDATE vmotter.domain_settings SET default_dns_region = $1 WHERE id",
-        &[&region],
-    )?;
-    tx.execute(
-        "UPDATE vmotter.jobs SET dns_region = $1, public_hostname = CASE
-           WHEN public_http_port IS NULL AND public_hostname LIKE public_dns_label || '.public.%'
-           THEN public_dns_label || '.' || $1 || substring(public_hostname from length(public_dns_label) + 1)
-           ELSE public_hostname END
-         WHERE dns_region IS NULL AND deletion_state IS DISTINCT FROM 'deleted'",
-        &[&region],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
-pub(crate) fn regional_ingress() -> Result<BTreeMap<String, IpAddr>> {
-    connect()?
-        .query(
-            "SELECT region, address FROM vmotter.dns_region_ingress",
-            &[],
-        )?
-        .into_iter()
-        .map(|row| {
-            let address: &str = row.get(1);
-            Ok((
-                row.get(0),
-                address.parse().context("invalid stored region address")?,
-            ))
-        })
-        .collect()
-}
-
-pub(crate) fn save_regional_ingress(region: &str, address: Option<IpAddr>) -> Result<()> {
-    let mut db = connect()?;
-    if let Some(address) = address {
-        db.execute(
-            "INSERT INTO vmotter.dns_region_ingress (region, address) VALUES ($1, $2)
-             ON CONFLICT (region) DO UPDATE SET address = excluded.address",
-            &[&region, &address.to_string()],
-        )?;
-    } else {
-        db.execute(
-            "DELETE FROM vmotter.dns_region_ingress WHERE region = $1",
-            &[&region],
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) fn save_domain_settings(enabled: bool, port: Option<u16>) -> Result<()> {
-    connect()?.execute(
-        "UPDATE vmotter.domain_settings SET cloudflare_enabled = $1, http_port = COALESCE($2, http_port) WHERE id",
-        &[&enabled, &port.map(i32::from)],
-    )?;
-    Ok(())
-}
-
-pub(crate) fn worker_cpu_allocations() -> Result<BTreeMap<String, u16>> {
-    Ok(connect()?
-        .query(
-            "SELECT worker, percent FROM vmotter.worker_cpu_allocation",
-            &[],
-        )?
-        .into_iter()
-        .map(|row| (row.get(0), row.get::<_, i16>(1) as u16))
-        .collect())
-}
-
-pub(crate) fn worker_cpu_allocation(client: &mut Client, worker: &str) -> Result<Option<u16>> {
-    Ok(client
-        .query_opt(
-            "SELECT percent FROM vmotter.worker_cpu_allocation WHERE worker = $1",
-            &[&worker],
-        )?
-        .map(|row| row.get::<_, i16>(0) as u16))
-}
-
-pub(crate) fn set_worker_cpu_allocation(worker: &str, percent: u16) -> Result<()> {
-    connect()?.execute(
-        "INSERT INTO vmotter.worker_cpu_allocation (worker, percent) VALUES ($1, $2)
-         ON CONFLICT (worker) DO UPDATE SET percent = EXCLUDED.percent",
-        &[&worker, &(percent as i16)],
-    )?;
-    Ok(())
 }
 
 pub fn list() -> Result<Vec<Job>> {
@@ -342,15 +160,6 @@ pub(crate) fn queue_sized(
     Ok(job)
 }
 
-pub(crate) fn locked_dns_region(tx: &mut postgres::Transaction<'_>) -> Result<Option<String>> {
-    Ok(tx
-        .query_one(
-            "SELECT default_dns_region FROM vmotter.domain_settings WHERE id FOR SHARE",
-            &[],
-        )?
-        .get(0))
-}
-
 pub(crate) fn queue_sized_in(
     transaction: &mut postgres::Transaction<'_>,
     request_id: Uuid,
@@ -371,7 +180,7 @@ pub(crate) fn queue_sized_in(
     );
     let id = Uuid::new_v4();
     let (private_dns_label, public_dns_label) = crate::dns::new_labels();
-    let region = locked_dns_region(transaction)?;
+    let region = crate::networking::settings::locked_dns_region(transaction)?;
     let public_hostname = options
         .public_zone
         .as_ref()
@@ -463,18 +272,80 @@ fn try_lock_job(client: &mut Client, id: Uuid) -> Result<bool> {
         .get(0))
 }
 
-/// Keep the database-session lock through dispatch. Restarting the controller releases it.
+pub(crate) struct JobClaim {
+    pub(crate) id: Uuid,
+    pub(crate) deletion: bool,
+    client: Client,
+}
+
+pub(crate) fn claim_creation(id: Uuid) -> Result<Option<JobClaim>> {
+    let mut client = connect()?;
+    Ok(try_lock_job(&mut client, id)?.then_some(JobClaim {
+        id,
+        deletion: false,
+        client,
+    }))
+}
+
+/// Return the oldest available job, giving eligible deletions precedence.
+/// The session used to claim the job stays alive until dispatch finishes.
+pub(crate) fn claim_next() -> Result<Option<JobClaim>> {
+    let mut client = connect()?;
+    let mut cursor: Option<(i32, SystemTime, Uuid)> = None;
+    loop {
+        let (priority, created, id) = match cursor {
+            Some((priority, created, id)) => (Some(priority), Some(created), Some(id)),
+            None => (None, None, None),
+        };
+        let pending = client.query(
+            "SELECT priority,created_at,id FROM (
+                 SELECT 0 AS priority,j.created_at,j.id
+                 FROM vmotter.jobs j CROSS JOIN vmotter.edge_policy edge
+                 WHERE j.deletion_state IN ('queued','running')
+                   AND (j.deletion_edge_generation IS NULL OR
+                        (edge.generation >= j.deletion_edge_generation AND edge.status->>'applied'='true'))
+                 UNION ALL
+                 SELECT 1 AS priority,j.created_at,j.id FROM vmotter.jobs j
+                 WHERE j.status IN ('queued','running')
+                   AND (j.monitoring_slot IS NULL OR EXISTS (
+                        SELECT 1 FROM vmotter.monitoring m WHERE m.region=j.dns_region AND m.vm_count>=j.monitoring_slot))
+             ) work WHERE $1::integer IS NULL OR (priority,created_at,id)>($1,$2,$3)
+             ORDER BY priority,created_at,id LIMIT 32",
+            &[&priority, &created, &id],
+        )?;
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        for row in pending {
+            let priority: i32 = row.get(0);
+            let id: Uuid = row.get(2);
+            if try_lock_job(&mut client, id)? {
+                return Ok(Some(JobClaim {
+                    id,
+                    deletion: priority == 0,
+                    client,
+                }));
+            }
+            cursor = Some((priority, row.get(1), id));
+        }
+    }
+}
+
 pub(crate) fn dispatch(
-    id: Uuid,
+    claim: JobClaim,
     execute: impl FnOnce(&mut Client, &mut Job) -> Result<serde_json::Value>,
 ) -> Result<()> {
-    let mut client = connect()?;
-    if !try_lock_job(&mut client, id)? {
-        return Ok(());
-    }
+    let JobClaim {
+        id,
+        deletion,
+        mut client,
+    } = claim;
+    ensure!(!deletion, "wrong operation for the provisioning queue");
     let Some(mut job) = client
         .query_opt(
-            "UPDATE vmotter.jobs SET status = 'running', error = NULL WHERE id = $1 AND status <> 'succeeded'
+            "UPDATE vmotter.jobs SET status='running',error=NULL,creation_attempts=creation_attempts+1,
+                last_started_at=clock_timestamp(),last_finished_at=NULL
+         WHERE id=$1 AND status IN ('queued','running')
            AND (monitoring_slot IS NULL OR EXISTS (SELECT 1 FROM vmotter.monitoring m
                 WHERE m.region = jobs.dns_region AND m.vm_count >= jobs.monitoring_slot))
          RETURNING *",
@@ -504,7 +375,7 @@ pub(crate) fn dispatch(
         crate::edge::publish_instance(&mut transaction, hostname, vm, port as u16)?;
     }
     transaction.execute(
-        "UPDATE vmotter.jobs SET status = $2, result = $3, error = $4 WHERE id = $1",
+        "UPDATE vmotter.jobs SET status=$2,result=$3,error=$4,last_finished_at=clock_timestamp() WHERE id=$1",
         &[&id, &status, &result, &failure],
     )?;
     transaction.commit()?;
@@ -518,19 +389,6 @@ pub(crate) fn assign_worker(client: &mut Client, job: &mut Job, worker: String) 
     )?;
     job.host = worker;
     Ok(())
-}
-
-pub(crate) fn next_queued() -> Result<Option<Job>> {
-    Ok(connect()?
-        .query_opt(
-            "SELECT *
-         FROM vmotter.jobs WHERE status IN ('queued', 'running')
-           AND (monitoring_slot IS NULL OR EXISTS (SELECT 1 FROM vmotter.monitoring m
-                WHERE m.region = jobs.dns_region AND m.vm_count >= jobs.monitoring_slot))
-         ORDER BY created_at, id LIMIT 1",
-            &[],
-        )?
-        .map(Job::from))
 }
 
 pub(crate) fn retry(id: Uuid) -> Result<Option<Job>> {
@@ -619,24 +477,24 @@ pub(crate) fn request_deletion(id: Uuid) -> Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn next_deletion() -> Result<Option<Uuid>> {
-    Ok(connect()?.query_opt(
-        "SELECT jobs.id FROM vmotter.jobs jobs CROSS JOIN vmotter.edge_policy edge
-         WHERE jobs.deletion_state IN ('queued', 'running')
-         AND (jobs.deletion_edge_generation IS NULL
-           OR (edge.generation >= jobs.deletion_edge_generation AND edge.status->>'applied' = 'true'))
-         ORDER BY jobs.created_at, jobs.id LIMIT 1", &[],
-    )?.map(|row| row.get(0)))
-}
-
-pub(crate) fn dispatch_deletion(id: Uuid, execute: impl FnOnce(&Job) -> Result<()>) -> Result<()> {
-    let mut client = connect()?;
-    if !try_lock_job(&mut client, id)? {
-        return Ok(());
-    }
+pub(crate) fn dispatch_deletion(
+    claim: JobClaim,
+    execute: impl FnOnce(&Job) -> Result<()>,
+) -> Result<()> {
+    let JobClaim {
+        id,
+        deletion,
+        mut client,
+    } = claim;
+    ensure!(deletion, "wrong operation for the deletion queue");
     let Some(row) = client.query_opt(
-        "UPDATE vmotter.jobs SET deletion_state = 'running' WHERE id = $1
-         AND deletion_state IN ('queued', 'running') RETURNING *",
+        "UPDATE vmotter.jobs j SET deletion_state='running',deletion_attempts=deletion_attempts+1,
+           last_started_at=clock_timestamp(),last_finished_at=NULL WHERE id=$1
+         AND deletion_state IN ('queued','running')
+         AND (deletion_edge_generation IS NULL OR EXISTS (
+             SELECT 1 FROM vmotter.edge_policy edge WHERE edge.generation>=j.deletion_edge_generation
+               AND edge.status->>'applied'='true'
+         )) RETURNING j.*",
         &[&id],
     )?
     else {
@@ -653,7 +511,7 @@ pub(crate) fn dispatch_deletion(id: Uuid, execute: impl FnOnce(&Job) -> Result<(
         }
     };
     client.execute(
-        "UPDATE vmotter.jobs SET deletion_state = $2, deletion_error = $3,
+        "UPDATE vmotter.jobs SET deletion_state=$2,deletion_error=$3,last_finished_at=clock_timestamp(),
          dns_alias = CASE WHEN $2 = 'deleted' THEN NULL ELSE dns_alias END WHERE id = $1",
         &[&id, &state, &error],
     )?;
@@ -684,4 +542,53 @@ pub(crate) fn created_instances() -> Result<Vec<serde_json::Value>> {
         .into_iter()
         .map(|row| row.get(0))
         .collect())
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn skips_locked_pages_and_rechecks_edge_before_deletion() -> Result<()> {
+        crate::storage::initialize()?;
+        let mut holder = connect()?;
+        let mut queued = Vec::new();
+        for index in 0..34 {
+            queued.push(queue_create(
+                Uuid::new_v4(),
+                "fixture",
+                &format!("job-{index}"),
+                "fixture",
+            )?);
+        }
+        for job in &queued[..33] {
+            assert!(try_lock_job(&mut holder, job.id)?);
+        }
+        let claim = claim_next()?.expect("unlocked work after the first page");
+        assert_eq!(claim.id, queued[33].id);
+        assert!(claim_next()?.is_none());
+        let id = claim.id;
+        dispatch(claim, |_, _| Ok(serde_json::json!({"id":Uuid::new_v4()})))?;
+        holder.execute(
+            "UPDATE vmotter.edge_policy SET status='{\"applied\":true}'::jsonb",
+            &[],
+        )?;
+        holder.execute(
+            "UPDATE vmotter.jobs SET deletion_state='queued',
+                 deletion_edge_generation=(SELECT generation FROM vmotter.edge_policy) WHERE id=$1",
+            &[&id],
+        )?;
+        let claim = claim_next()?.expect("eligible deletion");
+        assert!(claim.deletion);
+        holder.execute("UPDATE vmotter.edge_policy SET status=NULL", &[])?;
+        dispatch_deletion(claim, |_| {
+            panic!("an unacknowledged edge policy reached the worker")
+        })?;
+        let result = get(id)?.expect("preserved job");
+        assert_eq!(result.deletion_state.as_deref(), Some("queued"));
+        assert_eq!(result.creation_attempts, 1);
+        assert_eq!(result.deletion_attempts, 0);
+        Ok(())
+    }
 }

@@ -1,4 +1,3 @@
-use crate::jobs;
 use anyhow::{Context, Result};
 use base64::{
     Engine,
@@ -50,7 +49,7 @@ pub(crate) enum RegisterOutcome {
 }
 
 pub(crate) fn settings(enabled: bool) -> Result<Settings> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let keys = db
         .query(
             "SELECT id, name, public_key FROM vmotter.ssh_device_keys ORDER BY created_at, id",
@@ -103,7 +102,7 @@ fn bump_generation(tx: &mut Transaction<'_>) -> Result<()> {
 }
 
 pub(crate) fn register(name: &str, public_key: &str) -> Result<RegisterOutcome> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     lock_generation(&mut tx)?;
     let count: i64 = tx
@@ -126,7 +125,7 @@ pub(crate) fn register(name: &str, public_key: &str) -> Result<RegisterOutcome> 
 }
 
 pub(crate) fn remove(id: Uuid) -> Result<bool> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     lock_generation(&mut tx)?;
     if tx.execute("DELETE FROM vmotter.ssh_device_keys WHERE id = $1", &[&id])? == 0 {
@@ -138,7 +137,7 @@ pub(crate) fn remove(id: Uuid) -> Result<bool> {
 }
 
 pub(crate) fn snapshot() -> Result<Snapshot> {
-    let row = jobs::connect()?.query_one(
+    let row = crate::storage::connect()?.query_one(
         "SELECT generation, ARRAY(
            SELECT public_key FROM vmotter.ssh_device_keys ORDER BY created_at, id
          ) FROM vmotter.ssh_device_key_state WHERE id",
@@ -151,7 +150,7 @@ pub(crate) fn snapshot() -> Result<Snapshot> {
 }
 
 pub(crate) fn pending(generation: i64) -> Result<Vec<Pending>> {
-    Ok(jobs::connect()?
+    Ok(crate::storage::connect()?
         .query(
             "SELECT id, (result->>'id')::uuid, result->>'ssh_host_key'
          FROM vmotter.jobs
@@ -170,7 +169,7 @@ pub(crate) fn pending(generation: i64) -> Result<Vec<Pending>> {
 }
 
 pub(crate) fn record_attempt(job: Uuid, applied: Option<i64>) -> Result<()> {
-    jobs::connect()?.execute(
+    crate::storage::connect()?.execute(
         "UPDATE vmotter.jobs SET ssh_device_keys_attempted_at = now(),
          ssh_device_keys_generation = greatest(ssh_device_keys_generation, $2)
          WHERE id = $1 AND deletion_state IS NULL",

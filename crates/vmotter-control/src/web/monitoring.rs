@@ -13,6 +13,8 @@ pub(super) struct Settings {
 #[serde(deny_unknown_fields)]
 pub(super) struct Deployment {
     command: PathBuf,
+    #[serde(default)]
+    manage_logs: bool,
     pub(super) ssh_public_key: String,
 }
 
@@ -63,6 +65,10 @@ pub(super) struct Status {
     applied_vm_count: Option<i32>,
     deployment_error: Option<String>,
     deployment_configured: bool,
+    manage_logs: bool,
+    logs: LogPolicy,
+    log_policy_requested: bool,
+    applied_logs: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -85,15 +91,27 @@ pub(super) async fn get_status(State(app): State<App>) -> Result<Json<Status>, A
 }
 
 fn status(config: &Config) -> Result<Status> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
-    let region = jobs::locked_dns_region(&mut tx)?;
+    let region = crate::networking::settings::locked_dns_region(&mut tx)?;
     let row = tx.query_opt(
-        "SELECT vm_count, applied_vm_count, deployment_error FROM vmotter.monitoring WHERE region = $1 FOR SHARE",
+        "SELECT vm_count, applied_vm_count, deployment_error, log_enabled, log_days, applied_manifest->'logs', log_policy_requested FROM vmotter.monitoring WHERE region = $1 FOR SHARE",
         &[&region],
     )?;
     let vm_count = row.as_ref().map_or(0, |row| row.get(0));
     let applied_vm_count = row.as_ref().and_then(|row| row.get(1));
+    let logs = row.as_ref().map_or(
+        LogPolicy {
+            enabled: true,
+            days: 3,
+        },
+        |r| LogPolicy {
+            enabled: r.get(3),
+            days: r.get(4),
+        },
+    );
+    let applied_logs = row.as_ref().and_then(|r| r.get(5));
+    let log_policy_requested = row.as_ref().is_some_and(|r| r.get(6));
     let deployment_error = row.and_then(|row| row.get(2));
     let mut machines = Vec::new();
     if let Some(dns) = &config.dns {
@@ -116,6 +134,10 @@ fn status(config: &Config) -> Result<Status> {
     }
     tx.commit()?;
     Ok(Status {
+        manage_logs: manages_logs(config),
+        logs,
+        log_policy_requested,
+        applied_logs,
         region,
         vm_count,
         max_vms: config
@@ -130,6 +152,70 @@ fn status(config: &Config) -> Result<Status> {
             .as_ref()
             .is_some_and(|s| s.deployment.is_some()),
     })
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LogPolicy {
+    enabled: bool,
+    days: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LogChange {
+    region: String,
+    logs: LogPolicy,
+}
+
+fn manages_logs(config: &Config) -> bool {
+    config
+        .monitoring
+        .as_ref()
+        .and_then(|s| s.deployment.as_ref())
+        .is_some_and(|d| d.manage_logs)
+}
+
+pub(super) async fn set_logs(
+    State(app): State<App>,
+    Json(change): Json<LogChange>,
+) -> Result<Json<Status>, ApiError> {
+    if !manages_logs(&app.config) || !(1..=30).contains(&change.logs.days) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Log management must be enabled and retention must be 1–30 days.",
+        ));
+    }
+    if !task::spawn_blocking(move || save_logs(change))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Check the monitoring region and active gateways, then refresh and retry.",
+        ));
+    }
+    get_status(State(app)).await
+}
+
+fn save_logs(change: LogChange) -> Result<bool> {
+    let mut db = crate::storage::connect()?;
+    let mut tx = db.transaction()?;
+    if crate::networking::settings::locked_dns_region(&mut tx)?.as_ref() != Some(&change.region)
+        || !tx
+            .query_one("SELECT pg_try_advisory_xact_lock(197011, 27)", &[])?
+            .get::<_, bool>(0)
+    {
+        return Ok(false);
+    }
+    let updated = tx.execute(
+        "UPDATE vmotter.monitoring SET log_enabled=$2, log_days=$3, log_policy_requested=true
+         WHERE region=$1 AND vm_count > 0",
+        &[&change.region, &change.logs.enabled, &change.logs.days],
+    )?;
+    tx.commit()?;
+    Ok(updated == 1)
 }
 
 pub(super) async fn set_desired(
@@ -179,9 +265,9 @@ impl std::fmt::Display for DeploymentInProgress {
 impl std::error::Error for DeploymentInProgress {}
 
 fn save(config: &Config, count: i32) -> Result<bool> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
-    let region = jobs::locked_dns_region(&mut tx)?;
+    let region = crate::networking::settings::locked_dns_region(&mut tx)?;
     let Some(region) = region else {
         return Ok(count == 0);
     };
@@ -271,7 +357,7 @@ pub(super) async fn reconcile(config: Arc<Config>) {
 }
 
 fn apply(config: &Config, command: &FilePath, runtime: runtime::Handle) -> Result<()> {
-    let mut db = jobs::connect()?;
+    let mut db = crate::storage::connect()?;
     let region: Option<String> = db
         .query_one(
             "SELECT default_dns_region FROM vmotter.domain_settings WHERE id",
@@ -288,7 +374,7 @@ fn apply(config: &Config, command: &FilePath, runtime: runtime::Handle) -> Resul
         return Ok(());
     }
     let Some(state) = db.query_opt(
-        "SELECT vm_count, applied_manifest FROM vmotter.monitoring WHERE region = $1",
+        "SELECT vm_count, applied_manifest, log_enabled, log_days, deployment_error IS NOT NULL, log_policy_requested FROM vmotter.monitoring WHERE region = $1",
         &[&region],
     )?
     else {
@@ -332,12 +418,39 @@ fn apply(config: &Config, command: &FilePath, runtime: runtime::Handle) -> Resul
     if machines.len() != count as usize {
         return Ok(());
     }
-    let manifest = serde_json::json!({"region": region, "machines": machines});
-    if previous.as_ref() == Some(&manifest) {
+    let mut manifest = serde_json::json!({"region": region, "machines": machines});
+    // Enabling the editor alone must not change an existing gateway's retention.
+    // Keep policies already applied by a previous release on subsequent deploys.
+    if count > 0
+        && ((manages_logs(config) && state.get::<_, bool>(5))
+            || previous
+                .as_ref()
+                .is_some_and(|old| old.get("logs").is_some()))
+    {
+        manifest["logs"] =
+            serde_json::json!({"enabled":state.get::<_,bool>(2),"days":state.get::<_,i32>(3)});
+    }
+    if previous.as_ref() == Some(&manifest) && !state.get::<_, bool>(4) {
         return Ok(());
     }
     let input = tempfile::NamedTempFile::new()?;
-    serde_json::to_writer(input.as_file(), &manifest)?;
+    // A policy change on the same hosts needs no disk or package provisioning.
+    let mut request = manifest.clone();
+    if manifest.get("logs").is_some()
+        && previous
+            .as_ref()
+            .is_some_and(|old| old["machines"] == manifest["machines"])
+    {
+        request["logs_only"] = Value::Bool(true);
+        if !state.get::<_, bool>(4)
+            && previous
+                .as_ref()
+                .is_some_and(|old| old["logs"]["days"] == manifest["logs"]["days"])
+        {
+            request["keep_log_ttl"] = Value::Bool(true);
+        }
+    }
+    serde_json::to_writer(input.as_file(), &request)?;
     let result = runtime.block_on(async {
         timeout(
             Duration::from_secs(1800),
@@ -376,8 +489,8 @@ mod tests {
     #[test]
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
     fn concurrent_updates_reuse_slots_and_preserve_storage() -> Result<()> {
-        jobs::initialize()?;
-        let mut db = jobs::connect()?;
+        crate::storage::initialize()?;
+        let mut db = crate::storage::connect()?;
         db.execute(
             "UPDATE vmotter.domain_settings SET default_dns_region = 'test-region' WHERE id",
             &[],
@@ -396,6 +509,21 @@ mod tests {
         })?;
         let initial = status(&config)?;
         assert_eq!(initial.machines.len(), 3);
+        assert!(initial.logs.enabled);
+        assert_eq!(initial.logs.days, 3);
+        assert!(!initial.log_policy_requested);
+        assert!(save_logs(LogChange {
+            region: "test-region".into(),
+            logs: LogPolicy {
+                enabled: false,
+                days: 2
+            }
+        })?);
+        let changed = status(&config)?;
+        assert!(!changed.logs.enabled);
+        assert_eq!(changed.logs.days, 2);
+        assert!(changed.log_policy_requested);
+        assert!(changed.applied_logs.is_none());
         assert!(db.query_one(
             "SELECT bool_and(name ~ '^[a-z][a-z0-9-]{0,40}$') FROM vmotter.jobs WHERE monitoring_slot IS NOT NULL",
             &[],
@@ -410,7 +538,7 @@ mod tests {
         assert!(jobs::list_instances()?.is_empty());
         assert!(jobs::dns_targets()?.is_empty());
         assert!(save(&config, 0)?);
-        assert!(jobs::next_queued()?.is_none());
+        assert!(jobs::claim_next()?.is_none());
         assert!(
             status(&config)?
                 .machines
@@ -418,7 +546,8 @@ mod tests {
                 .all(|machine| !machine.selected)
         );
         assert!(save(&config, 2)?);
-        assert_eq!(jobs::next_queued()?.unwrap().monitoring_slot, Some(2));
+        let pending = jobs::claim_next()?.unwrap();
+        assert_eq!(jobs::get(pending.id)?.unwrap().monitoring_slot, Some(2));
         assert_eq!(status(&config)?.machines.len(), 3);
         Ok(())
     }

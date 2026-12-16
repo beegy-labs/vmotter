@@ -1,0 +1,262 @@
+use super::*;
+
+fn require_edge_token(app: &App, headers: &HeaderMap) -> Result<(), ApiError> {
+    let valid = app
+        .edge_token
+        .as_ref()
+        .is_some_and(|token| auth::matches_bearer(headers, token));
+    if !valid {
+        return Err((StatusCode::UNAUTHORIZED, "Invalid edge credential."));
+    }
+    Ok(())
+}
+
+pub(super) async fn edge_state(
+    State(app): State<App>,
+) -> Result<([(&'static str, &'static str); 1], Json<Value>), ApiError> {
+    let mut value = task::spawn_blocking(edge::state)
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    value["ssh_ports"] = serde_json::json!(app.config.ssh_ports);
+    value["ssh_ingress"] = serde_json::json!(app.config.ssh_ingress);
+    value["kubernetes_edge"] = serde_json::json!(app.config.kubernetes_edge);
+    Ok(([("cache-control", "no-store")], Json(value)))
+}
+
+pub(super) async fn save_edge_policy(
+    Json(policy): Json<edge::Desired>,
+) -> Result<StatusCode, ApiError> {
+    policy
+        .validate()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid or duplicate edge route."))?;
+    task::spawn_blocking(move || edge::save(policy))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LoadBalancerRequest {
+    targets: Vec<edge::BalancerTarget>,
+    #[serde(default = "edge::enabled")]
+    public: bool,
+}
+
+fn load_balancer_hostname(config: &Config, name: &str) -> Result<String, ApiError> {
+    let zone = config
+        .cloudflare_zone
+        .as_deref()
+        .or_else(|| private_balancer_suffix(config))
+        .ok_or((
+            StatusCode::CONFLICT,
+            "Configure a load balancer domain in the infrastructure dashboard.",
+        ))?;
+    let hostname = format!("lb-{name}.{zone}");
+    if name.len() > 41 || name.contains('.') || !vmotter_edge::valid_hostname(name) {
+        return Err((StatusCode::BAD_REQUEST, "Enter a valid load balancer name."));
+    }
+    Ok(hostname)
+}
+
+pub(super) async fn load_balancer_traffic() -> Result<Json<Option<vmotter_edge::Traffic>>, ApiError>
+{
+    task::spawn_blocking(edge::load_balancer_traffic)
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(internal)
+}
+
+pub(super) async fn list_load_balancers(
+    State(app): State<App>,
+) -> Result<Json<Vec<edge::LoadBalancerView>>, ApiError> {
+    let config = app.config;
+    task::spawn_blocking(move || edge::list_load_balancers(private_balancer_suffix(&config)))
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(internal)
+}
+
+pub(super) async fn save_load_balancer(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    Json(input): Json<LoadBalancerRequest>,
+) -> Result<StatusCode, ApiError> {
+    write_load_balancer(&app, &name, input, false).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn create_load_balancer(
+    State(app): State<App>,
+    Json(input): Json<LoadBalancerRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (name, _) = crate::dns::new_labels();
+    let hostname = write_load_balancer(&app, &name, input, true).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "hostname": hostname })),
+    ))
+}
+
+async fn write_load_balancer(
+    app: &App,
+    name: &str,
+    input: LoadBalancerRequest,
+    create: bool,
+) -> Result<String, ApiError> {
+    let hostname = load_balancer_hostname(&app.config, name)?;
+    let stored_hostname = hostname.clone();
+    let private_enabled = private_balancer_suffix(&app.config).is_some();
+    if (input.public && app.config.cloudflare_zone.is_none()) || (!input.public && !private_enabled)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "The selected load balancer network is unavailable.",
+        ));
+    }
+    if input.targets.is_empty() || !edge::valid_balancer_targets(&input.targets) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Choose 1 to 16 different VMs and enter a valid port for each.",
+        ));
+    }
+    task::spawn_blocking(move || {
+        edge::save_load_balancer(
+            stored_hostname,
+            input.targets,
+            create,
+            input.public,
+            private_enabled,
+        )
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|error| {
+        eprintln!("VMOtter load balancer: {error:#}");
+        (
+            StatusCode::CONFLICT,
+            "Could not save the load balancer. Check its target VMs.",
+        )
+    })?;
+    Ok(hostname)
+}
+
+pub(super) async fn delete_load_balancer(
+    State(app): State<App>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let hostname = load_balancer_hostname(&app.config, &name)?;
+    task::spawn_blocking(move || edge::delete_load_balancer(&hostname))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn edge_policy(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<
+    (
+        [(&'static str, &'static str); 1],
+        Json<vmotter_edge::Snapshot>,
+    ),
+    ApiError,
+> {
+    require_edge_token(&app, &headers)?;
+    let archive = headers
+        .get("x-vmotter-traffic-windows")
+        .is_some_and(|value| value == "1")
+        && app
+            .config
+            .instance_history
+            .as_ref()
+            .is_some_and(|settings| settings.load_balancers);
+    let supports_gateway = headers
+        .get("x-vmotter-gateway-validity")
+        .is_some_and(|value| value == "1");
+    let observed_at = crate::clock::epoch_seconds().map_err(internal)?;
+    let config = Arc::clone(&app.config);
+    let (generation, desired, identities, leases) = task::spawn_blocking(move || -> Result<_> {
+        let (generation, desired, identities) = if archive {
+            edge::policy_with_identities()?
+        } else {
+            let (generation, desired) = edge::policy()?;
+            (generation, desired, Default::default())
+        };
+        let leases = config
+            .dns
+            .as_ref()
+            .map(DnsConfig::active_leases)
+            .transpose()?
+            .unwrap_or_default();
+        Ok((generation, desired, identities, leases))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    let addresses = leases
+        .iter()
+        .map(|(id, lease)| (*id, lease.address))
+        .collect();
+    let mut policy = desired.resolve(&addresses, private_balancer_suffix(&app.config));
+    for pool in &mut policy.load_balancers {
+        pool.resource_id = identities.get(&pool.hostname).copied();
+    }
+    let mut gateway_offer = None;
+    if supports_gateway {
+        match project_gateway::routes(&app, &leases, observed_at).await {
+            Ok(routes) => {
+                let manual_count = policy.load_balancers.len();
+                desired.merge_gateway_routes(&mut policy, routes);
+                if app.config.project_gateway.is_some() {
+                    let (offer, offered_policy) = task::spawn_blocking(move || {
+                        let offer = crate::gateway_publication::offer(
+                            generation,
+                            observed_at,
+                            &policy.load_balancers[manual_count..],
+                        )?;
+                        Ok::<_, anyhow::Error>((offer, policy))
+                    })
+                    .await
+                    .map_err(internal)?
+                    .map_err(internal)?;
+                    gateway_offer = Some(offer);
+                    policy = offered_policy;
+                }
+            }
+            Err(error) => eprintln!("VMOtter project Gateway: {error:#}"),
+        }
+    }
+    let policy = vmotter_edge::Snapshot {
+        generation,
+        policy,
+        gateway_offer,
+    };
+    Ok(([("cache-control", "no-store")], Json(policy)))
+}
+
+pub(super) async fn edge_report(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(status): Json<vmotter_edge::Status>,
+) -> Result<StatusCode, ApiError> {
+    require_edge_token(&app, &headers)?;
+    task::spawn_blocking(move || {
+        let archive = app
+            .config
+            .instance_history
+            .as_ref()
+            .is_some_and(|settings| settings.load_balancers);
+        edge::report(status, archive, private_balancer_suffix(&app.config))?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
