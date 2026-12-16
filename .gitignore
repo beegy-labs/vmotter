@@ -6,3 +6,5 @@ __pycache__/
 /target/
 /apps/dashboard/node_modules/
 /apps/dashboard/dist/
+
+.DS_Store
