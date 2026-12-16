@@ -1,3 +1,5 @@
+mod lifecycle;
+pub use lifecycle::{PowerAction, power, ensure_worker_running, delete};
 use crate::capacity::{DEFAULT_CPU_ALLOCATION_PERCENT, VmSize, capacity_with_cpu_allocation};
 use crate::inventory::{Instance, instance_info, instances, run, virsh, with_network};
 use anyhow::{Context, Result, ensure};
@@ -5,8 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -18,6 +18,8 @@ struct Reservation {
     os_profile: String,
     #[serde(default)]
     network: Option<String>,
+    #[serde(default)]
+    bridge_attachment: Option<crate::bridge_policy::Attachment>,
     #[serde(default)]
     size: VmSize,
     #[serde(default)]
@@ -187,8 +189,18 @@ pub fn create_with_ssh_keys(
     ssh_device_keys: &[String],
 ) -> Result<Instance> {
     create_with_network_policy(
-        name, image, storage, os_profile, network, size, lan_network, cpu_allocation_percent,
-        ssh_user_ca, ssh_key_generation, ssh_device_keys, None,
+        name,
+        image,
+        storage,
+        os_profile,
+        network,
+        size,
+        lan_network,
+        cpu_allocation_percent,
+        ssh_user_ca,
+        ssh_key_generation,
+        ssh_device_keys,
+        None,
     )
 }
 
@@ -206,6 +218,68 @@ pub fn create_with_network_policy(
     ssh_device_keys: &[String],
     internal_only_gateway: Option<std::net::Ipv4Addr>,
 ) -> Result<Instance> {
+    create_vm(
+        name,
+        image,
+        storage,
+        os_profile,
+        network,
+        size,
+        lan_network,
+        cpu_allocation_percent,
+        ssh_user_ca,
+        ssh_key_generation,
+        ssh_device_keys,
+        internal_only_gateway,
+        None,
+    )
+}
+
+pub fn create_on_bridge(
+    name: &str,
+    image: &Path,
+    storage: &Path,
+    os_profile: &str,
+    size: VmSize,
+    cpu_allocation_percent: u16,
+    policy: &Path,
+    interface: &str,
+    ssh_user_ca: Option<&str>,
+    ssh_key_generation: i64,
+    ssh_device_keys: &[String],
+) -> Result<Instance> {
+    create_vm(
+        name,
+        image,
+        storage,
+        os_profile,
+        None,
+        size,
+        None,
+        cpu_allocation_percent,
+        ssh_user_ca,
+        ssh_key_generation,
+        ssh_device_keys,
+        None,
+        Some((policy, interface)),
+    )
+}
+
+fn create_vm(
+    name: &str,
+    image: &Path,
+    storage: &Path,
+    os_profile: &str,
+    network: Option<&str>,
+    size: VmSize,
+    lan_network: Option<&str>,
+    cpu_allocation_percent: u16,
+    ssh_user_ca: Option<&str>,
+    ssh_key_generation: i64,
+    ssh_device_keys: &[String],
+    internal_only_gateway: Option<std::net::Ipv4Addr>,
+    bridge_policy: Option<(&Path, &str)>,
+) -> Result<Instance> {
     ensure!(
         ssh_key_generation >= 0 && (ssh_user_ca.is_some() || ssh_device_keys.is_empty()),
         "registered device keys require managed SSH"
@@ -218,7 +292,7 @@ pub fn create_with_network_policy(
     size.validate()?;
     let ssh_user_ca = ssh_user_ca.map(crate::ssh::ed25519_key).transpose()?;
     ensure!(
-        ssh_user_ca.is_none() || network.is_some(),
+        ssh_user_ca.is_none() || network.is_some() || bridge_policy.is_some(),
         "managed SSH requires a private network"
     );
     for network in [network, lan_network].into_iter().flatten() {
@@ -267,6 +341,10 @@ pub fn create_with_network_policy(
         .open(directory.join("provision.lock"))?;
     lock.lock().context("lock the instance directory")?;
     let identity = directory.join("instance.json");
+    let prepared = bridge_policy
+        .map(|(policy, interface)| crate::bridge_policy::prepare_attachment(policy, interface))
+        .transpose()?;
+    let attachment = prepared.as_ref().map(|(attachment, _)| attachment);
     let (reserved, new_reservation): (Reservation, bool) = match fs::read(&identity) {
         Ok(saved) => (
             serde_json::from_slice(&saved).context("read instance reservation")?,
@@ -278,6 +356,7 @@ pub fn create_with_network_policy(
                 image: image.clone(),
                 os_profile: os_profile.into(),
                 network: network.map(str::to_owned),
+                bridge_attachment: attachment.cloned(),
                 size,
                 lan_network: lan_network.map(str::to_owned),
                 internal_only_gateway,
@@ -293,12 +372,19 @@ pub fn create_with_network_policy(
         reserved.image == image
             && reserved.os_profile == os_profile
             && reserved.network.as_deref() == network
+            && reserved.bridge_attachment.as_ref() == attachment
             && reserved.size == size
             && reserved.lan_network.as_deref() == lan_network
             && reserved.internal_only_gateway == internal_only_gateway,
         "instance already reserved with a different image, OS profile, network, or size"
     );
 
+    let host_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(storage.join(".provision.lock"))?;
+    host_lock.lock().context("lock worker capacity")?;
     let id = reserved.id;
     if let Some(existing) = instances()?
         .into_iter()
@@ -308,15 +394,12 @@ pub fn create_with_network_policy(
             existing.id == id && existing.name == domain,
             "libvirt domain conflicts with the reserved name or UUID"
         );
+        if let Some((_, rules)) = &prepared {
+            crate::bridge_policy::apply_rules(rules, false)?;
+        }
         return provisioned(existing, &reserved, &directory);
     }
 
-    let host_lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(storage.join(".provision.lock"))?;
-    host_lock.lock().context("lock worker capacity")?;
     ensure!(
         capacity_with_cpu_allocation(cpu_allocation_percent)?.fits(size),
         "worker no longer has enough available vCPU or memory"
@@ -335,6 +418,12 @@ pub fn create_with_network_policy(
         || "none".into(),
         |name| format!("network={name},model=virtio"),
     );
+    if let Some(port) = &attachment {
+        private_interface = format!(
+            "bridge={},model=virtio,mac={},target.dev={},link.state=down",
+            port.bridge, port.mac, port.interface
+        );
+    }
     if internal_only_gateway.is_some() {
         private_interface.push_str(",filterref.filter=vmotter-internal-only");
     }
@@ -414,19 +503,26 @@ pub fn create_with_network_policy(
     if let Some(lan_interface) = &lan_interface {
         args.extend(["--network", lan_interface]);
     }
-    let dhcp_parameter = internal_only_gateway.map(|gateway| format!(
-        "xpath.set=./devices/interface/filterref/parameter[2]/@value={gateway}"
-    ));
+    let dhcp_parameter = internal_only_gateway.map(|gateway| {
+        format!("xpath.set=./devices/interface/filterref/parameter[2]/@value={gateway}")
+    });
     if let Some(dhcp_parameter) = &dhcp_parameter {
         args.extend([
-            "--xml", "xpath.set=./devices/interface/filterref/parameter[1]/@name=CTRL_IP_LEARNING",
-            "--xml", "xpath.set=./devices/interface/filterref/parameter[1]/@value=dhcp",
-            "--xml", "xpath.set=./devices/interface/filterref/parameter[2]/@name=DHCPSERVER",
-            "--xml", dhcp_parameter,
+            "--xml",
+            "xpath.set=./devices/interface/filterref/parameter[1]/@name=CTRL_IP_LEARNING",
+            "--xml",
+            "xpath.set=./devices/interface/filterref/parameter[1]/@value=dhcp",
+            "--xml",
+            "xpath.set=./devices/interface/filterref/parameter[2]/@name=DHCPSERVER",
+            "--xml",
+            dhcp_parameter,
         ]);
     }
     if let Some(seed_arg) = &seed_arg {
         args.extend(["--disk", seed_arg]);
+    }
+    if let Some((_, rules)) = &prepared {
+        crate::bridge_policy::apply_rules(rules, false)?;
     }
     run("90s", "virt-install", &args)?;
     let instance = instance_info(id).context("libvirt did not report the newly created VM")?;
@@ -454,6 +550,26 @@ fn provisioned(instance: Instance, reserved: &Reservation, directory: &Path) -> 
         reserved.network.as_deref(),
         reserved.lan_network.as_deref(),
     )?;
+    if let Some(port) = &reserved.bridge_attachment {
+        let id = instance.id.to_string();
+        let interface = format!(
+            "/domain/devices[count(interface)=1]/interface[@type='bridge'][source/@bridge='{}'][target/@dev='{}'][mac/@address='{}']",
+            port.bridge, port.interface, port.mac
+        );
+        let inactive = format!("{interface}[link/@state='down']");
+        ensure!(
+            virsh(&["dumpxml", &id, "--inactive", "--xpath", &inactive])?.contains("<interface"),
+            "managed bridge requires a matching persistent disconnected NIC"
+        );
+        if instance.state == "running" {
+            ensure!(
+                virsh(&["dumpxml", &id, "--xpath", &interface])?.contains("<interface"),
+                "running NIC does not match the managed bridge reservation"
+            );
+            virsh(&["domif-setlink", &id, &port.mac, "up"])?;
+        }
+        instance.private_mac = Some(port.mac.clone());
+    }
     if reserved.ssh_user_ca.is_some() {
         instance.ssh_host_key = Some(crate::ssh::ed25519_key(&fs::read_to_string(
             directory.join("ssh-host-key.pub"),
@@ -461,7 +577,6 @@ fn provisioned(instance: Instance, reserved: &Reservation, directory: &Path) -> 
     }
     Ok(instance)
 }
-
 
 fn guest_mac(id: Uuid, prefix: u8) -> String {
     let value = id.as_bytes();
@@ -471,14 +586,20 @@ fn guest_mac(id: Uuid, prefix: u8) -> String {
     )
 }
 
+pub const MAX_VM_NAME_LENGTH: usize = 41;
+
+pub fn valid_vm_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.len() <= MAX_VM_NAME_LENGTH
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
 fn validate_name(name: &str) -> Result<()> {
     ensure!(
-        name.starts_with(|c: char| c.is_ascii_lowercase())
-            && name.len() <= 41
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
-        "use a lowercase name starting with a letter (up to 41 characters)"
+        valid_vm_name(name),
+        "use a lowercase name starting with a letter (up to {MAX_VM_NAME_LENGTH} characters)"
     );
     Ok(())
 }
@@ -495,143 +616,6 @@ fn domain_name(storage: &Path, name: &str) -> Result<String> {
         return Ok(legacy);
     }
     Ok(current)
-}
-
-#[derive(Clone, Copy)]
-pub enum PowerAction {
-    Start,
-    Stop,
-    Reboot,
-}
-
-pub fn power(name: &str, storage: &Path, action: PowerAction) -> Result<Instance> {
-    validate_name(name)?;
-    let storage = storage.canonicalize()?;
-    let domain = domain_name(&storage, name)?;
-    let directory = storage.join(&domain);
-    ensure!(
-        !directory.is_symlink(),
-        "the instance directory cannot be a symlink"
-    );
-
-    let lock = OpenOptions::new()
-        .write(true)
-        .open(directory.join("provision.lock"))
-        .context("find the lock for a VMOtter-managed instance")?;
-    lock.lock().context("lock the instance directory")?;
-    let reserved: Reservation = serde_json::from_slice(&fs::read(directory.join("instance.json"))?)
-        .context("read instance reservation")?;
-    let instance = instance_info(reserved.id)?;
-    ensure!(
-        instance.name == domain,
-        "libvirt name does not match the reserved VM"
-    );
-    let id = reserved.id.to_string();
-
-    match (action, instance.state.as_str()) {
-        (PowerAction::Start, "running") | (PowerAction::Stop, "shut off") => return Ok(instance),
-        (PowerAction::Start, "shut off") => {
-            virsh(&["start", &id])?;
-        }
-        (PowerAction::Stop, "running" | "in shutdown") => {
-            if instance.state == "running" {
-                virsh(&["shutdown", &id, "--mode", "acpi"])?;
-            }
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                let observed = instance_info(reserved.id)?;
-                if observed.state == "shut off" {
-                    return Ok(observed);
-                }
-                ensure!(
-                    Instant::now() < deadline,
-                    "shutdown requested, but libvirt still reports {}",
-                    observed.state
-                );
-                thread::sleep(Duration::from_secs(1));
-            }
-        }
-        (PowerAction::Reboot, "running") => {
-            virsh(&["reboot", &id, "--mode", "acpi"])?;
-        }
-        _ => anyhow::bail!("power operation is unavailable in state {}", instance.state),
-    }
-    instance_info(reserved.id)
-}
-
-/// Delete only a guest with the exact recorded VMOtter reservation.
-pub fn delete(name: &str, storage: &Path, expected_id: Uuid) -> Result<()> {
-    validate_name(name)?;
-    let storage = storage.canonicalize()?;
-    let directory = storage.join(domain_name(&storage, name)?);
-    let retired = storage.join(format!(".deleted-{expected_id}"));
-    ensure!(
-        !directory.is_symlink() && !retired.is_symlink(),
-        "instance paths must not be symlinks"
-    );
-
-    let lock = match OpenOptions::new()
-        .write(true)
-        .open(directory.join("provision.lock"))
-    {
-        Ok(lock) => lock,
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound && !directory.try_exists()? =>
-        {
-            ensure!(
-                !virsh(&["list", "--all", "--uuid"])?
-                    .split_whitespace()
-                    .any(|uuid| uuid == expected_id.to_string()),
-                "refusing to delete a domain without its reservation"
-            );
-            return remove_retired(&retired);
-        }
-        Err(error) => return Err(error).context("find the managed instance lock"),
-    };
-    lock.lock().context("lock the instance directory")?;
-    if !directory.try_exists()? {
-        return remove_retired(&retired);
-    }
-    let reserved: Reservation =
-        serde_json::from_slice(&fs::read(directory.join("instance.json"))?)?;
-    ensure!(
-        reserved.id == expected_id,
-        "instance UUID no longer matches its reservation"
-    );
-
-    if let Some(instance) = instances()?
-        .into_iter()
-        .find(|instance| instance.id == expected_id)
-    {
-        ensure!(
-            directory
-                .file_name()
-                .is_some_and(|name| name == instance.name.as_str()),
-            "libvirt name no longer matches the VM reservation"
-        );
-        let id = expected_id.to_string();
-        if instance.state != "shut off" {
-            virsh(&["destroy", &id]).context("stop the guest before deleting it")?;
-        }
-        virsh(&["undefine", &id, "--nvram"]).context("remove the managed VM definition")?;
-    }
-
-    // Keep the reservation until the domain is gone. Renaming makes cleanup
-    // retryable even if removing disk files fails partway through.
-    ensure!(
-        !retired.try_exists()?,
-        "the VM already has a pending storage cleanup"
-    );
-    fs::rename(&directory, &retired).context("retire the managed VM disks")?;
-    remove_retired(&retired)
-}
-
-fn remove_retired(retired: &Path) -> Result<()> {
-    match fs::remove_dir_all(retired) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).context("remove the retired VM storage"),
-    }
 }
 
 #[cfg(test)]

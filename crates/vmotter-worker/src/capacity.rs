@@ -3,12 +3,14 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
-pub const DEFAULT_CPU_ALLOCATION_PERCENT: u16 = 100;
+pub const MIN_CPU_ALLOCATION_PERCENT: u16 = 100;
+pub const MAX_CPU_ALLOCATION_PERCENT: u16 = 200;
+pub const DEFAULT_CPU_ALLOCATION_PERCENT: u16 = MIN_CPU_ALLOCATION_PERCENT;
 
 pub fn validate_cpu_allocation_percent(percent: u16) -> Result<()> {
     ensure!(
-        (100..=200).contains(&percent),
-        "use a CPU allocation between 100 and 200 percent"
+        (MIN_CPU_ALLOCATION_PERCENT..=MAX_CPU_ALLOCATION_PERCENT).contains(&percent),
+        "use a CPU allocation between {MIN_CPU_ALLOCATION_PERCENT} and {MAX_CPU_ALLOCATION_PERCENT} percent"
     );
     Ok(())
 }
@@ -34,23 +36,35 @@ impl Default for VmSize {
 }
 
 impl VmSize {
+    pub const MAX_VCPUS: u32 = i32::MAX as u32;
+    pub const MIN_MEMORY_MIB: u32 = 1024;
+    pub const MAX_MEMORY_MIB: u32 = i32::MAX as u32;
+    pub const MIN_ROOT_DISK_GIB: u32 = 24;
+    pub const MIN_DATA_DISK_GIB: u32 = 1;
+    pub const MAX_DISK_GIB: u32 = 65536;
+
     pub fn validate(self) -> Result<()> {
         ensure!(
             self.vcpus > 0
-                && self.vcpus <= i32::MAX as u32
-                && self.memory_mib >= 1024
-                && self.memory_mib <= i32::MAX as u32,
+                && self.vcpus <= Self::MAX_VCPUS
+                && self.memory_mib >= Self::MIN_MEMORY_MIB
+                && self.memory_mib <= Self::MAX_MEMORY_MIB,
             "request at least 1 vCPU and 1 GiB of memory"
         );
         ensure!(
-            (24..=65536).contains(&self.root_disk_gib) && (1..=65536).contains(&self.data_disk_gib),
-            "use 24–65536 GiB for the root disk and 1–65536 GiB for the data disk"
+            (Self::MIN_ROOT_DISK_GIB..=Self::MAX_DISK_GIB).contains(&self.root_disk_gib)
+                && (Self::MIN_DATA_DISK_GIB..=Self::MAX_DISK_GIB).contains(&self.data_disk_gib),
+            "use {}–{} GiB for the root disk and {}–{} GiB for the data disk",
+            Self::MIN_ROOT_DISK_GIB,
+            Self::MAX_DISK_GIB,
+            Self::MIN_DATA_DISK_GIB,
+            Self::MAX_DISK_GIB
         );
         Ok(())
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Capacity {
     pub total_vcpus: u32,
     pub usable_logical_cpus: u32,
@@ -63,6 +77,17 @@ pub struct Capacity {
 }
 
 impl Capacity {
+    pub fn with_cpu_allocation_percent(&self, percent: u16) -> Result<Self> {
+        let allocatable_vcpus = allocatable_cpu_budget(self.usable_logical_cpus, percent)?;
+        let available_vcpus = allocatable_vcpus.saturating_sub(self.allocated_vcpus);
+        Ok(Self {
+            allocatable_vcpus,
+            available_vcpus,
+            available_instance_vcpus: available_vcpus.min(self.usable_logical_cpus),
+            ..self.clone()
+        })
+    }
+
     pub fn fits(&self, size: VmSize) -> bool {
         size.vcpus <= self.available_instance_vcpus && size.memory_mib <= self.available_memory_mib
     }
@@ -83,10 +108,13 @@ pub fn capacity() -> Result<Capacity> {
 }
 
 fn cpu_budget(total_vcpus: u32, percent: u16) -> Result<(u32, u32)> {
-    validate_cpu_allocation_percent(percent)?;
     let host_usable = total_vcpus.saturating_sub(u32::from(total_vcpus > 2));
-    let allocatable = u32::try_from(u64::from(host_usable) * u64::from(percent) / 100)?;
-    Ok((host_usable, allocatable))
+    Ok((host_usable, allocatable_cpu_budget(host_usable, percent)?))
+}
+
+fn allocatable_cpu_budget(usable: u32, percent: u16) -> Result<u32> {
+    validate_cpu_allocation_percent(percent)?;
+    Ok(u32::try_from(u64::from(usable) * u64::from(percent) / 100)?)
 }
 
 pub fn capacity_with_cpu_allocation(cpu_allocation_percent: u16) -> Result<Capacity> {
