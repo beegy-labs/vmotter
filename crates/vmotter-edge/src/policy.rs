@@ -1,0 +1,187 @@
+use super::{
+    Config, MAX_BALANCER_TARGETS, MAX_ROUTES, Policy, RouteValidity, traffic, valid_hostname,
+};
+use anyhow::{Result, ensure};
+use std::collections::BTreeSet;
+
+impl Policy {
+    pub(super) fn validate(&self, config: &Config) -> Result<()> {
+        ensure!(
+            self.http.len() + self.tcp.len() + self.load_balancers.len() <= MAX_ROUTES,
+            "too many edge routes"
+        );
+        let mut hostnames = BTreeSet::new();
+        let mut private_hostnames = BTreeSet::new();
+        for http in &self.http {
+            ensure!(
+                config.allows_hostname(&http.hostname)
+                    && hostnames.insert(&http.hostname)
+                    && config.allows_guest(http.target),
+                "invalid or duplicate HTTP route for {}",
+                http.hostname
+            );
+        }
+        for pool in &self.load_balancers {
+            let mut sockets = BTreeSet::new();
+            ensure!(
+                config.allows_hostname(&pool.hostname)
+                    && pool.validity.as_ref().is_none_or(RouteValidity::valid)
+                    && hostnames.insert(&pool.hostname)
+                    && (pool.public || pool.private_hostname.is_some())
+                    && pool.private_hostname.as_ref().is_none_or(|hostname| {
+                        config.private_listener.as_ref().is_some_and(|listener| {
+                            valid_hostname(hostname)
+                                && hostname.ends_with(&format!(".{}", listener.suffix))
+                                && private_hostnames.insert(hostname)
+                        })
+                    })
+                    && pool.targets.len() <= MAX_BALANCER_TARGETS
+                    && pool
+                        .targets
+                        .iter()
+                        .all(|target| config.allows_guest(*target) && sockets.insert(*target)),
+                "invalid or duplicate HTTP load balancer for {}",
+                pool.hostname
+            );
+        }
+        let mut bindings = BTreeSet::new();
+        for tcp in &self.tcp {
+            ensure!(
+                tcp.public.port() != 0
+                    && config.public_addresses.contains(tcp.public.ip())
+                    && config.ssh_ports.is_none_or(|[start, end]| {
+                        tcp.target.port() == 22 && (start..=end).contains(&tcp.public.port())
+                    })
+                    && bindings.insert(tcp.public)
+                    && config.allows_guest(tcp.target),
+                "invalid or duplicate TCP route for {}",
+                tcp.public
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn nginx(&self, config: &Config) -> String {
+        let mut result = format!(
+            "user www-data;\npid /run/vmotter-edge-nginx.pid;\nevents {{ worker_connections 256; }}\nhttp {{\n  log_format vmotter_traffic '$server_name $request_length $bytes_sent $status';\n  server {{ listen {} default_server; return 404; }}\n",
+            config.listen
+        );
+        if let Some(listener) = &config.private_listener {
+            result.push_str(&format!(
+                "  server {{ listen {} default_server; return 404; }}\n",
+                listener.listen
+            ));
+        }
+        for route in &self.http {
+            result.push_str(&format!(
+                "  server {{ listen {}; server_name {}; location / {{ proxy_set_header Host $host; proxy_pass http://{}; }} }}\n",
+                config.listen, route.hostname, route.target
+            ));
+        }
+        for (index, pool) in self.load_balancers.iter().enumerate() {
+            let upstream_protocol = if pool.validity.is_some() {
+                "proxy_http_version 1.1; "
+            } else {
+                ""
+            };
+            let guard = pool
+                .validity
+                .as_ref()
+                .filter(|_| !pool.targets.is_empty())
+                .map(|validity| validity.nginx_guard(index, &mut result))
+                .unwrap_or_default();
+            let upstream = format!("vmotter_pool_{index}");
+            if !pool.targets.is_empty() {
+                result.push_str(&format!(
+                    "  upstream {upstream} {{\n    zone {upstream} 64k;\n"
+                ));
+                for target in &pool.targets {
+                    result.push_str(&format!(
+                        "    server {target} max_fails=1 fail_timeout=10s;\n"
+                    ));
+                }
+                result.push_str("  }\n");
+            }
+            let log_format = if let Some(id) = pool.resource_id {
+                let name = format!("vmotter_traffic_{index}");
+                result.push_str(&format!(
+                    "  log_format {name} '$server_name $request_length $bytes_sent $status {id}';\n"
+                ));
+                name
+            } else {
+                "vmotter_traffic".to_owned()
+            };
+            let private = config
+                .private_listener
+                .as_ref()
+                .zip(pool.private_hostname.as_deref())
+                .map(|(listener, hostname)| (listener.listen, hostname, true));
+            let public = pool
+                .public
+                .then_some((config.listen, pool.hostname.as_str(), false));
+            for (listen, hostname, private) in public.into_iter().chain(private) {
+                let access = if private && !listen.ip().is_loopback() {
+                    format!(
+                        "allow {}/{}; deny all; ",
+                        config.guest_subnet, config.guest_prefix
+                    )
+                } else {
+                    String::new()
+                };
+                let log = format!(
+                    "access_log syslog:server=unix:/dev/log,tag={},severity=info,nohostname {log_format};",
+                    traffic::JOURNAL_TAG
+                );
+                if pool.targets.is_empty() {
+                    result.push_str(&format!(
+                        "  server {{ listen {listen}; server_name {hostname}; {log} return 503; }}\n"
+                    ));
+                } else {
+                    result.push_str(&format!(
+                        "  server {{ listen {listen}; server_name {hostname}; {log} {guard}location / {{ {access}{upstream_protocol}proxy_set_header Host $host; proxy_connect_timeout 2s; proxy_next_upstream error timeout http_502 http_503 http_504; proxy_pass http://{upstream}; }} }}\n"
+                    ));
+                }
+            }
+        }
+        result.push_str("}\n");
+        if let Some(proxy) = &config.kubernetes {
+            result.insert_str(
+                0,
+                "load_module /usr/lib/nginx/modules/ngx_stream_module.so;\n",
+            );
+            result.push_str(&format!(
+                "stream {{ server {{ listen {}; proxy_connect_timeout 6s; proxy_timeout 1h; proxy_pass {}:6443; }} }}\n",
+                proxy.listen, proxy.upstream
+            ));
+        }
+        result
+    }
+
+    pub(super) fn nftables(&self, config: &Config, start: Option<f64>) -> String {
+        let mut result = String::from(
+            "table ip vmotter_edge\ndelete table ip vmotter_edge\ntable ip vmotter_edge {\n  chain prerouting { type nat hook prerouting priority dstnat; policy accept;\n",
+        );
+        for route in &self.tcp {
+            result.push_str(&format!(
+                "    iifname \"{}\" ip daddr {} tcp dport {} dnat to {}\n",
+                config.public_interface,
+                route.public.ip(),
+                route.public.port(),
+                route.target
+            ));
+        }
+        result.push_str("  }\n  chain postrouting { type nat hook postrouting priority srcnat; policy accept;\n");
+        for route in &self.tcp {
+            result.push_str(&format!(
+                "    oifname \"{}\" ct status dnat ct original ip daddr {} ct original proto-dst {} ip daddr {} masquerade\n",
+                config.guest_interface, route.public.ip(), route.public.port(), route.target.ip()
+            ));
+        }
+        result.push_str("  }\n");
+        if let Some(start) = start {
+            result.push_str(&traffic::meter_rules(config, self, start));
+        }
+        result.push_str("}\n");
+        result
+    }
+}

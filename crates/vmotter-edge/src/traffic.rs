@@ -243,3 +243,111 @@ mod tests {
         assert_eq!(endpoints["lb-web.private.example.net"].requests, 1);
     }
 }
+
+// Client-facing IPv4 bytes, including protocol overhead. The NAT chains only
+// see the first packet, so meter established traffic at the filter hooks.
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeBytes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub seconds: f64,
+    pub rx: u64,
+    pub tx: u64,
+}
+
+fn uptime() -> Option<f64> {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+pub(crate) fn meter_rules(config: &Config, policy: &Policy, start: f64) -> String {
+    let mut rules = format!(
+        "  counter edge_rx {{ }}\n  counter edge_tx {{ }}\n  chain meter_start {{ comment \"{start}\"; }}\n"
+    );
+    let listeners = std::iter::once(config.listen)
+        .chain(config.private_listener.iter().map(|v| v.listen))
+        .chain(config.kubernetes.iter().map(|v| v.listen));
+    for (hook, side, direction) in [("input", "d", "rx"), ("output", "s", "tx")] {
+        rules.push_str(&format!(
+            "  chain measure_{hook} {{ type filter hook {hook} priority 10; policy accept;\n"
+        ));
+        for addr in listeners.clone() {
+            let ip = if addr.ip().is_unspecified() {
+                String::new()
+            } else {
+                format!("ip {side}addr {} ", addr.ip())
+            };
+            rules.push_str(&format!(
+                "    {ip}tcp {side}port {} counter name edge_{direction} return\n",
+                addr.port()
+            ));
+        }
+        rules.push_str("  }\n");
+    }
+    rules.push_str(
+        "  chain measure_forward { type filter hook forward priority 10; policy accept;\n",
+    );
+    for route in &policy.tcp {
+        for (direction, counter, side) in [("original", "rx", "d"), ("reply", "tx", "s")] {
+            rules.push_str(&format!("    ct direction {direction} ct status dnat ct original ip daddr {} ct original proto-dst {} ip {side}addr {} tcp {side}port {} counter name edge_{counter} return\n",route.public.ip(),route.public.port(),route.target.ip(),route.target.port()));
+        }
+    }
+    rules.push_str("  }\n");
+    rules
+}
+
+pub(crate) fn meter_start() -> Option<f64> {
+    uptime()
+}
+
+pub(crate) fn read_meter() -> Option<EdgeBytes> {
+    let output = invoke(
+        Command::new("/usr/sbin/nft").args(["-j", "list", "table", "ip", "vmotter_edge"]),
+        None,
+    )
+    .ok()?;
+    let mut sample = parse_meter(&serde_json::from_slice(&output).ok()?, uptime()?)?;
+    sample.host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| crate::valid_hostname(s));
+    Some(sample)
+}
+
+fn parse_meter(report: &serde_json::Value, now: f64) -> Option<EdgeBytes> {
+    let objects = report["nftables"].as_array()?;
+    let start: f64 = objects
+        .iter()
+        .find(|obj| obj["chain"]["name"] == "meter_start")?["chain"]["comment"]
+        .as_str()?
+        .parse()
+        .ok()?;
+    let seconds = now - start;
+    let bytes = |name: &str| {
+        objects.iter().find(|obj| obj["counter"]["name"] == name)?["counter"]["bytes"].as_u64()
+    };
+    if !seconds.is_finite() || seconds < 1.0 {
+        return None;
+    }
+    Some(EdgeBytes {
+        host: None,
+        seconds,
+        rx: bytes("edge_rx")?,
+        tx: bytes("edge_tx")?,
+    })
+}
+
+#[test]
+fn meter_needs_both_directions_and_a_valid_interval() {
+    let mut data = serde_json::json!({"nftables":[{"chain":{"name":"meter_start","comment":"30.5"}},{"counter":{"name":"edge_rx","bytes":0}},{"counter":{"name":"edge_tx","bytes":1024}}]});
+    assert!(parse_meter(&data, 29.).is_none());
+    let result = parse_meter(&data, 45.5).unwrap();
+    assert_eq!((result.seconds, result.rx, result.tx), (15., 0, 1024));
+    data["nftables"].as_array_mut().unwrap().pop();
+    assert!(parse_meter(&data, 45.5).is_none());
+}
