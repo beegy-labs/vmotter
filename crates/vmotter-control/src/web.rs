@@ -1,3 +1,4 @@
+mod installation;
 mod patch_notes;
 mod startup;
 use startup::{Startup, load_startup};
@@ -61,7 +62,7 @@ mod project_access;
 mod project_gateway;
 mod project_internet;
 mod site;
-pub use site::register_site;
+pub use site::{register_site, register_site_with_bindings};
 mod telemetry;
 mod worker_view;
 use crate::{
@@ -204,6 +205,7 @@ struct App {
     config_loaded_at: u64,
     slots: Arc<Semaphore>,
     edge_token: Option<Arc<str>>,
+    installation_bindings: Arc<installation::Bindings>,
     managed_ssh: Option<Arc<ssh::Access>>,
     cloudflare: Option<Arc<cloudflare::Integration>>,
     auth: Arc<Auth>,
@@ -305,6 +307,17 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         config_loaded_at,
         slots: Arc::new(Semaphore::new(1)),
         edge_token: edge_token.map(Arc::from),
+        installation_bindings: Arc::new(
+            std::env::var_os("VMOTTER_ROLE_BINDINGS_FILE")
+                .and_then(|path| match installation::Bindings::load(FilePath::new(&path)) {
+                    Ok(bindings) => Some(bindings),
+                    Err(error) => {
+                        eprintln!("Installation role bindings unavailable: {error:#}");
+                        None
+                    }
+                })
+                .unwrap_or_default(),
+        ),
         managed_ssh,
         cloudflare,
         auth: auth.clone(),
@@ -440,6 +453,8 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/domains", get(domain_settings));
             let observation = Router::new()
                 .route("/session", get(auth::session))
+                .route("/monitor/installation", get(installation::overview))
+                .route("/monitor/installation/flows", get(installation::flows))
                 .route("/monitor/summary", get(admin_fleet::summary))
                 .route("/monitor/clusters", get(admin_fleet::clusters))
                 .route("/monitor/log-storage", get(log_storage::status))
@@ -597,9 +612,11 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             } else {
                 combined
             };
-            eprintln!("VMOtter listening on {bind}");
             let router = router.route("/patch-notes", get(patch_notes::public_page));
-            axum::serve(TcpListener::bind(bind).await?, router).await?;
+            let listener = TcpListener::bind(bind).await?;
+            eprintln!("VMOtter listening on {bind}");
+            task::spawn(installation::master_loop(app));
+            axum::serve(listener, router).await?;
             Ok(())
         })
 }

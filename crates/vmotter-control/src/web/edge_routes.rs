@@ -246,17 +246,17 @@ pub(super) async fn edge_report(
     Json(status): Json<vmotter_edge::Status>,
 ) -> Result<StatusCode, ApiError> {
     require_edge_token(&app, &headers)?;
-    task::spawn_blocking(move || {
-        let archive = app
-            .config
-            .instance_history
-            .as_ref()
-            .is_some_and(|settings| settings.load_balancers);
-        edge::report(status, archive, private_balancer_suffix(&app.config))?;
-        Ok::<_, anyhow::Error>(())
+    let generation = status.generation;
+    let archive = app.config.instance_history.as_ref().is_some_and(|settings| settings.load_balancers);
+    let suffix = private_balancer_suffix(&app.config).map(str::to_owned);
+    let accepted = task::spawn_blocking(move || {
+        edge::report(status, archive, suffix.as_deref())
     })
     .await
     .map_err(internal)?
     .map_err(internal)?;
+    if accepted {
+        super::installation::record_edge(&app, generation).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }

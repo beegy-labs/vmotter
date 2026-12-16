@@ -112,8 +112,8 @@
     </button>
   {/snippet}
   <div class="metrics">
-    {@render health(t('Control plane')+' · '+t('Ready'), masters.filter(n => n.ready).length, masters.length, () => showNodes('master'))}
-    {@render health(t('Kubernetes worker')+' · '+t('Ready'), workers.filter(n => n.ready).length, workers.length, () => showNodes('worker'))}
+    {@render health(t('VKS master')+' · '+t('Ready'), masters.filter(n => n.ready).length, masters.length, () => showNodes('master'))}
+    {@render health(t('VKS worker')+' · '+t('Ready'), workers.filter(n => n.ready).length, workers.length, () => showNodes('worker'))}
     {@render health(t('Ready pods'), pods.filter(p => p.ready).length, pods.length, () => showPods(''))}
     <button class="metric" class:warning={pending > 0} onclick={() => { showPods(''); scope = 'pending'; }}>
       <span>{t('Pending pods')} ↗</span>
@@ -122,10 +122,10 @@
     </button>
   </div>
   <div id="cluster-lists" class="switcher">
-    <button aria-pressed={view === 'nodes'} onclick={() => view = 'nodes'}>{t('Nodes')} · {nodes.length.toLocaleString()}</button>
+    <button aria-pressed={view === 'nodes'} onclick={() => view = 'nodes'}>{t('VKS nodes')} · {nodes.length.toLocaleString()}</button>
     <button aria-pressed={view === 'pods'} onclick={() => view = 'pods'}>{t('Pods')} · {pods.length.toLocaleString()}</button>
     {#if nodeIssues}
-      <button class="issues" onclick={() => showNodes('issues')}>{t('Nodes')} · {t('Not ready')} {nodeIssues} →</button>
+      <button class="issues" onclick={() => showNodes('issues')}>{t('VKS nodes')} · {t('Not ready')} {nodeIssues} →</button>
     {/if}
   </div>
   {#if view === 'nodes'}
@@ -133,17 +133,17 @@
     <div class="list-toolbar">
       <h2>{t('Node usage')} ({shown.length})</h2>
       <input class="instance-search" type="search" aria-label={t('Search nodes')} placeholder={t('Search nodes')} bind:value={nodeQuery} oninput={() => nodeLimit = 25} />
-      <select aria-label={t('Nodes')} bind:value={role} onchange={() => nodeLimit = 25}>
+      <select aria-label={t('VKS nodes')} bind:value={role} onchange={() => nodeLimit = 25}>
         <option value="all">{t('All nodes')}</option>
         <option value="issues">{t('Not ready')} ({nodes.filter(n => !n.ready).length})</option>
-        <option value="master">{t('Control plane')}</option>
-        <option value="worker">{t('Kubernetes worker')}</option>
+        <option value="master">{t('VKS master')}</option>
+        <option value="worker">{t('VKS worker')}</option>
       </select>
 
     </div>
     <div class="table-scroll">
       <table>
-        <thead><tr><th>{t('Nodes')}</th><th>{t('Pods')}</th><th>CPU</th><th>{t('Memory')}</th><th>RX</th><th>TX</th></tr></thead>
+        <thead><tr><th>{t('VKS nodes')}</th><th>{t('Pods')}</th><th>CPU</th><th>{t('Memory')}</th><th>RX</th><th>TX</th></tr></thead>
         <tbody>
           {#each shown.slice(0, nodeLimit) as node (node.name)}
             <tr>
@@ -171,7 +171,7 @@
   <section class="panel">
     {#if filter}
       <div class="context">
-        <button class="text-button" onclick={() => view = 'nodes'}>← {t('Nodes')}</button>
+        <button class="text-button" onclick={() => view = 'nodes'}>← {t('VKS nodes')}</button>
         <strong>{filter}</strong>
         <button class="quiet" onclick={() => showPods('')}>{t('All nodes')} ×</button>
       </div>
@@ -179,7 +179,7 @@
     <div class="list-toolbar">
       <h2>{t('Pods')} ({visible.length})</h2>
       <input type="search" class="instance-search" aria-label={t('Pod or namespace')} placeholder={t('Pod or namespace')} bind:value={podQuery} oninput={() => podLimit = 25} />
-      <select aria-label={t('Nodes')} bind:value={filter} onchange={() => podLimit = 25}>
+      <select aria-label={t('VKS nodes')} bind:value={filter} onchange={() => podLimit = 25}>
         <option value="">{t('All nodes')}</option>
         {#each nodes as node}<option value={node.name}>{node.name}</option>{/each}
       </select>
@@ -188,10 +188,10 @@
       </select>
     </div>
     <div class="table-scroll"><table>
-      <thead><tr><th>Pod</th><th>Namespace</th><th>{t('Nodes')}</th><th>{t('Status')}</th></tr></thead>
+      <thead><tr><th>Pod</th><th>Namespace</th><th>{t('VKS nodes')}</th><th>{t('Status')}</th></tr></thead>
       <tbody>
         {#each visible.slice(0, podLimit) as pod}
-          <tr><td>{pod.name}</td><td data-label="Namespace">{pod.namespace}</td><td data-label="{t('Nodes')}">{pod.node ?? '—'}</td>
+          <tr><td>{pod.name}</td><td data-label="Namespace">{pod.namespace}</td><td data-label="{t('VKS nodes')}">{pod.node ?? '—'}</td>
             <td><span class="pill" class:green={pod.ready}>{pod.ready ? t('Ready') : pod.phase === 'Running' ? t('Not ready') : pod.phase}</span></td></tr>
         {:else}
           <tr><td colspan="4" class="empty">{t('No matching pods')}</td></tr>

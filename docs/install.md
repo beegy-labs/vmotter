@@ -166,3 +166,16 @@ and [report validation](../crates/vmotter-control/src/web/admin_fleet.rs).
 | Expected different CPU limits | The value saved under **Nodes** overrides the worker's `cpu_allocation_percent` setting. Its default is 100%. |
 
 Before upgrading, back up PostgreSQL, the configuration, keys and VM storage including backing images. Rebuild both artifacts, update the workers and restart the controller with the same database and credentials. Recheck capacity and existing instances before launching more.
+
+### Installation overview
+
+The Admin monitor lists Master, Edge, and Node roles from the physical inventory. Registration, verified installation, and recent responses have separate counts. A machine running multiple roles contributes once to the physical server count.
+
+To persist role observations, preview the existing site registration with an output destination, then use `--apply` to write it.
+
+```sh
+vmotter register-site --config controller.json --inventory site.json --role-bindings installation-roles.json
+vmotter register-site --config controller.json --inventory site.json --role-bindings installation-roles.json --apply
+```
+
+Set `VMOTTER_ROLE_BINDINGS_FILE` to the resulting file on the Master and restart the service to load it. For an installation with one authenticated Edge, pass `--dedicated-edge <physical-server-uuid>` when generating the file. Use this option when the existing Edge token is dedicated to that server. On reinstall, include `--rotate-binding <physical-server-uuid>` with `--apply` to clear that machine's old role observations. A regular service restart preserves the installation generation.

@@ -180,15 +180,19 @@ pub(super) async fn collect_hosts(app: App) {
                     .get(&name)
                     .copied()
                     .unwrap_or(config.workers[&name].cpu_allocation_percent);
+                let app = app.clone();
                 probes.spawn(async move {
                     match Collection::begin(config.shared_observations, "host", &name, refresh)
                         .await
                     {
                         Ok(Collection::Local) => {
-                            Some(super::probe_worker_capacity(&config, name, percent).await)
+                            let probe = super::probe_worker_capacity(&config, name, percent).await;
+                            super::installation::record_compute(&app, &probe.name, probe.capacity.is_some()).await;
+                            Some(probe)
                         }
                         Ok(Collection::Shared(lease)) => {
                             let probe = super::probe_worker_capacity(&config, name, percent).await;
+                            super::installation::record_compute(&app, &probe.name, probe.capacity.is_some()).await;
                             if let Err(error) = lease
                                 .publish(probe.capacity.map(|capacity| json!(capacity)))
                                 .await
@@ -919,12 +923,8 @@ pub(super) async fn summary(
     } else {
         None
     };
-    let edge_bytes = tokio::task::spawn_blocking(|| -> Result<Option<Value>> {
-        Ok(crate::storage::connect()?.query_one(
-            "SELECT (SELECT status->'edge_bytes' || jsonb_build_object('reported_at',extract(epoch from reported_at)::bigint)
-                FROM vmotter.edge_policy WHERE id AND status->>'applied'='true'
-                AND reported_at >= now() - interval '90 seconds'
-                AND (status->>'generation')::bigint=generation)", &[])?.get(0))
+    let edge_bytes = tokio::task::spawn_blocking(|| {
+        super::edge::observed_edge_bytes(&mut crate::storage::connect()?)
     }).await.map_err(internal)?.ok().flatten();
     let network_scope = scope.cluster.clone();
     let network_region = scope.region.clone();

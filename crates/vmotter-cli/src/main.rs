@@ -42,6 +42,12 @@ enum Command {
         inventory: PathBuf,
         #[arg(long)]
         apply: bool,
+        #[arg(long)]
+        role_bindings: Option<PathBuf>,
+        #[arg(long, requires = "role_bindings")]
+        dedicated_edge: Option<uuid::Uuid>,
+        #[arg(long, requires = "role_bindings")]
+        rotate_binding: Vec<uuid::Uuid>,
     },
     /// Check controller prerequisites and worker connectivity without provisioning
     Doctor {
@@ -187,7 +193,12 @@ fn main() -> Result<()> {
             config,
             inventory,
             apply,
-        } => vmotter_control::register_site(&config, &inventory, apply)?,
+            role_bindings,
+            dedicated_edge,
+            rotate_binding,
+        } => vmotter_control::register_site_with_bindings(
+            &config, &inventory, apply, role_bindings.as_deref(), dedicated_edge, &rotate_binding,
+        )?,
         Command::Doctor { config, dashboard } => {
             return vmotter_control::doctor(&config, &dashboard);
         }

@@ -413,7 +413,7 @@
       <span>{t(label)}</span><strong>{number(value)}</strong><small>{t('Registered')} · {number(registered)}</small>
     {/snippet}
     <div class="fleet-metrics">
-      <button class="secondary" onclick={() => openHosts(region)}><span>{t('KVM hosts')}</span><strong>{number(summary.reachable_hosts)} / {number(summary.configured_hosts)}</strong><small>{t('KVM hosts responding / configured')}</small></button>
+      <button class="secondary" onclick={() => openHosts(region)}><span>{t('Nodes')}</span><strong>{number(summary.reachable_hosts)} / {number(summary.configured_hosts)}</strong><small>{t('KVM hosts responding / configured')}</small></button>
       {#if openNetwork}
         <button class="secondary" onclick={() => openHosts(region)}>{@render networkMetric('Regions with responding hosts', summary.active_regions, summary.registration?.regions)}</button>
       {:else}
@@ -505,12 +505,12 @@
         <div class="panel-heading"><h2>{t('Regions')}</h2></div>
         <div class="table-scroll">
           <table class="admin-table" role={'table'}>
-            <thead role={'rowgroup'}><tr role={'row'}><th role={'columnheader'} scope="col">{t('Region')}</th><th role={'columnheader'} scope="col">{t('KVM hosts')}</th><th role={'columnheader'} scope="col">{t('Ready nodes')}</th><th role={'columnheader'} scope="col">{t('Running pods')}</th><th role={'columnheader'} scope="col">{t('Last successful observation')}</th></tr></thead>
+            <thead role={'rowgroup'}><tr role={'row'}><th role={'columnheader'} scope="col">{t('Region')}</th><th role={'columnheader'} scope="col">{t('Nodes')}</th><th role={'columnheader'} scope="col">{t('Ready nodes')}</th><th role={'columnheader'} scope="col">{t('Running pods')}</th><th role={'columnheader'} scope="col">{t('Last successful observation')}</th></tr></thead>
             <tbody role={'rowgroup'}>
               {#each shownRegions as item (item.id)}
                 <tr role={'row'}>
                   <th role={'rowheader'} scope="row"><button type="button" class="text-button" onclick={() => showRegion(item.id)}>{item.name ?? t('Unassigned region')}</button></th>
-                  <td role={'cell'} data-label={t('KVM hosts')}>{number(item.reachable_hosts)} / {number(item.configured_hosts)}</td>
+                  <td role={'cell'} data-label={t('Nodes')}>{number(item.reachable_hosts)} / {number(item.configured_hosts)}</td>
                   <td role={'cell'} data-label={t('Ready nodes')}>{summary.counts ? number(item.ready_nodes) + ' / ' + number(item.nodes) : '—'}</td>
                   <td role={'cell'} data-label={t('Running pods')}>{summary.counts ? number(item.running_pods) : '—'}</td>
                   <td role={'cell'} data-label={t('Last successful observation')}>{item.latest_host_observation ? new Date(item.latest_host_observation * 1000).toLocaleString() : '—'}</td>
@@ -531,7 +531,7 @@
         {#if recentEvents?.length}
           <div class="table-scroll">
             <table class="admin-table" role={'table'}>
-              <thead role={'rowgroup'}><tr role={'row'}><th role={'columnheader'} scope="col">{t('KVM host')}</th><th role={'columnheader'} scope="col">{t('Event')}</th><th role={'columnheader'} scope="col">{t('Location')}</th><th role={'columnheader'} scope="col">{t('Source')}</th><th role={'columnheader'} scope="col">{t('Result')}</th><th role={'columnheader'} scope="col">{t('Time')}</th></tr></thead>
+              <thead role={'rowgroup'}><tr role={'row'}><th role={'columnheader'} scope="col">{t('Node')}</th><th role={'columnheader'} scope="col">{t('Event')}</th><th role={'columnheader'} scope="col">{t('Location')}</th><th role={'columnheader'} scope="col">{t('Source')}</th><th role={'columnheader'} scope="col">{t('Result')}</th><th role={'columnheader'} scope="col">{t('Time')}</th></tr></thead>
               <tbody role={'rowgroup'}>
                 {#each recentEvents as row (row.id)}
                   <tr role={'row'}>

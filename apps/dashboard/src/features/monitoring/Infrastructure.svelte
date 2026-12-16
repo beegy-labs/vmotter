@@ -110,9 +110,9 @@
       <small>{t('Open inventory')} →</small>
     </button>
     <button type="button" onclick={() => open('fleet-hosts')}>
-      <span>{t('KVM hosts responding / configured')}</span>
+      <span>{t('Nodes responding / configured')}</span>
       <strong>{number(summary.reachable_hosts)} / {number(summary.configured_hosts)}</strong>
-      <small>{t('KVM hosts')} →</small>
+      <small>{t('Nodes')} →</small>
     </button>
     <button type="button" onclick={() => open('fleet-networks')}>
       <span>{t('VPCs')}</span>
@@ -120,7 +120,7 @@
       <small>{t('VPCs and network ports')} →</small>
     </button>
     <button type="button" onclick={() => open('vks')}>
-      <span>VKS · {t('Ready masters / total')}</span>
+      <span>VKS · {t('Ready VKS masters / total')}</span>
       <strong>{number(summary.vks_global?.masters?.ready)} / {number(summary.vks_global?.masters?.total)}</strong>
       <small>{t('VKS capacity')} →</small>
     </button>
@@ -130,8 +130,8 @@
   </div>
   {#if unavailable > 0}
     <section class="attention" aria-label={t('Needs attention')}>
-      <span><strong>{t('KVM hosts without a current report')}</strong> · {number(unavailable)}</span>
-      <button class="secondary" type="button" onclick={() => open('fleet-hosts')}>{t('KVM hosts')}</button>
+      <span><strong>{t('Nodes without a current report')}</strong> · {number(unavailable)}</span>
+      <button class="secondary" type="button" onclick={() => open('fleet-hosts')}>{t('Nodes')}</button>
     </section>
   {/if}
   <div class="overview-columns">
@@ -220,7 +220,7 @@
 {:else if section === 'metal'}
   {#if localNavigation}
     <div class="infra-actions">
-      <button class="secondary" type="button" onclick={() => open('fleet-hosts')}>{t('KVM hosts')}</button>
+      <button class="secondary" type="button" onclick={() => open('fleet-hosts')}>{t('Nodes')}</button>
       {#if canManage}
         <button class="secondary" type="button" onclick={() => open('nodes')}>{t('vCPU allocation')}</button>
         <button class="secondary" type="button" onclick={() => open('fleet-registration')}>{t('Host registration')}</button>
@@ -232,14 +232,14 @@
   {#if summary.managed_vks}
     {@const service = summary.vks_global}
     <dl class="instance-stats">
-      {@render stat('Ready masters / total', number(service?.masters?.ready) + ' / ' + number(service?.masters?.total))}
-      {@render stat('Worker groups', service ? number(groups.length) : '—')}
+      {@render stat('Ready VKS masters / total', number(service?.masters?.ready) + ' / ' + number(service?.masters?.total))}
+      {@render stat('VKS worker groups', service ? number(groups.length) : '—')}
       {@render stat('Running pods', number(summary.counts?.running_pods))}
     </dl>
     {#if !error}<MasterLoad {api} {t} {updated} clusters={summary.clusters ?? []} />{/if}
 
       <section class="panel">
-        <div class="panel-heading"><h2>{t('Worker groups')}</h2>
+        <div class="panel-heading"><h2>{t('VKS worker groups')}</h2>
           <small>{t('All regions')}</small>
         </div>
         {#if groups.length}

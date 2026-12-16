@@ -254,7 +254,7 @@
 
 <header class="page-title">
   <div>
-    <h1>{t(mode === 'events' ? 'Events' : mode === 'manage' ? 'Host registration' : 'KVM hosts')}</h1>
+    <h1>{t(mode === 'events' ? 'Events' : mode === 'manage' ? 'Host registration' : 'Nodes')}</h1>
     {#if region && list}<p class="muted">{region === 'unassigned' ? t('Unassigned region') : list.region_name ?? region}</p>{/if}
   </div>
   <button type="button" class="secondary" disabled={busy} onclick={() => refresh(offset)}>{t('Refresh')}</button>
@@ -365,10 +365,10 @@
       <div><dt>{t('Installation ID')}</dt><dd>{detail.installation_id}</dd></div>
       <div><dt>{t('Management source')}</dt><dd>{detail.management_source ? t(detail.management_source) : '—'}</dd></div>
       {#if detail.configuration_path}
-        <div><dt>{t('Controller configuration file')}</dt><dd class="mono">{detail.configuration_path}</dd></div>
+        <div><dt>{t('Master configuration file')}</dt><dd class="mono">{detail.configuration_path}</dd></div>
       {/if}
       {#if detail.configuration_loaded_at}
-        <div><dt>{t('Controller configuration loaded')}</dt><dd>{date(detail.configuration_loaded_at * 1000)}</dd></div>
+        <div><dt>{t('Master configuration loaded')}</dt><dd>{date(detail.configuration_loaded_at * 1000)}</dd></div>
       {/if}
       <div><dt>{t('First registered')}</dt><dd>{date(detail.registered_at)}</dd></div>
     </dl>

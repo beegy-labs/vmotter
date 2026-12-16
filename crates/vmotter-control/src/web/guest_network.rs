@@ -27,6 +27,10 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    pub(super) fn manages_nat(&self) -> bool {
+        self.management == Management::Shared
+    }
+
     fn registration_available(configured: Option<&Self>) -> bool {
         configured.is_none_or(|settings| settings.management == Management::External)
     }

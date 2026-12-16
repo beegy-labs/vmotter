@@ -1,11 +1,12 @@
 <script>
+  import { installationRoles } from "../../shared/observability/installation-roles.js";
   import { observationLabels } from "../../shared/observability/observation.js";
   import HostCapacity from './HostCapacity.svelte';
   import { tick } from 'svelte';
   import { formatMebibytes } from '../../shared/format/format-metrics.js';
   let { inventory, t, openHosts, region, showNetwork = true } = $props();
-  const roles = { compute: 'Compute', controller: 'Controller', postgresql: 'PostgreSQL', clickhouse: 'ClickHouse', collector: 'OTel Collector', edge: 'Edge' };
-  const labels = ['Physical server', 'Location', 'KVM status', 'Available capacity', 'VM allocations'];
+  const roles = { ...installationRoles, postgresql: 'PostgreSQL', clickhouse: 'ClickHouse', collector: 'OTel Collector' };
+  const labels = ['Physical server', 'Location', 'Node collection status', 'Available capacity', 'VM allocations'];
   let detailsDialog = $state(null);
   let location = $state('');
   let roleFilter = $state('');

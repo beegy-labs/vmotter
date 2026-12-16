@@ -23,7 +23,7 @@
   import SshAccess from './features/identity/SshAccess.svelte';
   import Workspace from './app/Workspace.svelte';
   import { canOpenAdminPage, consoleArea, hasMonitorRoute, managementPage, managementView, monitorRoute, writeMonitorRoute } from './app/admin-navigation.js';
-  import Infrastructure from './features/monitoring/Infrastructure.svelte';
+  import { installationTitle } from './shared/observability/installation-roles.js';
   import AdminFleet from './features/monitoring/AdminFleet.svelte';
   import FleetRegistry from './features/monitoring/FleetRegistry.svelte';
   import WorkerGroup from './features/vks/WorkerGroup.svelte';
@@ -128,7 +128,7 @@
   let chosenMetricVM = $derived(metricVMs.find(vm => vm.id === metricId) ?? metricVMs[0]);
   const pageTitles = {
     'instance-metrics': 'Instance metrics', 'balancer-traffic': 'Load balancer traffic',
-    instances: 'Instances', launch: 'Launch instance', jobs: 'Tasks', 'ssh-keys': 'SSH access', overview: 'Kubernetes diagnostics', fleet: 'Infrastructure overview', metal: 'Physical servers', vks: 'VKS capacity', 'fleet-hosts': 'KVM hosts', 'fleet-events': 'Events', 'fleet-networks': 'VPCs and network ports', 'log-storage-status': 'Log storage status', 'fleet-registration': 'Host registration', 'network-settings': 'Network settings', 'port-verification': 'Port verification',
+    instances: 'Instances', launch: 'Launch instance', jobs: 'Tasks', 'ssh-keys': 'SSH access', overview: 'Kubernetes diagnostics', fleet: installationTitle, metal: 'Physical servers', vks: 'VKS capacity', 'fleet-hosts': 'Nodes', 'fleet-events': 'Events', 'fleet-networks': 'VPCs and network ports', 'log-storage-status': 'Log storage status', 'fleet-registration': 'Host registration', 'network-settings': 'Network settings', 'port-verification': 'Port verification',
     access: 'Access rules', 'load-balancers': 'Load balancers', nodes: 'vCPU allocation', monitoring: 'Log storage & gateways', templates: 'VM templates',
     domains: 'Domains', 'patch-notes': 'Patch notes', account: 'Account', 'worker-group': 'VKS', connectivity: 'Connectivity'
   };
@@ -443,7 +443,7 @@
   function navigate(destination, load) {
     error = '';
     const url = new URL(window.location.href);
-    const scopeKeys = ['view', 'status', 'q', 'cluster', 'region', 'workload', 'node', 'nodeCluster', 'network', 'vpc', 'subnet', 'port', 'host', 'event', 'layout', 'worker'];
+    const scopeKeys = ['view', 'status', 'q', 'cluster', 'region', 'workload', 'node', 'nodeCluster', 'network', 'vpc', 'subnet', 'port', 'host', 'event', 'layout', 'worker', 'zone', 'site', 'role', 'state', 'offset', 'tab'];
     if (computing && consoleArea(destination)) {
       for (const key of scopeKeys) url.searchParams.delete(key);
       url.searchParams.set('area', consoleArea(destination));
@@ -719,10 +719,16 @@
         <Monitoring {api} {t} />
       {:else if page === 'templates'}
         <InstanceTemplates {api} {t} {images} limits={ui?.vm_size_limits} />
-      {:else if observing && ['fleet', 'metal', 'vks'].includes(page)}
+      {:else if observing && page === 'fleet'}
+        {@render deferredView(() => import('./features/monitoring/InstallationOverview.svelte'), {
+          api, t, open: selectWorkspacePage, canManage: management,
+          openNode: (id, region) => { observedHost = id; hostRegion = region ?? ''; hostStatus = ''; navigate('fleet-hosts'); }
+        })}
+      {:else if observing && ['metal', 'vks'].includes(page)}
         {#key page}
-          <Infrastructure {api} {t} section={page} canManage={management} localNavigation={false}
-            open={selectWorkspacePage} />
+          {@render deferredView(() => import('./features/monitoring/Infrastructure.svelte'), {
+            api, t, section: page, canManage: management, localNavigation: false, open: selectWorkspacePage
+          })}
         {/key}
       {:else if page === 'fleet-diagnostics' && observing}
         <AdminFleet {api} {t} openCluster={(id, region) => { overviewCluster = id; overviewRegion = region; navigate('overview'); }}

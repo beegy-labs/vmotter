@@ -227,7 +227,7 @@
 {:else if view === 'groups'}
   <dl class="worker-overview">
     <div><dt>NodePool</dt><dd>{cluster?.node_pool ?? '—'}</dd></div>
-    <div><dt>{t('Control plane')}</dt><dd>{cluster?.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
+    <div><dt>{t('VKS master')}</dt><dd>{cluster?.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
     <div><dt>{t('Worker groups')}</dt><dd>{groups.length}</dd></div>
     <div><dt>{t('Workers ready')}</dt><dd>{cluster?.reachable ? groups.reduce((n,g) => n+g.ready,0) : '—'} / {groups.reduce((n,g) => n+g.desired,0)}</dd></div>
   </dl>
@@ -271,7 +271,7 @@
         {#if view === 'scale'}
           <p class="muted">{t('Current target')}: {group.desired_count}</p>
         {/if}
-        <label class="worker-count">{t('Desired nodes')}
+        <label class="worker-count">{t('Desired workers')}
           <input type="number" bind:value={desired} min={view === 'scale' ? group.desired_count + 1 : Math.max(1, group?.desired_count ?? 1)}
             max={maxDesired} step="1" required disabled={busy || activeUpdate} />
         </label>
@@ -347,7 +347,7 @@
   {#if cluster?.configured}
     <dl class="worker-overview">
       <div><dt>NodePool</dt><dd>{cluster.node_pool}</dd></div>
-      <div><dt>{t('Control plane')}</dt><dd>{cluster.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
+      <div><dt>{t('VKS master')}</dt><dd>{cluster.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
       {#if group}
         <div><dt>{t('Worker release')}</dt><dd>{releases[group.release_id]?.kubernetes ?? group.release_id}</dd></div>
         <div><dt>{t('Workers ready')}</dt><dd>{cluster.reachable ? ready : '—'} / {group.desired_count}</dd></div>
@@ -365,13 +365,13 @@
     </section>
   {/if}
   <section class="panel">
-    <div class="panel-heading"><h2>{t('Worker instances')}</h2></div>
+    <div class="panel-heading"><h2>{t('VKS worker VMs')}</h2></div>
     {#if state.nodes.length}
       <div class="table-scroll">
         <!-- svelte-ignore a11y_no_redundant_roles (Keep table semantics in the mobile layout.) -->
         <table class="worker-table" role="table">
           <thead><tr>
-            <th scope="col" role="columnheader">{t('Virtual machine')}</th><th scope="col" role="columnheader">{t('Physical host')}</th><th scope="col" role="columnheader">{t('Worker release')}</th>
+            <th scope="col" role="columnheader">{t('Virtual machine')}</th><th scope="col" role="columnheader">{t('Node')}</th><th scope="col" role="columnheader">{t('Worker release')}</th>
             <th scope="col" role="columnheader">{t('Size')}</th><th scope="col" role="columnheader">{t('Status')}</th><th scope="col" role="columnheader">{t('Actions')}</th>
           </tr></thead>
           <!-- svelte-ignore a11y_no_redundant_roles -->
@@ -381,7 +381,7 @@
               <!-- svelte-ignore a11y_no_redundant_roles -->
               <tr class="worker-row" role="row">
                 <td class="worker-name" role="cell"><strong>{node.name}</strong></td>
-                <td class="worker-host" role="cell"><span class="mobile-label">{t('Physical host')} </span>{node.host === 'auto' ? t('Automatic placement') : node.host}</td>
+                <td class="worker-host" role="cell"><span class="mobile-label">{t('Node')} </span>{node.host === 'auto' ? t('Automatic placement') : node.host}</td>
                 <td class="worker-release" role="cell"><span class="mobile-label">{t('Worker release')} </span>{releases[node.worker_release_id]?.kubernetes ?? node.worker_release_id}</td>
                 <td class="worker-size" role="cell">{node.vcpus} vCPU · {node.memory_mib / 1024} GiB<small>{t('Root disk')} {node.root_disk_gib} GiB · {t('Data disk')} {node.data_disk_gib} GiB</small></td>
                 <td class="worker-status" role="cell">

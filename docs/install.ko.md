@@ -187,3 +187,16 @@ VM만 실행한다면 클러스터 설정은 생략한다. 관리 대상은 `wor
 | CPU 할당량이 설정과 다름 | **노드**에서 저장한 값이 워커의 `cpu_allocation_percent`보다 우선한다. 기본값은 100%다. |
 
 업데이트 전 PostgreSQL, 설정, 키, 원본 이미지를 포함한 VM 저장소를 백업한다. 바이너리와 대시보드를 다시 빌드하고 워커를 업데이트한다. 기존 DB와 인증 설정으로 컨트롤러를 재시작하고 가용 자원과 기존 VM을 확인한다.
+
+### 설치 현황
+
+Admin 모니터에서 물리 서버에 등록된 Master, Edge, Node를 확인할 수 있습니다. 등록 수, 설치 확인 수, 최근 응답 수를 따로 표시합니다. 여러 역할을 실행하는 장비도 물리 서버 수에는 한 대로 집계합니다.
+
+역할별 관측을 저장하려면 사이트 등록을 미리 확인한 뒤 `--apply`로 바인딩 파일을 생성합니다.
+
+```sh
+vmotter register-site --config controller.json --inventory site.json --role-bindings installation-roles.json
+vmotter register-site --config controller.json --inventory site.json --role-bindings installation-roles.json --apply
+```
+
+Master에 `VMOTTER_ROLE_BINDINGS_FILE`로 생성된 파일 경로를 지정하고 서비스를 재시작합니다. 한 장비가 Edge 토큰을 전용으로 사용할 때는 파일 생성 명령에 `--dedicated-edge <물리-서버-UUID>`를 추가합니다. 장비를 재설치한 경우 `--rotate-binding <물리-서버-UUID>`와 `--apply`로 이전 관측 정보를 초기화합니다. 서비스 재시작만으로는 설치 세대가 바뀌지 않습니다.

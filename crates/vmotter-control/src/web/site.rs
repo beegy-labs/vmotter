@@ -89,6 +89,13 @@ impl Site {
 
 // Explicit adoption of a pre-existing guest network. No guest, bridge or DHCP changes.
 pub fn register_site(config: &FilePath, inventory: &FilePath, apply: bool) -> Result<Value> {
+    register_site_with_bindings(config, inventory, apply, None, None, &[])
+}
+
+pub fn register_site_with_bindings(
+    config: &FilePath, inventory: &FilePath, apply: bool, output: Option<&FilePath>,
+    dedicated_edge: Option<Uuid>, rotate: &[Uuid],
+) -> Result<Value> {
     let config: Config = serde_json::from_slice(&fs::read(config)?)?;
     let input: Site = serde_json::from_slice(&fs::read(inventory)?)?;
     input.validate(&config)?;
@@ -186,8 +193,26 @@ pub fn register_site(config: &FilePath, inventory: &FilePath, apply: bool) -> Re
             json!({"name":machine.name,"roles":roles,"worker":machine.worker,"new":changed>0}),
         );
     }
+    let staged = if let Some(output) = output {
+        let bindings = stage_bindings(&mut tx, &input, dedicated_edge, rotate)?;
+        if apply {
+            let directory = output.parent().filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| FilePath::new("."));
+            let file = tempfile::NamedTempFile::new_in(directory)?;
+            serde_json::to_writer_pretty(file.as_file(), &bindings)?;
+            file.as_file().sync_all()?;
+            Some((file, output))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if apply {
-        tx.commit()?
+        tx.commit()?;
+        if let Some((file, output)) = staged {
+            file.persist(output).context("publish role bindings; repeat registration without rotation to recover")?;
+        }
     } else {
         tx.rollback()?
     }
@@ -196,10 +221,53 @@ pub fn register_site(config: &FilePath, inventory: &FilePath, apply: bool) -> Re
     )
 }
 
+fn stage_bindings(
+    tx: &mut postgres::Transaction<'_>, input: &Site, dedicated_edge: Option<Uuid>, rotate: &[Uuid],
+) -> Result<super::installation::Bindings> {
+    use super::installation::{Binding, Bindings};
+    let mut bindings = Bindings::default();
+    ensure!(dedicated_edge.is_none_or(|id| input.servers.iter()
+        .any(|server| server.id == id && server.roles.contains("edge"))), "dedicated Edge must be registered in this site");
+    ensure!(rotate.iter().all(|id| input.servers.iter().any(|server| server.id == *id)),
+        "rotation server must be registered in this site");
+    let single_controller = input.servers.iter().filter(|server| server.roles.contains("controller")).count() == 1;
+    for machine in &input.servers {
+        for role in machine.roles.iter().map(String::as_str).filter(|role| match *role {
+            "controller" => single_controller,
+            "edge" => dedicated_edge == Some(machine.id),
+            "compute" => true,
+            _ => false,
+        }) {
+            let rotating = rotate.contains(&machine.id);
+            let entry = tx.query_one(
+                "INSERT INTO vmotter.installation_role_evidence AS e(server_id,role,binding_id)
+                 VALUES ($1,$2,$3) ON CONFLICT(server_id,role) DO UPDATE SET
+                 binding_id=CASE WHEN $4 THEN excluded.binding_id ELSE e.binding_id END,
+                 verified_at=CASE WHEN $4 THEN NULL ELSE e.verified_at END,
+                 last_success_at=CASE WHEN $4 THEN NULL ELSE e.last_success_at END,
+                 last_failure_at=CASE WHEN $4 THEN NULL ELSE e.last_failure_at END,
+                 version=CASE WHEN $4 THEN NULL ELSE e.version END,
+                 policy_generation=CASE WHEN $4 THEN NULL ELSE e.policy_generation END
+                 RETURNING binding_id", &[&machine.id,&role,&Uuid::new_v4(),&rotating])?;
+            let binding = Binding { server_id: machine.id, binding_id: entry.get(0), dedicated: role == "edge" };
+            match role {
+                "controller" => bindings.controller = Some(binding),
+                "edge" => bindings.edge = Some(binding),
+                _ => if let Some(worker) = &machine.worker { bindings.compute.insert(worker.clone(), binding); },
+            }
+        }
+    }
+    Ok(bindings)
+}
+
 pub(super) fn inventory(config: &Config, region: Option<String>) -> Result<Value> {
     let mut db = crate::storage::connect()?;
+    let query = include_str!("site_inventory.sql").replace(
+        "__INSTALLATION_INVENTORY__",
+        include_str!("installation_inventory.sql"),
+    );
     let mut data: Value = db
-        .query_one(include_str!("site_inventory.sql"), &[&region])?
+        .query_one(&query, &[&region])?
         .get(0);
     if let Some(pool) = data["external"].as_object_mut() {
         let settings = guest_network::effective_settings(&mut db, config.guest_network.as_ref())?;

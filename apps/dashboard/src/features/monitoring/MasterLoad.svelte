@@ -56,7 +56,7 @@
 
 <section class="panel">
   <div class="panel-heading">
-    <h2>{t('Master load')}</h2>
+    <h2>{t('VKS master load')}</h2>
     {#if clusters.length > 1}
       <select aria-label={t('Cluster')} value={cluster} onchange={event => selected = event.currentTarget.value}>
         {#each clusters as id}<option value={id}>{id}</option>{/each}
@@ -101,7 +101,7 @@
         {/if}
         <small>{t('Live samples from this view, up to 10 minutes. Rates require two samples.')}</small>
       </article>
-    {:else}<p>{t('No masters reported.')}</p>{/each}
+    {:else}<p>{t('No VKS masters reported.')}</p>{/each}
   {/if}
 </section>
 

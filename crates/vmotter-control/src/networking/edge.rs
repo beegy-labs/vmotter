@@ -680,3 +680,13 @@ pub(crate) fn report(status: Status, archive: bool, private_suffix: Option<&str>
     tx.commit()?;
     Ok(updated == 1)
 }
+
+
+pub(crate) fn observed_edge_bytes(db: &mut postgres::Client) -> Result<Option<Value>> {
+    Ok(db.query_opt(
+        "SELECT status->'edge_bytes' || jsonb_build_object('reported_at',extract(epoch from reported_at)::bigint)
+         FROM vmotter.edge_policy WHERE id AND status->>'applied'='true'
+         AND reported_at >= now() - interval '90 seconds'
+         AND (status->>'generation')::bigint=generation", &[],
+    )?.and_then(|row| row.get(0)))
+}

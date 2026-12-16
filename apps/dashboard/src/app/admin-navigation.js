@@ -1,6 +1,8 @@
+import { installationTitle } from '../shared/observability/installation-roles.js';
+
 const admin = {
   manage: [
-    ['Host settings', 'fleet-registration', 'nodes'],
+    ['Node settings', 'fleet-registration', 'nodes'],
     ['VM templates', 'templates'],
     ['VPC · DHCP', 'network-settings', 'port-verification'],
     ['DNS · Edge', 'domains', 'access', 'connectivity'],
@@ -10,7 +12,7 @@ const admin = {
     ['Account', 'account']
   ],
   monitor: [
-    ['Infrastructure overview', 'fleet'],
+    [installationTitle, 'fleet'],
     ['Physical servers', 'metal', 'fleet-hosts'],
     ['Networking', 'fleet-networks'],
     ['VKS', 'vks'],

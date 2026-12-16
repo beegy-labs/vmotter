@@ -6,7 +6,7 @@
 </script>
 <div class="capacity">
   <div class="line">
-    <strong>{t('KVM status')} · {t(observationLabels[observation?.state] ?? 'Unverified')}</strong>
+    <strong>{t('Node collection status')} · {t(observationLabels[observation?.state] ?? 'Unverified')}</strong>
     <small>{t('Last successful observation')} · {observation?.observed_at ? new Date(observation.observed_at * 1000).toLocaleString() : '—'}</small>
   </div>
   {#if cap}
