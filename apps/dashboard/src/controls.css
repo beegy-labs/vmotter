@@ -1,0 +1,101 @@
+label { display: grid; gap: .4rem; font-size: .86rem; font-weight: 650; word-break: keep-all; }
+.history-filters { container-type: inline-size; }
+.history-filters > label { margin: .75rem 0; grid-template-columns: minmax(0, 1fr); }
+@container (min-width: 34rem) {
+  .history-filters > label {
+    grid-template-columns: 10rem minmax(0, 24rem);
+    align-items: center;
+    column-gap: .75rem;
+  }
+}
+input, select, textarea, button { min-height: 2.55rem; border: 1px solid var(--control-border); border-radius: .45rem; padding: .45rem .7rem; background: #fff; color: inherit; font: inherit; }
+input, select, textarea { width: 100%; min-width: 0; }
+
+/* Shared filter rows fit both panel headers and full-width toolbars. */
+.filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .625rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.panel-heading > .filter-row { flex: 1 1 29rem; justify-content: flex-end; }
+.filter-row > input[type=search] { flex: 1 1 13rem; max-width: 24rem; }
+.filter-row > select { flex: 0 1 auto; width: auto; min-width: min(9rem, 100%); max-width: 100%; }
+.filter-row > button { flex: none; }
+@media (max-width: 640px) {
+  .filter-row { width: 100%; }
+  .filter-row > input[type=search] { flex-basis: 100%; max-width: none; }
+  .filter-row > select { flex-grow: 1; }
+}
+
+select, input[type=search], textarea { font-weight: 450; }
+select { cursor: pointer; max-width: 100%; text-overflow: ellipsis; }
+:is(select, textarea, input:not([type=checkbox],[type=radio],[type=range])):enabled:hover {
+  border-color: #8ca89f;
+}
+:is(select, textarea, input):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+:is(select, textarea, input):disabled { cursor: not-allowed; color: var(--muted); background-color: var(--canvas); }
+
+/* Retain native form semantics, keyboard navigation and forced-color pickers. */
+@supports (appearance: base-select) and selector(select::picker(select)) {
+  @media (forced-colors: none) {
+    select:not([multiple],[size]), select:not([multiple],[size])::picker(select) {
+      appearance: base-select;
+    }
+    select:not([multiple],[size]) {
+      align-items: center;
+      gap: .65rem;
+      white-space: nowrap;
+      overflow: hidden;
+    }
+    select::picker-icon {
+      content: "";
+      flex: none;
+      width: .44rem;
+      height: .44rem;
+      border: solid currentColor;
+      border-width: 0 1.6px 1.6px 0;
+      margin: 0 .2rem .2rem auto;
+      transform: rotate(45deg);
+      color: var(--muted);
+    }
+    select:open { border-color: var(--accent); }
+    select:open::picker-icon { transform: rotate(225deg); margin-block: .2rem 0; }
+    select::picker(select) {
+      box-sizing: border-box;
+      background: white;
+      color: var(--ink);
+      border: 1px solid var(--control-border);
+      border-radius: .65rem;
+      box-shadow: 0 6px 22px #172d2921;
+      padding: .3rem;
+      margin-block: .3rem;
+      max-height: min(20rem, 50dvh);
+      max-width: calc(100vw - 1.5rem);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+    select:not([multiple],[size]) option {
+      display: flex;
+      align-items: center;
+      gap: .6rem;
+      padding: .5rem .65rem;
+      min-height: 2.3rem;
+      border-radius: .4rem;
+      font-weight: 450;
+      white-space: normal;
+      word-break: keep-all;
+      overflow-wrap: anywhere;
+    }
+    option::checkmark { color: var(--accent); font-weight: bold; }
+    option:checked { background: #e1efe9; color: #105949; font-weight: 650; }
+    option:enabled:hover { background: #edf3f2; }
+    option:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    option:disabled { color: var(--muted); }
+  }
+}

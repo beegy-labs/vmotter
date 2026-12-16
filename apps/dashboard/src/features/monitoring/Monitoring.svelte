@@ -1,0 +1,150 @@
+<script>
+  import LogStorageStatus from './LogStorageStatus.svelte';
+  let { api, t } = $props();
+  let overview = $state(null);
+  let count = $state(0);
+  let enabled = $state(true);
+  let days = $state(3);
+  let saving = $state(false);
+  let error = $state('');
+
+  async function load() {
+    try {
+      const next = await api('/api/monitoring');
+      if (!overview || count === overview.vm_count) count = next.vm_count;
+      if (!overview || (enabled === overview.logs.enabled && days === overview.logs.days)) {
+        enabled = next.logs.enabled;
+        days = next.logs.days;
+      }
+      overview = next;
+      error = '';
+    } catch (failure) {
+      error = failure.message;
+    }
+  }
+
+  async function saveLogs(event) {
+    event.preventDefault();
+    if (!overview.applied_logs || !enabled || days < overview.applied_logs.days) {
+      if (!window.confirm(t('Logs discarded or expired under this policy cannot be recovered. Continue?'))) return;
+    }
+    saving = true;
+    error = '';
+    try {
+      overview = await api('/api/monitoring/logs', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ region: overview.region, logs: { enabled, days } })
+      });
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function save(event) {
+    event.preventDefault();
+    saving = true;
+    error = '';
+    try {
+      overview = await api('/api/monitoring', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vm_count: count })
+      });
+      count = overview.vm_count;
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      saving = false;
+    }
+  }
+
+  $effect(() => {
+    void load();
+  });
+</script>
+
+<header class="page-title">
+  <div><h1>{t('Log storage & gateways')}</h1></div>
+  <button type="button" class="secondary" onclick={load} disabled={saving}>{t('Refresh')}</button>
+</header>
+
+<LogStorageStatus {api} {t} />
+{#if error}<p role="alert">{error}</p>{/if}
+{#if overview}
+  {#if overview.deployment_error}<p role="alert">{t(overview.deployment_error)}</p>{/if}
+  <section class="panel policy">
+    <h2>{t('Log storage')} · {overview.region ?? '—'}</h2>
+    {#if overview.manage_logs && overview.vm_count > 0}
+      {@const applied = overview.applied_logs}
+      <div class="applied">
+        <span>{t('Last successful deployment')}</span>
+        {#if applied}
+          <span class="pill" class:green={applied.enabled}>{t(applied.enabled ? 'On' : 'Off')}</span>
+          <strong>{applied.days} {t('days')}</strong>
+        {:else}<span>{t('Existing gateway policy')}</span>{/if}
+        {#if overview.log_policy_requested && (!applied || applied.enabled !== overview.logs.enabled || applied.days !== overview.logs.days)}
+          <span class="pill" role="status">{t(overview.deployment_error ? 'Deployment failed' : 'Pending deployment')}</span>
+        {/if}
+      </div>
+      <form class="log-controls" onsubmit={saveLogs}>
+        <label>{t('Store incoming logs')} <input type="checkbox" role="switch" bind:checked={enabled} disabled={saving} /> {t(enabled ? 'On' : 'Off')}</label>
+        <label>{t('Retention in days')} <input type="number" min="1" max="30" step="1" required bind:value={days} disabled={saving} /></label>
+        <button class="primary" disabled={saving || (overview.log_policy_requested && enabled === overview.logs.enabled && days === overview.logs.days)}>{t('Save')}</button>
+      </form>
+      <p class="muted">{t('After deployment, active gateways discard new logs when off. Existing logs expire in the background. Traces are unchanged.')}</p>
+    {:else}
+      <p class="muted">{t('Log controls require active managed gateways and a deployment runner with manage_logs enabled.')}</p>
+    {/if}
+  </section>
+  <section class="panel policy">
+    {#if overview.deployment_configured}
+      <p>{t('Applied monitoring VMs')} <strong>{overview.applied_vm_count ?? '—'}</strong></p>
+    {/if}
+    <form onsubmit={save}>
+      <label>
+        {t('Managed monitoring VMs')}
+        <input type="number" min="0" max={overview.max_vms} step="1" required
+          bind:value={count} disabled={saving || !overview.region || !overview.max_vms} />
+      </label>
+      <p class="muted">{t('Set the count to zero to use the existing configuration. Previously provisioned VMs are retained.')}</p>
+      <button type="submit" class="primary"
+        disabled={saving || !overview.region || !overview.max_vms || count === overview.vm_count}>{t('Save')}</button>
+    </form>
+  </section>
+  {#if overview.machines.length}
+    <section class="panel">
+      <table>
+        <thead><tr><th>{t('Role')}</th><th>{t('Node')}</th><th>{t('Status')}</th><th>{t('Private DNS')}</th></tr></thead>
+        <tbody>
+          {#each overview.machines as machine (machine.slot)}
+            <tr>
+              <td>{t(machine.role)}</td>
+              <td>{machine.host}</td>
+              <td>{t(machine.status)}{#if !machine.selected} · {t('Retained')}{/if}{#if machine.error}<p>{machine.error}</p>{/if}</td>
+              <td>{machine.private_dns}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+    </section>
+  {/if}
+{/if}
+
+<style>
+  .policy { padding: 1.3rem; display:grid; gap:1rem }
+  .applied { display:flex; flex-wrap:wrap; gap:.65rem; align-items:center; color:var(--muted) }
+  .log-controls { padding:1rem; background:var(--canvas); border-radius:.65rem }
+  .log-controls button { margin-left:auto }
+  @media(max-width:600px){ .log-controls button { width:100% } }
+  form { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; }
+  label { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; }
+  input[type=number] { width: 6rem; }
+  input[type=checkbox] { appearance:none; width:2.7rem; min-height:1.55rem; padding:3px; margin:0; border:none; border-radius:2rem; background:#67766e; cursor:pointer }
+  input[type=checkbox]::before { content:''; display:block; width:1.2rem; height:1.2rem; border-radius:50%; background:white }
+  input:checked { background:var(--accent) }
+  input:checked::before { margin-left:auto }
+  @media(forced-colors:active){ input[type=checkbox] { appearance:auto } }
+</style>

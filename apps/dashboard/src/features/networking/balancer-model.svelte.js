@@ -1,0 +1,129 @@
+import { balancerName } from './balancer.js';
+
+export function createBalancerModel(api, navigate, refresh, workspace) {
+  let selectedPool = $state('');
+  let pool = $derived(loadBalancers?.find(item => item.hostname === selectedPool));
+  let balancer = $state(null);
+  let loadBalancers = $state(null);
+  let balancerTraffic = $state(null);
+
+  $effect(() => {
+    if (!['load-balancers', 'balancer-traffic'].includes(workspace.page) || !workspace.connected) return;
+    const controller = new AbortController();
+    let timer;
+    async function refreshTraffic() {
+      try {
+        const result = await api('/api/load-balancers/traffic', { signal: controller.signal, cache: 'no-store' });
+        if (controller.signal.aborted) return;
+        balancerTraffic = result;
+      } catch {
+        if (controller.signal.aborted) return;
+        balancerTraffic = null;
+      }
+      timer = setTimeout(refreshTraffic, 15000);
+    }
+    void refreshTraffic();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      balancerTraffic = null;
+    };
+  });
+
+  async function refreshLoadBalancers() {
+    try {
+      loadBalancers = await api('/api/load-balancers', { cache: 'no-store' });
+    } catch (failure) {
+      workspace.error = failure.message;
+    }
+  }
+
+  function openLoadBalancers() {
+    selectedPool = '';
+    balancer = null;
+    loadBalancers = null;
+    void refreshLoadBalancers();
+    void refresh();
+  }
+
+  function balancerPrivateHostname(pool) {
+    if (pool.private_hostname !== undefined) return pool.private_hostname;
+    // Older controllers omit private_hostname from the list response.
+    return workspace.domainSettings?.private_load_balancers
+      ? `${pool.hostname.split('.')[0]}.private.${workspace.domainSettings.private_suffix}`
+      : null;
+  }
+
+  function editBalancer(pool) {
+    balancer = pool ? {
+      name: balancerName(pool.hostname), editing: true,
+      hostname: pool.hostname, privateHostname: balancerPrivateHostname(pool),
+      public: pool.public ?? true,
+      targets: pool.targets.map((target) => ({ ...target, key: crypto.randomUUID() }))
+    } : { name: '', editing: false, public: Boolean(workspace.domainSettings.cloudflare_zone), targets: [] };
+    if (!balancer.targets.length) addBalancerTarget();
+    navigate('balancer-form');
+    void refresh();
+  }
+
+  function closeBalancerForm() {
+    selectedPool = '';
+    balancer = null;
+    navigate('load-balancers');
+  }
+
+  function addBalancerTarget() {
+    balancer.targets.push({ key: crypto.randomUUID(), vm: '', port: workspace.domainSettings.http_port });
+  }
+
+  async function saveBalancer(event) {
+    event.preventDefault();
+    if (workspace.busy) return;
+    workspace.busy = true;
+    workspace.error = '';
+    try {
+      const targets = balancer.targets.map(({ vm, port }) => ({ vm, port }));
+      const editing = balancer.editing;
+      const result = await api(editing ? `/api/load-balancers/${encodeURIComponent(balancer.name)}` : '/api/load-balancers', {
+        method: editing ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targets, public: balancer.public })
+      });
+      closeBalancerForm();
+      if (result?.hostname) selectedPool = result.hostname;
+      await refreshLoadBalancers();
+    } catch (failure) {
+      workspace.error = failure.message;
+    } finally {
+      workspace.busy = false;
+    }
+  }
+
+  async function deleteBalancer(hostname) {
+    if (workspace.busy || !window.confirm(workspace.t('Remove the load balancer {name}?', { name: hostname }))) return;
+    workspace.busy = true;
+    workspace.error = '';
+    try {
+      await api(`/api/load-balancers/${encodeURIComponent(balancerName(hostname))}`, { method: 'DELETE' });
+      selectedPool = '';
+      balancer = null;
+      await refreshLoadBalancers();
+    } catch (failure) {
+      workspace.error = failure.message;
+    } finally {
+      workspace.busy = false;
+    }
+  }
+
+  return {
+    get pool() { return pool; },
+    get loadBalancers() { return loadBalancers; },
+    get balancerTraffic() { return balancerTraffic; },
+    get selectedPool() { return selectedPool; },
+    set selectedPool(value) { selectedPool = value; },
+    get balancer() { return balancer; },
+    set balancer(value) { balancer = value; },
+    openLoadBalancers, refreshLoadBalancers, balancerPrivateHostname,
+    editBalancer, closeBalancerForm, addBalancerTarget, saveBalancer, deleteBalancer
+  };
+}

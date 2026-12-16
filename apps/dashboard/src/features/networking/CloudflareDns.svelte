@@ -200,10 +200,6 @@
   .connected { color: #20513c; font-weight: 650; }
   .card-body { display: grid; gap: .8rem; padding: 1.2rem; }
   .fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 1rem; max-width: 42rem; align-items: end; }
-  label { display: grid; gap: .35rem; font-size: .9rem; font-weight: 650; }
-  input, select, button { min-height: 2.55rem; border: 1px solid #ccdacf; border-radius: .45rem; padding: .45rem .7rem; background: #fff; color: inherit; font: inherit; }
-  input, select { width: 100%; min-width: 0; }
-  :is(button, input, select):focus-visible { outline: 2px solid #398467; outline-offset: 2px; }
   button { cursor: pointer; white-space: nowrap; }
   button:hover { background: #eff6ef; }
   button:disabled { opacity: .55; cursor: default; }

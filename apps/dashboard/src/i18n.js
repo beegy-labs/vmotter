@@ -17,7 +17,7 @@ const messages = {
     account_unavailable: 'Account settings are temporarily unavailable. Try again shortly.',
     invalid_origin: 'Invalid request origin.',
     sign_in_required: 'Sign in to VMOtter.',
-    invalid_password_length: 'Use at least 12 characters and at most 512 bytes.',
+    invalid_password_length: 'Use at least {min} characters and at most {max} bytes.',
     password_unchanged: 'Choose a password different from your current password.',
     password_rate_limited: 'Wait a moment before trying again.',
     incorrect_current_password: 'The current password is incorrect.'

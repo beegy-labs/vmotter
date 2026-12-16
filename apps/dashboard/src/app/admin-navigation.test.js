@@ -1,0 +1,49 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { canOpenAdminPage, consoleArea, parentPage, workspaceMenus } from './admin-navigation.js';
+
+const pages = groups => groups.flatMap(([, ...items]) => items);
+
+test('each workspace has one destination per page and mode', () => {
+  for (const surface of ['admin', 'console', 'combined']) {
+    const menu = workspaceMenus(surface, false);
+    assert.deepEqual(Object.keys(menu), ['manage', 'monitor']);
+    const destinations = pages([...menu.manage, ...menu.monitor]);
+    assert.equal(new Set(destinations).size, destinations.length);
+  }
+});
+
+test('admin viewers cannot navigate to management pages', () => {
+  const full = workspaceMenus('admin', false);
+  assert.deepEqual(workspaceMenus('admin', true), { monitor: full.monitor });
+  for (const page of pages(full.manage)) {
+    assert.equal(canOpenAdminPage(page, false), false);
+    assert.equal(canOpenAdminPage(page, true), true);
+  }
+  for (const page of pages(full.monitor)) assert.equal(canOpenAdminPage(page, false), true);
+});
+
+test('console monitoring and management resolve independently of admin URLs', () => {
+  for (const [mode, groups] of Object.entries(workspaceMenus('console', false))) {
+    for (const page of pages(groups)) {
+      assert.equal(consoleArea(page), mode);
+      if (page !== 'connectivity') assert.equal(canOpenAdminPage(page, true), false);
+    }
+  }
+  for (const page of ['fleet', 'account', 'network-settings', 'nodes', 'unknown', null]) {
+    assert.equal(consoleArea(page), undefined);
+  }
+  assert.equal(consoleArea(parentPage['instance-detail']), 'manage');
+  assert.equal(consoleArea(parentPage['balancer-form']), 'manage');
+});
+
+test('scoped admin routes restore the filters encoded by navigation', async () => {
+  const { writeMonitorRoute, monitorRoute, managementPage, managementView } = await import('./admin-navigation.js');
+  const filters = { cluster: 'production', region: 'seoul', host: 'node-1', status: 'stale' };
+  const params = new URLSearchParams();
+  writeMonitorRoute(params, 'fleet-networks', filters);
+  assert.deepEqual(monitorRoute(params), { page: 'fleet-networks', ...filters });
+  assert.equal(monitorRoute(new URLSearchParams('area=monitor&view=pods')).page, 'fleet-diagnostics');
+  assert.equal(managementPage(managementView('network-settings')), 'network-settings');
+  assert.equal(managementPage('vks'), null);
+});

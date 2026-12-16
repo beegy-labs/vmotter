@@ -1,3 +1,5 @@
+export const legacyHistoryWindows = Object.freeze([1, 24]);
+
 const MAX_VM_SAMPLE_GAP_MS = 75_000;
 const EDGE_BUCKET_MS = 60_000;
 

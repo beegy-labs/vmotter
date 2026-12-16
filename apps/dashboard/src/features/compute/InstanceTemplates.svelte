@@ -1,7 +1,7 @@
 <script>
   import { onMount, tick } from 'svelte';
 
-  let { api, images, t } = $props();
+  let { api, images, t, limits } = $props();
   let templates = $state(null);
   let workerReleases = $state(null);
   let workerCluster = $state(null);
@@ -96,10 +96,10 @@
             {#each images as image (image)}<option value={image}>{image}</option>{/each}
           </select>
         </label>
-        <label>vCPU<input type="number" min="1" max="2147483647" step="1" bind:value={draft.vcpus} required disabled={busy} /></label>
-        <label>{t('Memory (GiB)')}<input type="number" min="1" max="2097151" step="1" bind:value={draft.memory} required disabled={busy} /></label>
-        <label>{t('Root disk (GiB)')}<input type="number" min="24" max="65536" step="1" bind:value={draft.root_disk_gib} required disabled={busy} /></label>
-        <label>{t('Data disk (GiB)')}<input type="number" min="1" max="65536" step="1" bind:value={draft.data_disk_gib} required disabled={busy} /></label>
+        <label>vCPU<input type="number" min="1" max={limits?.max_vcpus ?? 2147483647} step="1" bind:value={draft.vcpus} required disabled={busy} /></label>
+        <label>{t('Memory (GiB)')}<input type="number" min={limits?.min_memory_gib ?? 1} max={limits?.max_memory_gib ?? 2097151} step="1" bind:value={draft.memory} required disabled={busy} /></label>
+        <label>{t('Root disk (GiB)')}<input type="number" min={limits?.min_root_disk_gib ?? 24} max={limits?.max_disk_gib ?? 65536} step="1" bind:value={draft.root_disk_gib} required disabled={busy} /></label>
+        <label>{t('Data disk (GiB)')}<input type="number" min={limits?.min_data_disk_gib ?? 1} max={limits?.max_disk_gib ?? 65536} step="1" bind:value={draft.data_disk_gib} required disabled={busy} /></label>
       </div>
       <label class="checkbox-label"><input type="checkbox" bind:checked={draft.enabled} disabled={busy} /> {t('Available for new instances')}</label>
       <div class="form-footer">

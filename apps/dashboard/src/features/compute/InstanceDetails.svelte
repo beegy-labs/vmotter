@@ -1,0 +1,54 @@
+<script>
+  let { api, t, ui, networkInstance, networkInstanceId, navigate, refresh, openSsh, askDelete, busy, sshAccessInstanceId = $bindable() } = $props();
+  import InstanceInternet from './InstanceInternet.svelte';
+  import InstanceMetrics from '../../shared/observability/InstanceMetrics.svelte';
+  import { instanceState } from './instance-state.js';
+</script>
+
+<header class="page-title">
+  <h1>{networkInstance?.name ?? t('Instance unavailable')}</h1>
+  <button class="secondary" onclick={() => navigate('instances', refresh)}>{t('Back to instances')}</button>
+</header>
+{#if networkInstance}
+  <section class="panel instance-detail">
+    <div class="panel-heading">
+      <h2>{t('Instance details')}</h2>
+      <div class="action-list">
+        {#if networkInstance.managed_ssh && !networkInstance.deletion_state}
+          <button class="primary" disabled={!networkInstance.private_ip} onclick={() => openSsh(networkInstance)}>{t('Open browser SSH')}</button>
+          <button class="secondary" disabled={!networkInstance.private_ip} onclick={() => {
+            sshAccessInstanceId = networkInstance.id;
+            navigate('ssh-keys', refresh);
+          }}>{t('SSH authentication')}</button>
+        {/if}
+        {#if networkInstance.result?.id && (!networkInstance.deletion_state || networkInstance.deletion_state === 'failed')}
+          <button class="secondary danger-text" disabled={busy} onclick={() => askDelete(networkInstance)}>{t('Delete')}</button>
+        {/if}
+      </div>
+    </div>
+    <dl class="detail-list vm-properties">
+      <div><dt>{t('Status')}</dt><dd>{t(instanceState(networkInstance))}</dd></div>
+      <div><dt>{t('Placement')}</dt><dd>{networkInstance.host}</dd></div>
+      <div><dt>{t('Image')}</dt><dd>{networkInstance.image}</dd></div>
+      <div><dt>{t('Size')}</dt><dd>{networkInstance.vcpus} vCPU · {networkInstance.memory_mib / 1024} GiB</dd></div>
+      <div><dt>{t('Storage')}</dt><dd>{t('Root disk')} {networkInstance.root_disk_gib} GiB · {t('Data disk')} {networkInstance.data_disk_gib} GiB</dd></div>
+      <div><dt>{t('Private IP')}</dt><dd class="mono">{networkInstance.private_ip ?? (networkInstance.can_edit_dns ? t('Waiting for DHCP') : '—')}</dd></div>
+      {#if networkInstance.dns_name}<div><dt>{t('Private hostname')}</dt><dd class="mono">{networkInstance.dns_name}</dd></div>{/if}
+      {#if networkInstance.public_dns_name}
+        <div><dt>{t('Public hostname')}</dt><dd class="mono">{networkInstance.public_dns_name}</dd>
+          <small>{t(networkInstance.public_http_port && networkInstance.public_hostname === networkInstance.public_dns_name ? 'Public HTTPS' : networkInstance.public_dns_linked ? 'DNS published' : networkInstance.public_dns_wildcard ? 'Regional wildcard' : 'Reserved')}</small>
+        </div>
+      {/if}
+      {#if networkInstance.public_http_port && networkInstance.public_hostname && networkInstance.public_hostname !== networkInstance.public_dns_name}
+        <div><dt>{t('Existing HTTPS endpoint')}</dt><dd class="mono">{networkInstance.public_hostname}</dd></div>
+      {/if}
+      {#if networkInstance.result?.id}<div><dt>{t('Instance ID')}</dt><dd class="mono">{networkInstance.result.id}</dd></div>{/if}
+    </dl>
+    {#if networkInstance.result?.id && !networkInstance.deletion_state}
+      {#key networkInstanceId}
+        <InstanceInternet instance={networkInstance} {api} {t} />
+        <InstanceMetrics windows={ui?.history_windows_hours} id={networkInstanceId} {api} {t} />
+      {/key}
+    {/if}
+  </section>
+{/if}

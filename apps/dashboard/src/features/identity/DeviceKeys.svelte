@@ -141,10 +141,7 @@
   .warning { color: #963b34; }
   .panel { max-width: 52rem; background: #fff; border: 1px solid #d8e4da; border-radius: .85rem; margin: 1rem 0; padding: 1.2rem; }
   form { display: grid; gap: .8rem; margin-top: .85rem; }
-  label { display: grid; gap: .35rem; font-size: .9rem; font-weight: 650; }
-  input, textarea, button { color: inherit; font: inherit; border: 1px solid #ccdacf; border-radius: .45rem; background: #fff; padding: .5rem .7rem; }
   textarea { resize: vertical; font-family: ui-monospace, monospace; }
-  :is(input, textarea, button):focus-visible { outline: 2px solid #398467; outline-offset: 2px; }
   button { min-height: 2.55rem; cursor: pointer; }
   button:disabled { opacity: .55; cursor: default; }
   .primary { justify-self: start; background: #20513c; border-color: #20513c; color: #fff; }

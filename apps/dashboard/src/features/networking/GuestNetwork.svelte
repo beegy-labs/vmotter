@@ -87,7 +87,7 @@
       <p role="alert">{t('Could not read the guest network status.')}</p>
     {:else if status?.settings}
       <dl class="network-details">
-        <dt>{t('Management')}</dt>
+        <dt>{t('Management mode')}</dt>
         <dd>{t(status.settings.management === 'shared' ? 'Shared internet' : 'Managed externally')}</dd>
         <dt>{t('Gateway')}</dt>
         <dd>{status.settings.gateway_host} · {status.settings.gateway}</dd>

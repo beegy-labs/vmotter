@@ -1,7 +1,7 @@
 <script>
   import { onMount, tick } from 'svelte';
   import KubectlAccess from './KubectlAccess.svelte';
-  import InstanceMetrics from './InstanceMetrics.svelte';
+  import InstanceMetrics from '../../shared/observability/InstanceMetrics.svelte';
 
   let monitoredNode = $state(null);
   let view = $state('groups');
@@ -18,7 +18,7 @@
   }
   let title = $state(null);
 
-  let { api, t } = $props();
+  let { api, t, historyWindows, maxDesired = 2147483647 } = $props();
   let state = $state(null);
   let update = $state(null);
   let upgradeTarget = $state('');
@@ -55,7 +55,10 @@
     if (node.deletion_state === 'failed') return 'Deletion failed';
     if (node.deletion_state) return 'Deleting';
     if (node.status === 'succeeded') {
-      return node.worker_node_ready && cluster?.reachable ? 'Ready' : 'Waiting for Kubernetes';
+      if (cluster?.reachable === false) return 'Kubernetes API unavailable';
+      if (node.worker_node_uid) return node.worker_node_ready ? 'Ready' : 'Not ready';
+      if (node.worker_node_error) return 'Kubernetes join blocked';
+      return 'Waiting for Kubernetes';
     }
     return ({ queued: 'Queued', running: 'Provisioning', failed: 'Failed' })[node.status] ?? node.status;
   }
@@ -185,7 +188,7 @@
 
 <header class="page-title">
   <h1 bind:this={title} tabindex="-1">{t({
-    groups: 'Kubernetes workers', access: 'kubectl', overview: 'Worker group', create: 'Create worker group', scale: 'Add workers', update: 'Update workers'
+    groups: 'VKS', access: 'kubectl', overview: 'Worker group', create: 'Create worker group', scale: 'Add workers', update: 'Update workers'
   }[view])}</h1>
   {#if view === 'groups'}
     <div class="action-list">
@@ -204,7 +207,7 @@
             {t(activeUpdate ? 'Manage update' : 'Update workers')}
           </button>
         {/if}
-        <button class="primary" type="button" disabled={!canScale || busy || group.desired_count >= 2147483647} onclick={() => open('scale')}>{t('Add workers')}</button>
+        <button class="primary" type="button" disabled={!canScale || busy || group.desired_count >= maxDesired} onclick={() => open('scale')}>{t('Add workers')}</button>
       {:else}
         <button class="primary" type="button" disabled={!canConfigure || !availableReleases.length || (group && !availableReleases.some(([id]) => id === group.release_id))} onclick={() => open('create')}>{t('Create worker group')}</button>
       {/if}
@@ -270,7 +273,7 @@
         {/if}
         <label class="worker-count">{t('Desired nodes')}
           <input type="number" bind:value={desired} min={view === 'scale' ? group.desired_count + 1 : Math.max(1, group?.desired_count ?? 1)}
-            max="2147483647" step="1" required disabled={busy || activeUpdate} />
+            max={maxDesired} step="1" required disabled={busy || activeUpdate} />
         </label>
         {#if activeUpdate}<p class="muted" role="status">{t('Update in progress')}</p>{/if}
       </div>
@@ -382,7 +385,7 @@
                 <td class="worker-release" role="cell"><span class="mobile-label">{t('Worker release')} </span>{releases[node.worker_release_id]?.kubernetes ?? node.worker_release_id}</td>
                 <td class="worker-size" role="cell">{node.vcpus} vCPU · {node.memory_mib / 1024} GiB<small>{t('Root disk')} {node.root_disk_gib} GiB · {t('Data disk')} {node.data_disk_gib} GiB</small></td>
                 <td class="worker-status" role="cell">
-                  <span class="pill status-pill" class:green={status === 'Ready'} class:failed={status === 'Failed' || status === 'Deletion failed'}>{t(status)}</span>
+                  <span class="pill status-pill" class:green={status === 'Ready'} class:failed={['Failed', 'Deletion failed', 'Not ready', 'Kubernetes join blocked'].includes(status)}>{t(status)}</span>
                   {#if node.deletion_error || node.error || node.worker_node_error}
                     <small class="job-error">{t(node.deletion_error ?? node.error ?? node.worker_node_error)}</small>
                   {/if}
@@ -396,7 +399,7 @@
               </tr>
               {#if monitoredNode === node.id && !node.deletion_state}
                 <!-- svelte-ignore a11y_no_redundant_roles -->
-                <tr class="worker-metrics" role="row"><td role="cell" colspan="6"><InstanceMetrics id={node.id} {api} {t} /></td></tr>
+                <tr class="worker-metrics" role="row"><td role="cell" colspan="6"><InstanceMetrics windows={historyWindows} id={node.id} {api} {t} /></td></tr>
               {/if}
             {/each}
           </tbody>

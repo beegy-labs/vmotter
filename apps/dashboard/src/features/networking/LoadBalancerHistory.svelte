@@ -1,10 +1,13 @@
 <script>
-  import { formatBytes, formatMetricNumber } from './format-metrics.js';
-  import HistoryChart from './HistoryChart.svelte';
-  import { trafficHistoryPoints, trafficPlotGap } from './history-series.js';
-  let { api, id, t } = $props();
+  import HistoryPeriod from '../../shared/charts/HistoryPeriod.svelte';
+  import { onMount, untrack } from 'svelte';
+  import { formatBytes, formatMetricNumber } from '../../shared/format/format-metrics.js';
+  import HistoryChart from '../../shared/charts/HistoryChart.svelte';
+  import { legacyHistoryWindows, trafficHistoryPoints, trafficPlotGap } from '../../shared/charts/history-series.js';
+  let { api, id, t, windows = legacyHistoryWindows, expanded = false } = $props();
   let open = $state(false);
-  let hours = $state(1);
+  onMount(() => { open = expanded; });
+  let hours = $state(untrack(() => windows[0]));
   let rows = $state(null);
   let end = $state(0);
   let hostname = $state('');
@@ -43,15 +46,9 @@
   });
 </script>
 
-<details bind:open>
+<details class="history-filters" bind:open>
   <summary>{t('Traffic history')}</summary>
-  <label>
-    {t('History period')}
-    <select bind:value={hours}>
-      <option value={1}>{t('Last hour')}</option>
-      <option value={24}>{t('Last 24 hours')}</option>
-    </select>
-  </label>
+  <HistoryPeriod {t} {windows} bind:hours={hours} />
   {#if error}
     <p role="status">{t(error)}</p>
   {:else if rows?.length}
@@ -90,5 +87,4 @@
 <style>
   details { margin: 1rem; }
   summary { cursor: pointer; font-weight: 600; }
-  label { display: flex; align-items: center; gap: .75rem; margin: .75rem 0; }
 </style>

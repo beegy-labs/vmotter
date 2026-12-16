@@ -1,26 +1,54 @@
 <script>
-  import ProjectConnectivity from "./ProjectConnectivity.svelte";
-  import ProjectInternet from "./ProjectInternet.svelte";
-  import LoadBalancerHistory from "./LoadBalancerHistory.svelte";
+  import InstanceDetails from './features/compute/InstanceDetails.svelte';
+  import { instanceState } from './features/compute/instance-state.js';
+  import InstanceTable from './features/compute/InstanceTable.svelte';
+  import BalancerForm from './features/networking/BalancerForm.svelte';
+  import BalancerTraffic from './features/networking/BalancerTraffic.svelte';
+  import LoadBalancers from './features/networking/LoadBalancers.svelte';
+  import { createBalancerModel } from './features/networking/balancer-model.svelte.js';
+  import { createLaunchModel } from './features/compute/launch-model.svelte.js';
+  import LaunchInstance from './features/compute/LaunchInstance.svelte';
+  import Account from './features/identity/Account.svelte';
+  import CpuAllocation from './features/fleet/CpuAllocation.svelte';
+  import { request } from './shared/api/client.js';
+  import ProjectConnectivity from "./features/networking/ProjectConnectivity.svelte";
+  import ProjectInternet from "./features/networking/ProjectInternet.svelte";
   import { onMount, tick } from 'svelte';
   import { initialLocale, locales, rememberLocale, translate } from './i18n.js';
-  import CloudflareDns from './CloudflareDns.svelte';
-  import GuestNetwork from './GuestNetwork.svelte';
-  import DeviceKeys from './DeviceKeys.svelte';
-  import SshAccess from './SshAccess.svelte';
-  import ClusterOverview from './ClusterOverview.svelte';
-  import WorkerGroup from './WorkerGroup.svelte';
-  import Monitoring from './Monitoring.svelte';
-  import InstanceTemplates from './InstanceTemplates.svelte';
-  import InstanceMetrics from './InstanceMetrics.svelte';
-  import InstanceInternet from './InstanceInternet.svelte';
-  import { formatBytes } from './format-metrics.js';
+  import CloudflareDns from './features/networking/CloudflareDns.svelte';
+  import GuestNetwork from './features/networking/GuestNetwork.svelte';
+  import NetworkEvidence from './features/networking/NetworkEvidence.svelte';
+  import InternalNetwork from './features/networking/InternalNetwork.svelte';
+  import DeviceKeys from './features/identity/DeviceKeys.svelte';
+  import SshAccess from './features/identity/SshAccess.svelte';
+  import Workspace from './app/Workspace.svelte';
+  import { canOpenAdminPage, consoleArea, hasMonitorRoute, managementPage, managementView, monitorRoute, writeMonitorRoute } from './app/admin-navigation.js';
+  import Infrastructure from './features/monitoring/Infrastructure.svelte';
+  import AdminFleet from './features/monitoring/AdminFleet.svelte';
+  import FleetRegistry from './features/monitoring/FleetRegistry.svelte';
+  import ClusterOverview from './features/vks/ClusterOverview.svelte';
+  import WorkerGroup from './features/vks/WorkerGroup.svelte';
+  import LogStorageStatus from './features/monitoring/LogStorageStatus.svelte';
+  import Monitoring from './features/monitoring/Monitoring.svelte';
+  import InstanceTemplates from './features/compute/InstanceTemplates.svelte';
+  import InstanceMetrics from './shared/observability/InstanceMetrics.svelte';
   import otter from './assets/otter.png';
 
   let locale = $state(initialLocale());
   let ui = $state(null);
-  let computing = $derived(ui?.surface !== 'admin');
-  let management = $derived(ui?.surface !== 'console');
+  // Older controllers omit the password policy in their dashboard configuration.
+  let passwordMin = $derived(ui?.password_min_characters ?? 12);
+  let passwordMax = $derived(ui?.password_max_bytes ?? 512);
+  let vmNameMax = $derived(ui?.vm_name_max_length ?? 41);
+  let vmNamePattern = $derived(`[a-z](([a-z0-9]|-){0,${vmNameMax - 2}}[a-z0-9])?`);
+  let maxBalancerTargets = $derived(ui?.max_balancer_targets ?? 16);
+  const passwordEncoder = new TextEncoder();
+  let role = $state(null);
+  let readOnly = $derived(role === 'viewer');
+  let observing = $derived(ui?.surface !== 'console');
+  let computing = $derived(!readOnly && ui?.surface !== 'admin');
+  let management = $derived(!readOnly && observing);
+  let adminSurface = $derived(ui?.surface === 'admin');
   let t = $derived.by(() => {
     const current = locale;
     return (message, values) => translate(current, message, values);
@@ -40,80 +68,55 @@
   let workers = $state([]);
   let jobs = $state([]);
   let instances = $state([]);
+  let networkTargets = $state([]);
   let instanceSearch = $state('');
   let instanceStatus = $state('');
   let networkInstanceId = $state(null);
   let standalone = $derived(instances.filter(vm => !vm.worker_release_id && !vm.worker_group_id));
-  let mobileMenuOpen = $state(false);
+  let taskSearch = $state('');
+  let taskStatus = $state('');
   let selectedInstance = $state(null);
   let deleteDialog = $state(null);
   let launchKeyDialog = $state(null);
   let launchKeyDialogOpen = $state(false);
-  let launchKeySettings = $state(null);
   let confirmationInput = $state(null);
   let confirmation = $state('');
-  let capacities = $state([]);
-  let capacityRequest = 0;
-  let nodeCpuDrafts = $state({});
-  let nodeCpuUpdates = $state({});
-  let templates = $state(null);
-  let templateId = $state('');
-  let selectedTemplate = $derived(templates?.find((template) => template.id === templateId));
   let page = $state('instances');
+  let registryHost = $state('');
+  let overviewCluster = $state('');
+  let overviewRegion = $state('');
+  let eventRegion = $state('');
+  let selectedEvent = $state('');
+  let hostRegion = $state('');
+  let hostStatus = $state('');
+  let observedHost = $state('');
+  let networkRegion = $state('');
+  let networkHost = $state('');
+  let networkCluster = $state('');
+  let managedVpc = $state('');
+  let networkListStatus = $state('');
   let edge = $state(null);
   let sshVm = $state('');
   let sshPort = $state(null);
-  let selectedPool = $state('');
-  let pool = $derived(loadBalancers?.find(item => item.hostname === selectedPool));
   function addSshRoute() {
     const policy = $state.snapshot(edge.policy);
     policy.tcp.push({public: edge.ssh_ingress + ':' + sshPort, vm: sshVm, port: 22});
     void writeEdge(policy);
   }
 
-  let balancer = $state(null);
-  let loadBalancers = $state(null);
-  let balancerTraffic = $state(null);
-
-  $effect(() => {
-    if (page !== 'load-balancers' || !connected) return;
-    const controller = new AbortController();
-    let timer;
-    async function refreshTraffic() {
-      try {
-        const result = await api('/api/load-balancers/traffic', { signal: controller.signal, cache: 'no-store' });
-        if (controller.signal.aborted) return;
-        balancerTraffic = result;
-      } catch {
-        if (controller.signal.aborted) return;
-        balancerTraffic = null;
-      }
-      timer = setTimeout(refreshTraffic, 15000);
-    }
-    void refreshTraffic();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-      balancerTraffic = null;
-    };
-  });
-
   let domainSettings = $state(null);
   let region = $state('');
   let cloudflareEnabled = $state(false);
-  let publishHttp = $state(false);
-  let internalOnly = $state(false);
-  let publicHttpPort = $state(80);
   let sshInstance = $state(null);
+  let sshAccessInstanceId = $state('');
   let SshTerminal = $state(null);
-  let name = $state('');
-  let requestId = $state('');
   let error = $state('');
   let initializing = $state(true);
   let startupError = $state('');
   let connected = $state(false);
   let busy = $state(false);
   let refreshing = $state(false);
+  let refreshInFlight = false;
   $effect(() => {
     if (page !== 'account') {
       currentPassword = '';
@@ -121,12 +124,21 @@
       confirmPassword = '';
     }
   });
-  const statuses = { queued: 'Queued', running: 'Provisioning', succeeded: 'Ready', failed: 'Failed' };
+  let metricId = $state('');
+  let metricVMs = $derived(standalone.filter(vm => vm.result?.id && !vm.deletion_state));
+  let chosenMetricVM = $derived(metricVMs.find(vm => vm.id === metricId) ?? metricVMs[0]);
   const pageTitles = {
-    instances: 'Instances', launch: 'Launch instance', jobs: 'Tasks', 'ssh-keys': 'SSH access', overview: 'Kubernetes',
-    access: 'Access rules', 'load-balancers': 'Load balancers', nodes: 'Nodes', monitoring: 'Monitoring', templates: 'VM templates',
-    domains: 'Domains', account: 'Account', 'worker-group': 'Kubernetes workers', connectivity: 'Connectivity'
+    'instance-metrics': 'Instance metrics', 'balancer-traffic': 'Load balancer traffic',
+    instances: 'Instances', launch: 'Launch instance', jobs: 'Tasks', 'ssh-keys': 'SSH access', overview: 'Kubernetes diagnostics', fleet: 'Infrastructure overview', metal: 'Physical servers', vks: 'VKS capacity', 'fleet-hosts': 'KVM hosts', 'fleet-events': 'Events', 'fleet-networks': 'VPCs and network ports', 'log-storage-status': 'Log storage status', 'fleet-registration': 'Host registration', 'network-settings': 'Network settings', 'port-verification': 'Port verification',
+    access: 'Access rules', 'load-balancers': 'Load balancers', nodes: 'vCPU allocation', monitoring: 'Log storage & gateways', templates: 'VM templates',
+    domains: 'Domains', account: 'Account', 'worker-group': 'VKS', connectivity: 'Connectivity'
   };
+  let taskStatuses = $derived([...new Set(jobs.map(instanceState))].sort());
+  let filteredTasks = $derived(jobs.filter(job => {
+    const query = taskSearch.trim().toLowerCase();
+    return (!taskStatus || instanceState(job) === taskStatus)
+      && [job.name, job.host, job.image].some(value => value?.toLowerCase().includes(query));
+  }));
   let readyCount = $derived(standalone.filter((job) => job.status === 'succeeded' && !job.deletion_state).length);
   let provisioningCount = $derived(standalone.filter((job) => ['queued', 'running'].includes(job.status) && !job.deletion_state).length);
   let networkInstance = $derived(standalone.find((job) => job.id === networkInstanceId));
@@ -138,15 +150,8 @@
       [instance.name, instance.private_ip, instance.dns_name, instance.public_dns_name, instance.public_hostname, instance.result?.id]
         .some((value) => value?.toLowerCase().includes(query));
   }));
-  let eligibleGuests = $derived(instances.filter((job) => !job.deletion_state && job.private_ip && job.result?.id));
-  let balancerGuests = $derived(instances.filter((job) => !job.deletion_state && job.result?.private_mac));
-
-  function instanceState(job) {
-    if (job.deletion_state === 'deleted') return 'Deleted';
-    if (job.deletion_state === 'failed') return 'Deletion failed';
-    if (job.deletion_state) return 'Deleting';
-    return statuses[job.status] ?? job.status;
-  }
+  let eligibleGuests = $derived(networkTargets.filter((job) => !job.deletion_state && job.private_ip && job.result?.id));
+  let balancerGuests = $derived(networkTargets.filter((job) => !job.deletion_state && job.result?.private_mac));
 
   function showDetails(job) {
     networkInstanceId = job.id;
@@ -154,27 +159,17 @@
     window.scrollTo(0, 0);
   }
 
-  async function api(path, options = {}) {
-    const response = await fetch(path, options);
-    if (response.status === 401 && path !== '/api/login') {
+  function api(path, options = {}) {
+    return request(path, options, t, () => {
       connected = false;
+      role = null;
       launchKeyDialog?.close();
       networkInstanceId = null;
       sshInstance = null;
       jobs = [];
       instances = [];
-    }
-    if (!response.ok) {
-      const message = await response.text();
-      const code = response.headers.get('content-type')?.includes('application/json')
-        ? parseErrorCode(message) : undefined;
-      throw Object.assign(new Error(code || message || t('Request failed ({status})', { status: response.status })), { status: response.status });
-    }
-    return response.status === 204 || response.status === 202 ? null : response.json();
-  }
-
-  function parseErrorCode(message) {
-    try { return JSON.parse(message)?.code; } catch { return undefined; }
+      networkTargets = [];
+    });
   }
 
   async function connect(event) {
@@ -199,7 +194,19 @@
   }
 
   async function loadDashboard() {
-    const [nextWorkers, nextJobs, nextInstances, nextDomains] = await Promise.all([
+    const session = await api('/api/session');
+    role = session.role;
+    if (role === 'viewer') {
+      if (!canOpenAdminPage(page, false)) page = 'fleet';
+      connected = true;
+      return;
+    }
+    if (ui?.surface === 'admin' && ['fleet', 'metal', 'vks', 'fleet-diagnostics', 'fleet-hosts', 'fleet-networks', 'fleet-events', 'overview', 'fleet-registration'].includes(page)) {
+      workers = await api('/api/workers');
+      connected = true;
+      return;
+    }
+    const [nextWorkers, nextJobs, nextGuests, nextDomains] = await Promise.all([
       management ? api('/api/workers') : [],
       management ? api('/api/jobs') : [],
       api(computing ? '/api/instances?include_launches=true' : '/api/network-targets'),
@@ -207,10 +214,11 @@
     ]);
     workers = nextWorkers;
     jobs = nextJobs;
-    instances = nextInstances;
+    if (computing) instances = nextGuests;
+    else networkTargets = nextGuests;
     domainSettings = nextDomains;
     connected = true;
-    if (management) void loadCapacity();
+    loadPage(page);
   }
 
   async function signOut() {
@@ -219,14 +227,12 @@
     try {
       await api('/api/logout', { method: 'POST' });
       connected = false;
+      role = null;
       sshInstance = null;
-      mobileMenuOpen = false;
       jobs = [];
       instances = [];
+      networkTargets = [];
       workers = [];
-      nodeCpuDrafts = {};
-      nodeCpuUpdates = {};
-      capacityRequest += 1;
       currentPassword = '';
       newPassword = '';
       confirmPassword = '';
@@ -241,6 +247,12 @@
     event.preventDefault();
     if (busy) return;
     error = '';
+    if (Array.from(newPassword).length < passwordMin ||
+        passwordEncoder.encode(newPassword).length > passwordMax ||
+        passwordEncoder.encode(currentPassword).length > passwordMax) {
+      error = 'invalid_password_length';
+      return;
+    }
     if (newPassword !== confirmPassword) {
       error = 'New passwords do not match.';
       return;
@@ -253,7 +265,7 @@
       });
       connected = false;
       sshInstance = null;
-      page = computing ? 'instances' : 'nodes';
+      page = computing ? 'instances' : 'fleet';
       notice = 'Password changed. Sign in with the new password.';
     } catch (failure) {
       error = failure.message;
@@ -265,52 +277,32 @@
     }
   }
 
-  async function refresh() {
-    if (!connected || refreshing || busy) return;
-    refreshing = true;
-    try {
-      const [nextJobs, nextInstances] = await Promise.all([
-        page === 'jobs' ? api('/api/jobs') : null,
-        ['instances', 'instance-detail'].includes(page) ? api('/api/instances?include_launches=true')
-          : ['access', 'load-balancers', 'balancer-form','ssh-keys'].includes(page) ? api('/api/network-targets') : null
-      ]);
-      if (connected && nextJobs) jobs = nextJobs;
-      if (connected && nextInstances) instances = nextInstances;
-    } catch (failure) {
-      error = failure.message;
-    } finally {
-      refreshing = false;
-    }
-  }
+  async function refresh(manual = false) {
+    if (!connected || refreshInFlight || busy) return;
+    const view = page;
+    const isInstances = ['instances', 'instance-detail', 'instance-metrics'].includes(view);
+    const isNetwork = ['access', 'load-balancers', 'balancer-form', 'ssh-keys'].includes(view);
+    const path = isInstances ? '/api/instances?include_launches=true'
+      : isNetwork ? '/api/network-targets'
+      : view === 'jobs' ? '/api/jobs' : null;
+    if (!path) return;
 
-  async function create(event) {
-    event.preventDefault();
-    if (busy || !selectedTemplate) return;
-    busy = true;
-    error = '';
-    requestId ||= crypto.randomUUID();
-    const publish = !internalOnly && publishHttp && domainSettings?.cloudflare_enabled && domainSettings.public_vm_https;
+    refreshInFlight = true;
+    if (manual) {
+      refreshing = true;
+      error = '';
+    }
     try {
-      await api('/api/jobs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          request_id: requestId, name,
-          template_id: selectedTemplate.id, template_revision: selectedTemplate.revision,
-          internal_only: internalOnly,
-          publish_http: Boolean(publish),
-          public_http_port: publish ? publicHttpPort : undefined
-        })
-      });
-      requestId = '';
-      name = '';
-      publishHttp = false;
-      page = 'instances';
+      const rows = await api(path, { signal: AbortSignal.timeout(15000), cache: 'no-store' });
+      if (!connected) return;
+      if (isInstances) instances = rows;
+      else if (isNetwork) networkTargets = rows;
+      else jobs = rows;
     } catch (failure) {
-      error = failure.message;
+      if (manual && connected && page === view) error = failure.message;
     } finally {
-      busy = false;
-      await refresh();
+      refreshInFlight = false;
+      if (manual) refreshing = false;
     }
   }
 
@@ -325,62 +317,6 @@
     } finally {
       busy = false;
       await refresh();
-    }
-  }
-
-  async function loadCapacity() {
-    if (!connected || !management) return;
-    const request = ++capacityRequest;
-    try {
-      const result = await api('/api/workers/capacity', { signal: AbortSignal.timeout(15000) });
-      if (request === capacityRequest && connected) capacities = result;
-    } catch (failure) {
-      if (request === capacityRequest && connected) {
-        error = failure.name === 'TimeoutError' ? 'Could not refresh node capacity.' : failure.message;
-      }
-    }
-  }
-
-  function withCpuAllocation(worker, percent) {
-    const capacity = worker.capacity;
-    if (!capacity) return { ...worker, cpu_allocation_percent: percent };
-    const budget = Math.floor(capacity.usable_logical_cpus * percent / 100);
-    const available = Math.max(0, budget - capacity.allocated_vcpus);
-    return {
-      ...worker, cpu_allocation_percent: percent,
-      capacity: {
-        ...capacity, allocatable_vcpus: budget, available_vcpus: available,
-        available_instance_vcpus: Math.min(available, capacity.usable_logical_cpus)
-      }
-    };
-  }
-
-  async function saveCpuAllocation(event, worker) {
-    event.preventDefault();
-    const { name } = worker;
-    if (nodeCpuUpdates[name]?.saving) return;
-    const percent = nodeCpuDrafts[name];
-    if (!Number.isInteger(percent) || percent < 100 || percent > 200) return;
-    nodeCpuUpdates[name] = { saving: true };
-    try {
-      const saved = await api(`/api/workers/${encodeURIComponent(name)}/cpu-allocation`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ percent }),
-        signal: AbortSignal.timeout(6000)
-      });
-      if (!connected) return;
-      capacityRequest += 1;
-      capacities = capacities.map((worker) => worker.name === name ? withCpuAllocation(worker, saved.percent) : worker);
-      delete nodeCpuDrafts[name];
-      nodeCpuUpdates[name] = { message: 'Saved' };
-      void loadCapacity();
-    } catch (failure) {
-      if (connected) {
-        nodeCpuUpdates[name] = {
-          error: failure.name === 'TimeoutError' ? 'Could not confirm the vCPU update. Refresh and try again.' : failure.message
-        };
-      }
     }
   }
 
@@ -407,51 +343,138 @@
     } finally {
       busy = false;
       await refresh();
-      await loadCapacity();
     }
   }
 
   async function openSsh(instance) {
     try {
-      SshTerminal ??= (await import('./SshTerminal.svelte')).default;
+      SshTerminal ??= (await import('./features/identity/SshTerminal.svelte')).default;
       sshInstance = instance;
     } catch (failure) {
       error = failure.message;
     }
   }
 
-  async function loadLaunchKeys() {
-    try {
-      launchKeySettings = await api('/api/account/ssh-keys');
-    } catch (failure) {
-      if (connected && page === 'launch') error = failure.message;
+  function monitorPageFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+    const route = monitorRoute(params);
+    if (route.page === 'overview') {
+      overviewCluster = route.cluster;
+      overviewRegion = route.region;
+    } else if (route.page === 'fleet-events') {
+      eventRegion = route.region;
+      selectedEvent = route.event;
+    } else if (route.page === 'fleet-hosts') {
+      hostRegion = route.region;
+      observedHost = route.host;
+      hostStatus = route.status;
+    } else if (route.page === 'fleet-networks') {
+      networkRegion = route.region;
+      networkHost = route.host;
+      networkCluster = route.cluster;
+      networkListStatus = route.status;
+    }
+    return route.page;
+  }
+
+  function managementPageFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('area') !== 'manage') return null;
+    const destination = managementPage(params.get('view'));
+    if (destination === 'fleet-registration') registryHost = params.get('host') ?? '';
+    if (destination === 'network-settings') managedVpc = params.get('vpc') ?? '';
+    return destination;
+  }
+
+  function consolePageFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+    const view = params.get('view');
+    return consoleArea(view) === params.get('area') ? view : null;
+  }
+
+  function restoreMonitorPage() {
+    if (!connected) return;
+    const area = new URLSearchParams(window.location.search).get('area');
+    if (computing && (!observing || !area || consolePageFromUrl())) {
+      page = consolePageFromUrl() ?? 'instances';
+      loadPage(page);
+      return;
+    }
+    const destination = area === 'monitor' ? monitorPageFromUrl()
+      : area === 'manage' && management ? managementPageFromUrl() : null;
+    if (destination && canOpenAdminPage(destination, management)) {
+      page = destination;
+      loadPage(page);
+    } else if (adminSurface) {
+      page = 'fleet';
     }
   }
 
-  async function loadTemplates() {
-    try {
-      templates = await api('/api/templates');
-      if (!templates.some((template) => template.id === templateId)) templateId = templates[0]?.id ?? '';
-    } catch (failure) {
-      if (connected && page === 'launch') error = failure.message;
+  function loadPage(destination) {
+    if (computing) {
+      if (['load-balancers', 'balancer-traffic'].includes(destination)) balancers.openLoadBalancers();
+      if (destination === 'ssh-keys') sshAccessInstanceId = '';
+      if (['instances', 'instance-metrics', 'ssh-keys'].includes(destination)) void refresh();
     }
+    if (!management) return;
+    if (destination === 'domains') void loadDomains();
+    if (destination === 'access') void openEdge();
+    if (destination === 'jobs') void refresh();
+  }
+
+  function selectWorkspacePage(destination) {
+    if (destination === 'fleet-hosts') {
+      hostRegion = '';
+      hostStatus = '';
+      observedHost = '';
+    } else if (destination === 'fleet-events') {
+      eventRegion = '';
+      selectedEvent = '';
+    } else if (destination === 'fleet-networks') {
+      networkRegion = '';
+      networkHost = '';
+      networkCluster = '';
+      networkListStatus = '';
+    } else if (destination === 'network-settings') {
+      managedVpc = '';
+    }
+    navigate(destination, () => loadPage(destination));
   }
 
   function navigate(destination, load) {
     error = '';
-    mobileMenuOpen = false;
+    const url = new URL(window.location.href);
+    const scopeKeys = ['view', 'status', 'q', 'cluster', 'region', 'workload', 'node', 'nodeCluster', 'network', 'vpc', 'subnet', 'port', 'host', 'event', 'layout', 'worker'];
+    if (computing && consoleArea(destination)) {
+      for (const key of scopeKeys) url.searchParams.delete(key);
+      url.searchParams.set('area', consoleArea(destination));
+      url.searchParams.set('view', destination);
+      if (url.href !== window.location.href) history.pushState(history.state, '', url);
+    } else if (hasMonitorRoute(destination)) {
+      for (const key of scopeKeys) url.searchParams.delete(key);
+      const scopes = {
+        overview: { cluster: overviewCluster, region: overviewRegion },
+        'fleet-hosts': { region: hostRegion, host: observedHost, status: hostStatus },
+        'fleet-events': { region: eventRegion, event: selectedEvent },
+        'fleet-networks': { region: networkRegion, host: networkHost, cluster: networkCluster, status: networkListStatus },
+      };
+      writeMonitorRoute(url.searchParams, destination, scopes[destination]);
+      if (url.href !== window.location.href) history.pushState(history.state, '', url);
+    } else if (destination === 'fleet-registration' || (observing && canOpenAdminPage(destination, management))) {
+      for (const key of scopeKeys) url.searchParams.delete(key);
+      url.searchParams.set('area', 'manage');
+      url.searchParams.set('view', managementView(destination));
+      if (destination === 'fleet-registration' && registryHost) url.searchParams.set('host', registryHost);
+      if (destination === 'network-settings' && managedVpc) url.searchParams.set('vpc', managedVpc);
+      if (url.href !== window.location.href) history.pushState(history.state, '', url);
+    } else if (observing && url.searchParams.has('area') && !hasMonitorRoute(destination)) {
+      url.searchParams.delete('area');
+      for (const key of scopeKeys) url.searchParams.delete(key);
+      history.replaceState(history.state, '', url);
+    }
+    if (destination !== page) window.scrollTo({ top: 0, behavior: 'instant' });
     page = destination;
     if (load) void load();
-  }
-
-  function launch() {
-    publicHttpPort = domainSettings?.http_port ?? 80;
-    internalOnly = false;
-    launchKeySettings = null;
-    templates = null;
-    navigate('launch');
-    void loadTemplates();
-    void loadLaunchKeys();
   }
 
   async function openLaunchKeys() {
@@ -462,13 +485,17 @@
 
   function closeLaunchKeys() {
     launchKeyDialogOpen = false;
-    if (connected && page === 'launch') void loadLaunchKeys();
+    if (connected && page === 'launch') void launch.loadLaunchKeys();
   }
 
-  function openDomains() {
+  async function loadDomains() {
+    try {
+      domainSettings = await api('/api/settings/domains');
+    } catch (failure) {
+      error = failure.message;
+    }
     cloudflareEnabled = domainSettings?.cloudflare_enabled ?? false;
     region = domainSettings?.default_dns_region ?? '';
-    page = 'domains';
   }
 
   async function saveRegion(event) {
@@ -516,6 +543,7 @@
 
   async function openEdge() {
     page = 'access';
+    void refresh();
     await loadEdge();
   }
 
@@ -526,86 +554,6 @@
       if (!edge.ssh_ports?.includes(sshPort)) sshPort = edge.ssh_ports?.[0];
     } catch (failure) {
       error = failure.message;
-    }
-  }
-
-  async function refreshLoadBalancers() {
-    try {
-      loadBalancers = await api('/api/load-balancers', { cache: 'no-store' });
-    } catch (failure) {
-      error = failure.message;
-    }
-  }
-
-  function openLoadBalancers() {
-    selectedPool = '';
-    balancer = null;
-    loadBalancers = null;
-    void refreshLoadBalancers();
-    void refresh();
-  }
-
-  function balancerName(hostname) {
-    return hostname.split('.')[0].slice(3);
-  }
-
-  function editBalancer(pool) {
-    balancer = pool ? {
-      name: balancerName(pool.hostname), editing: true,
-      public: pool.public ?? true,
-      targets: pool.targets.map((target) => ({ ...target, key: crypto.randomUUID() }))
-    } : { name: '', editing: false, public: Boolean(domainSettings.cloudflare_zone), targets: [] };
-    if (!balancer.targets.length) addBalancerTarget();
-    navigate('balancer-form');
-    void refresh();
-  }
-
-  function closeBalancerForm() {
-    selectedPool = '';
-    balancer = null;
-    navigate('load-balancers');
-  }
-
-  function addBalancerTarget() {
-    balancer.targets.push({ key: crypto.randomUUID(), vm: '', port: domainSettings.http_port });
-  }
-
-  async function saveBalancer(event) {
-    event.preventDefault();
-    if (busy) return;
-    busy = true;
-    error = '';
-    try {
-      const targets = balancer.targets.map(({ vm, port }) => ({ vm, port }));
-      const editing = balancer.editing;
-      const result = await api(editing ? `/api/load-balancers/${encodeURIComponent(balancer.name)}` : '/api/load-balancers', {
-        method: editing ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targets, public: balancer.public })
-      });
-      closeBalancerForm();
-      if (result?.hostname) selectedPool = result.hostname;
-      await refreshLoadBalancers();
-    } catch (failure) {
-      error = failure.message;
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function deleteBalancer(hostname) {
-    if (busy || !window.confirm(t('Remove the load balancer {name}?', { name: hostname }))) return;
-    busy = true;
-    error = '';
-    try {
-      await api(`/api/load-balancers/${encodeURIComponent(balancerName(hostname))}`, { method: 'DELETE' });
-      selectedPool = '';
-      balancer = null;
-      await refreshLoadBalancers();
-    } catch (failure) {
-      error = failure.message;
-    } finally {
-      busy = false;
     }
   }
 
@@ -633,7 +581,9 @@
     startupError = '';
     try {
       ui = await api('/ui/config');
-      page = ui.surface === 'admin' ? 'overview' : 'instances';
+      page = (computing && consolePageFromUrl()) ||
+        (adminSurface || (observing && new URLSearchParams(location.search).has('area'))
+          ? managementPageFromUrl() ?? monitorPageFromUrl() : 'instances');
       await loadDashboard();
     } catch (failure) {
       if (failure.status !== 401 || !ui) startupError = failure.message;
@@ -642,95 +592,34 @@
     }
   }
 
+  const workspace = {
+    get page() { return page; },
+    set page(value) { page = value; },
+    get connected() { return connected; },
+    get domainSettings() { return domainSettings; },
+    get busy() { return busy; },
+    set busy(value) { busy = value; },
+    set error(value) { error = value; },
+    get t() { return t; }
+  };
+  const balancers = createBalancerModel(api, navigate, refresh, workspace);
+  const launch = createLaunchModel(api, navigate, refresh, workspace);
+
   onMount(() => {
     void initializeDashboard();
+    window.addEventListener('popstate', restoreMonitorPage);
     const timer = setInterval(refresh, 2500);
-    const capacityTimer = setInterval(loadCapacity, 30000);
-    return () => { clearInterval(timer); clearInterval(capacityTimer); };
+    return () => { clearInterval(timer); window.removeEventListener('popstate', restoreMonitorPage); };
   });
 </script>
 
-{#snippet instanceTable(rows, manage)}
-  {#if rows.length}
-    <div class="table-scroll">
-      <table class:instance-table={manage} role={manage ? 'table' : undefined}>
-        <thead><tr role={manage ? 'row' : undefined}>
-          <th role="columnheader" scope="col">{t('Virtual machine')}</th>
-          <th role="columnheader" scope="col">{t('Size')}</th>
-          <th role="columnheader" scope="col">{t(manage ? 'Private IP' : 'Placement')}</th>
-          <th role="columnheader" scope="col">{t('Status')}</th>
-          <th role="columnheader" scope="col">{t('Actions')}</th>
-        </tr></thead>
-        <tbody>
-          {#each rows as job (job.id)}
-            <tr role={manage ? 'row' : undefined}>
-              <td class="instance-name" role="cell">
-                {#if manage}
-                  <button class="text-button" type="button" onclick={() => showDetails(job)}>{job.name}</button>
-                {:else}
-                  <strong>{job.name}</strong>
-                {/if}
-                <small>{job.image}</small>
-              </td>
-              <td role="cell"><strong>{job.vcpus} vCPU · {job.memory_mib / 1024} GiB</strong><small>{t('Root disk')} {job.root_disk_gib} GiB · {t('Data disk')} {job.data_disk_gib} GiB</small></td>
-              <td role="cell">
-                {#if manage}
-                  {#if job.private_ip}<span class="mono">{job.private_ip}</span>
-                  {:else}{job.can_edit_dns ? t('Waiting for DHCP') : '—'}{/if}
-                {:else}
-                  {job.host === 'auto' && job.automatic ? t('Assigning…') : job.host}
-                  {#if job.lan}<small>{t('LAN attached')}</small>{/if}
-                {/if}
-              </td>
-              <td class="instance-state" role="cell">
-                <span class="pill status-pill" class:green={instanceState(job) === 'Ready'}
-                  class:failed={['Failed', 'Deletion failed'].includes(instanceState(job))}>
-                  {t(instanceState(job))}
-                </span>
-                {#if !manage && (job.deletion_error || job.error)}<small class="job-error">{job.deletion_error ?? job.error}</small>{/if}
-              </td>
-              <td class="instance-actions" role="cell">
-                <div class="action-list">
-                  {#if manage && !job.deletion_state && job.managed_ssh}
-                    <button class="secondary" type="button" onclick={() => openSsh(job)} disabled={!job.private_ip} title={job.private_ip ? undefined : t('A private DHCP address is required')}>{t('Open browser SSH')}</button>
-                  {/if}
-                  {#if manage && job.result?.id && (!job.deletion_state || job.deletion_state === 'failed')}
-                    <button class="quiet danger-text" type="button" onclick={() => askDelete(job)} disabled={busy}>{t(job.deletion_state === 'failed' ? 'Retry deletion' : 'Delete')}</button>
-                  {/if}
-                  {#if !manage && ['queued', 'failed', 'running'].includes(job.status)}<button type="button" class="secondary" onclick={() => retry(job.id)} disabled={busy}>{t('Retry')}</button>{/if}
-                </div>
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-  {:else}
-    <div class="empty-list">
-      <p>{t(manage ? (standalone.length ? 'No instances match this view.' : 'No instances yet.') : 'No provisioning tasks yet.')}</p>
-      {#if manage && standalone.length}
-        <button type="button" class="secondary" onclick={() => { instanceSearch = ''; instanceStatus = ''; }}>{t('Clear filters')}</button>
-      {/if}
-    </div>
-  {/if}
-{/snippet}
-
-{#snippet navItem(destination, load)}
-  {@const subpage = (destination === 'instances' && ['launch','instance-detail'].includes(page)) ||
-    (destination === 'load-balancers' && page === 'balancer-form')}
-  <button type="button" class:active={page === destination || subpage}
-    onclick={() => navigate(destination, load)}
-    aria-current={page === destination ? 'page' : subpage ? 'location' : undefined}>
-    {t(pageTitles[destination])}
-  </button>
-{/snippet}
 
 {#snippet brand()}
   <div class="brand"><span class="brand-mark" aria-hidden="true">V</span>VMOtter</div>
 {/snippet}
 
 {#snippet languagePicker()}
-  <label class="language-picker">{t('Language')}
+  <label class="language-picker"><span>{t('Language')}</span>
     <select bind:value={locale}>
       {#each Object.entries(locales) as [code, label] (code)}
         <option value={code} lang={code}>{label}</option>
@@ -738,6 +627,7 @@
     </select>
   </label>
 {/snippet}
+
 
 {#if initializing || startupError}
   <main class="startup">
@@ -760,9 +650,9 @@
     <section class="auth-form">
       <form onsubmit={connect}>
         {@render languagePicker()}
-        <h1>{t(ui?.surface === 'console' ? 'Console sign-in' : 'Administrator sign-in')}</h1>
+        <h1>{t(ui?.surface === 'console' ? 'Console sign-in' : 'Infrastructure sign-in')}</h1>
         <p class="muted">{t(ui?.surface === 'admin' ? 'Sign in to manage infrastructure.' : 'Sign in to manage virtual machines.')}</p>
-        {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
+        {#if error}<p class="error" role="alert">{t(error, { min: passwordMin, max: passwordMax })}</p>{/if}
         {#if notice}<p class="notice" role="status">{t(notice)}</p>{/if}
         <label>{t("Username")} <input bind:value={username} autocomplete="username" required /></label>
         <label>{t("Password")} <input type="password" bind:value={password} autocomplete="current-password" required /></label>
@@ -771,53 +661,12 @@
     </section>
   </main>
 {:else}
-  <div class="console">
-    <aside class="sidebar" class:menu-open={mobileMenuOpen}>
-      <div class="sidebar-brand">
-        {@render brand()}
-        <button class="menu-toggle" type="button" aria-expanded={mobileMenuOpen}
-          aria-controls="workspace-navigation" onclick={() => { mobileMenuOpen = !mobileMenuOpen; }}>{t('Menu')}</button>
-      </div>
-      <nav id="workspace-navigation" aria-label={t('Navigation')}>
-        {#if computing}
-          <span class="nav-group">{t('Compute')}</span>
-          {@render navItem('instances', refresh)}
-          {@render navItem('worker-group')}
-          {@render navItem('ssh-keys')}
-          <span class="nav-group">{t('Networking')}</span>
-          {@render navItem('load-balancers', openLoadBalancers)}
-          {@render navItem('connectivity')}
-        {/if}
-        {#if management}
-          <span class="nav-group">{t('Operations')}</span>
-          {@render navItem('overview')}
-          {@render navItem('jobs', refresh)}
-          {@render navItem('templates')}
-          {@render navItem('nodes', loadCapacity)}
-          {@render navItem('monitoring')}
-          <span class="nav-group">{t('Networking')}</span>
-          {@render navItem('domains', openDomains)}
-          {@render navItem('access', openEdge)}
-          {#if !computing}{@render navItem('connectivity')}{/if}
-          <span class="nav-group">{t('Settings')}</span>
-          {@render navItem('account')}
-        {/if}
-      </nav>
-      <div class="sidebar-footer">
-        <button type="button" class="signout" onclick={signOut} disabled={busy}>{t('Sign out')}</button>
-      </div>
-    </aside>
-    <div class="workspace-shell">
-      <div class="workspace-bar">
-        <span>{t(ui?.surface === 'admin' ? 'Infrastructure' : 'Console')}</span>
-        {@render languagePicker()}
-      </div>
-      <main class="workspace">
-      {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
+  <Workspace surface={ui.surface} {readOnly} {page} titles={pageTitles} select={selectWorkspacePage} {t} {signOut} {busy} {languagePicker}>
+      {#if error}<p class="error" role="alert">{t(error, { min: passwordMin, max: passwordMax })}</p>{/if}
       {#if page === 'instances'}
         <header class="page-title">
           <h1>{t('Instances')}</h1>
-          <button type="button" class="primary" onclick={launch}>{t("Launch instance")}</button>
+          <button type="button" class="primary" onclick={launch.launch}>{t("Launch instance")}</button>
         </header>
         <dl class="instance-stats">
           <div><dt>{t('All instances')}</dt><dd>{standalone.length}</dd></div>
@@ -831,344 +680,99 @@
               <option value="">{t('All statuses')}</option>
               {#each instanceStatuses as status (status)}<option value={status}>{t(status)}</option>{/each}
             </select>
-            <button type="button" class="secondary" onclick={refresh} disabled={refreshing}>{t('Refresh')}</button>
+            <button type="button" class="secondary" onclick={() => refresh(true)} disabled={refreshing}>{t('Refresh')}</button>
           </div>
-          {@render instanceTable(visibleInstances, true)}
+          <InstanceTable rows={visibleInstances} manage {t} {adminSurface} {showDetails} {openSsh} {askDelete} {retry} {busy} {standalone} bind:instanceSearch bind:instanceStatus />
         </section>
+      {:else if page === 'instance-metrics' && computing}
+        <header class="page-title"><h1>{t('Instance metrics')}</h1>
+          {#if chosenMetricVM}
+            <label>{t('Virtual machine')}
+              <select value={chosenMetricVM.id} onchange={e => metricId = e.currentTarget.value}>
+                {#each metricVMs as vm (vm.id)}<option value={vm.id}>{vm.name}</option>{/each}
+              </select>
+            </label>
+          {/if}
+        </header>
+        {#if chosenMetricVM}
+          {#key chosenMetricVM.id}<InstanceMetrics windows={ui?.history_windows_hours} id={chosenMetricVM.id} {api} {t} standalone />{/key}
+        {:else}<p class="empty muted">{t('No instances yet.')}</p>{/if}
       {:else if page === 'instance-detail'}
-        <header class="page-title">
-          <h1>{networkInstance?.name ?? t('Instance unavailable')}</h1>
-          <button class="secondary" onclick={() => navigate('instances', refresh)}>{t('Back to instances')}</button>
-        </header>
-        {#if networkInstance}
-          <section class="panel">
-            <div class="panel-heading">
-              <h2>{t('Instance details')}</h2>
-              <div class="action-list">
-                {#if networkInstance.managed_ssh && !networkInstance.deletion_state}
-                  <button class="primary" disabled={!networkInstance.private_ip} onclick={() => openSsh(networkInstance)}>{t('Open browser SSH')}</button>
-                {/if}
-                {#if networkInstance.result?.id && (!networkInstance.deletion_state || networkInstance.deletion_state === 'failed')}
-                  <button class="secondary danger-text" disabled={busy} onclick={() => askDelete(networkInstance)}>{t('Delete')}</button>
-                {/if}
-              </div>
-            </div>
-            <dl class="detail-list vm-properties">
-              <div><dt>{t('Status')}</dt><dd>{t(instanceState(networkInstance))}</dd></div>
-              <div><dt>{t('Placement')}</dt><dd>{networkInstance.host}</dd></div>
-              <div><dt>{t('Image')}</dt><dd>{networkInstance.image}</dd></div>
-              <div><dt>{t('Size')}</dt><dd>{networkInstance.vcpus} vCPU · {networkInstance.memory_mib / 1024} GiB</dd></div>
-              <div><dt>{t('Storage')}</dt><dd>{t('Root disk')} {networkInstance.root_disk_gib} GiB · {t('Data disk')} {networkInstance.data_disk_gib} GiB</dd></div>
-              <div><dt>{t('Private IP')}</dt><dd class="mono">{networkInstance.private_ip ?? (networkInstance.can_edit_dns ? t('Waiting for DHCP') : '—')}</dd></div>
-              {#if networkInstance.dns_name}<div><dt>{t('Private hostname')}</dt><dd class="mono">{networkInstance.dns_name}</dd></div>{/if}
-              {#if networkInstance.public_dns_name}
-                <div><dt>{t('Public hostname')}</dt><dd class="mono">{networkInstance.public_dns_name}</dd>
-                  <small>{t(networkInstance.public_http_port && networkInstance.public_hostname === networkInstance.public_dns_name ? 'Public HTTPS' : networkInstance.public_dns_linked ? 'DNS published' : networkInstance.public_dns_wildcard ? 'Regional wildcard' : 'Reserved')}</small>
-                </div>
-              {/if}
-              {#if networkInstance.public_http_port && networkInstance.public_hostname && networkInstance.public_hostname !== networkInstance.public_dns_name}
-                <div><dt>{t('Existing HTTPS endpoint')}</dt><dd class="mono">{networkInstance.public_hostname}</dd></div>
-              {/if}
-              {#if networkInstance.result?.id}<div><dt>{t('Instance ID')}</dt><dd class="mono">{networkInstance.result.id}</dd></div>{/if}
-            </dl>
-            {#if networkInstance.result?.id && !networkInstance.deletion_state}
-              {#key `${networkInstance.id}:${networkInstance.private_ip ?? ''}`}
-                <InstanceInternet instance={networkInstance} {api} {t} />
-              {/key}
-              <InstanceMetrics id={networkInstance.id} {api} {t} />
-            {/if}
-          </section>
-        {/if}
+        <InstanceDetails {api} {t} {ui} {networkInstance} {networkInstanceId} {navigate} {refresh} {openSsh} {askDelete} {busy} bind:sshAccessInstanceId />
       {:else if page === 'launch'}
-        <header class="page-title">
-          <h1>{t('Launch instance')}</h1>
-          <button type="button" class="secondary" onclick={() => (page = 'instances')}>{t("Back to instances")}</button>
-        </header>
-        <form class="launch-layout" onsubmit={create} oninput={() => (requestId = '')}>
-          <section class="panel">
-            <div class="panel-heading"><h2>{t('New virtual machine')}</h2></div>
-            <div class="create-form launch-form">
-              <label>{t('VM name')}<input bind:value={name} maxlength="41" pattern={'[a-z](([a-z0-9]|-){0,39}[a-z0-9])?'} placeholder="web-01" required /></label>
-              <fieldset class="template-field">
-                <legend>{t('VM template')}</legend>
-                {#if templates?.length}
-                  <div class="template-options">
-                    {#each templates as template (template.id)}
-                      <label class="template-option">
-                        <input type="radio" name="template" value={template.id} bind:group={templateId} required />
-                        <span><strong>{t(template.name)}</strong><small>{template.vcpus} vCPU · {template.memory_mib / 1024} GiB</small><small>{template.image}</small></span>
-                      </label>
-                    {/each}
-                  </div>
-                {:else if templates}
-                  <p class="muted">{t('No templates are available. Ask your administrator to enable one.')}</p>
-                {:else if !error}
-                  <p class="muted" role="status">{t('Loading templates…')}</p>
-                {/if}
-                <button class="quiet template-refresh" type="button" onclick={loadTemplates} disabled={busy}>{t('Refresh')}</button>
-              </fieldset>
-              <div class="launch-ssh">
-                <div>
-                  <strong>{t('SSH authentication')}</strong>
-                  {#if launchKeySettings?.enabled}
-                    {#if launchKeySettings.keys.length}
-                      <p>{t('Registered device keys: {count}', { count: launchKeySettings.keys.length })}</p>
-                      <small>{t('Registered device keys are applied automatically.')}</small>
-                    {:else}
-                      <p>{t('No device keys registered.')}</p>
-                      <small>{t('Register a public key for terminal access, or use browser SSH.')}</small>
-                    {/if}
-                  {:else if launchKeySettings}
-                    <p>{t('Managed SSH is disabled.')}</p>
-                  {:else}
-                    <p role="status">{t('Checking SSH keys…')}</p>
-                  {/if}
-                </div>
-                {#if launchKeySettings?.enabled}
-                  <button class="secondary" type="button" onclick={openLaunchKeys} disabled={busy}>
-                    {t(launchKeySettings.keys.length ? 'Manage SSH keys' : 'Register SSH public key')}
-                  </button>
-                {/if}
-              </div>
-              {#if domainSettings?.internal_only_available}
-                <label>{t('Internet connection')}
-                  <select bind:value={internalOnly} disabled={busy}>
-                    <option value={false}>{t('Shared internet')}</option>
-                    <option value={true}>{t('Internal only')}</option>
-                  </select>
-                </label>
-              {/if}
-              {#if !internalOnly && domainSettings?.cloudflare_enabled && domainSettings.public_vm_https}
-                <details class="public-web">
-                  <summary>{t('Public HTTPS')}</summary>
-                  <label class="checkbox-label"><input type="checkbox" bind:checked={publishHttp} /> {t('Publish a web service on HTTPS')}</label>
-                  {#if publishHttp}<label>{t('VM HTTP port')}<input type="number" bind:value={publicHttpPort} min="1" max="65535" required /></label>{/if}
-                </details>
-              {/if}
-            </div>
-          </section>
-          <section class="panel launch-summary">
-            <div class="panel-heading"><h2>{t('Instance configuration')}</h2></div>
-            <dl class="detail-list">
-              {#if selectedTemplate}
-                <div><dt>{t('VM template')}</dt><dd>{t(selectedTemplate.name)}</dd></div>
-                <div><dt>{t('Size')}</dt><dd>{selectedTemplate.vcpus} vCPU · {selectedTemplate.memory_mib / 1024} GiB</dd></div>
-              {/if}
-              <div><dt>{t('Placement')}</dt><dd>{t('Automatic placement')}</dd></div>
-              <div><dt>{t('Storage')}</dt><dd>{t('Root disk')} {selectedTemplate?.root_disk_gib ?? '—'} GiB · {t('Data disk')} {selectedTemplate?.data_disk_gib ?? '—'} GiB</dd></div>
-              <div><dt>{t('Internet connection')}</dt><dd>{t(internalOnly ? 'Internal only' : 'Shared internet')}</dd></div>
-              {#if domainSettings?.private_suffix}
-                <div><dt>{t('Private hostname')}</dt><dd>{t('private-id')}.{dnsNamespace('private', domainSettings.private_suffix)}</dd></div>
-              {/if}
-              {#if domainSettings?.public_zone}
-                <div><dt>{t('Public hostname')}</dt><dd>{t('public-id')}.{dnsNamespace('public', domainSettings.public_zone)}</dd></div>
-              {/if}
-            </dl>
-            <div class="summary-footer"><button class="primary" type="submit" disabled={busy || !selectedTemplate}>{t(busy ? 'Creating…' : 'Create VM')}</button></div>
-          </section>
-        </form>
+        <LaunchInstance {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} {dnsNamespace} bind:page bind:requestId={launch.requestId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
       {:else if page === 'worker-group'}
-        <WorkerGroup {api} {t} />
+        <WorkerGroup {api} {t} historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
+      {:else if page === 'log-storage-status' && observing}
+        <header class="page-title"><h1>{t('Log storage status')}</h1></header>
+        <LogStorageStatus {api} {t} />
       {:else if page === 'monitoring' && management}
         <Monitoring {api} {t} />
       {:else if page === 'templates'}
-        <InstanceTemplates {api} {t} {images} />
+        <InstanceTemplates {api} {t} {images} limits={ui?.vm_size_limits} />
+      {:else if observing && ['fleet', 'metal', 'vks'].includes(page)}
+        {#key page}
+          <Infrastructure {api} {t} section={page} canManage={management} localNavigation={false}
+            open={selectWorkspacePage} />
+        {/key}
+      {:else if page === 'fleet-diagnostics' && observing}
+        <AdminFleet {api} {t} openCluster={(id, region) => { overviewCluster = id; overviewRegion = region; navigate('overview'); }}
+          openEvents={(region, id) => { eventRegion = region; selectedEvent = id ? String(id) : ''; navigate('fleet-events'); }}
+          openHosts={(region, status = '', id = '') => { observedHost = id; hostRegion = region; hostStatus = status; navigate('fleet-hosts'); }}
+          openNetwork={(id, region, status = 'connected') => { networkCluster = id; networkRegion = region; networkHost = ''; networkListStatus = status; navigate('fleet-networks'); }} />
+      {:else if (observing && ['fleet-hosts', 'fleet-events'].includes(page)) || (management && page === 'fleet-registration')}
+        {#key page + '/' + (page === 'fleet-hosts' ? hostRegion + '/' + observedHost + '/' + hostStatus : page === 'fleet-events' ? eventRegion : registryHost)}
+          <FleetRegistry {api} {t} mode={page === 'fleet-registration' ? 'manage' : page === 'fleet-events' ? 'events' : 'hosts'}
+            hostId={page === 'fleet-registration' ? registryHost : page === 'fleet-hosts' ? observedHost : ''}
+            region={page === 'fleet-hosts' ? hostRegion : page === 'fleet-events' ? eventRegion : ''}
+            eventId={page === 'fleet-events' ? selectedEvent : ''}
+            statusFilter={page === 'fleet-hosts' ? hostStatus : ''}
+            selectHost={(id, status) => { observedHost = id; hostStatus = status; navigate('fleet-hosts'); }}
+            openPorts={(id) => { networkHost = id; networkRegion = ''; networkCluster = ''; networkListStatus = ''; navigate('fleet-networks'); }}
+            openManagement={management ? (id) => { registryHost = id; navigate('fleet-registration'); } : undefined}
+            selectManagedHost={(id) => { registryHost = id; navigate('fleet-registration'); }} />
+        {/key}
+      {:else if page === 'fleet-networks' && observing}
+        {#key [networkCluster, networkRegion, networkHost, networkListStatus].join('/')}
+          <NetworkEvidence {api} {t} cluster={networkCluster} region={networkRegion} hostId={networkHost} initialStatus={networkListStatus}
+            openHost={(id) => { observedHost = id; hostRegion = networkRegion; hostStatus = ''; navigate('fleet-hosts'); }}
+            openManagement={management ? (id) => { managedVpc = id; navigate('network-settings'); } : undefined} />
+        {/key}
       {:else if page === 'overview'}
-        <ClusterOverview {api} {t} />
+        {#key JSON.stringify([overviewCluster, overviewRegion])}
+          <ClusterOverview {api} {t} cluster={overviewCluster} region={overviewRegion} />
+        {/key}
       {:else if page === 'jobs'}
         <header class="page-title">
           <div><h1>{t("Tasks")}</h1><p class="muted">{t("Track instance creation and deletion.")}</p></div>
-          <button type="button" class="secondary" onclick={refresh}>{t("Refresh")}</button>
+          <button type="button" class="secondary" onclick={() => refresh(true)} disabled={refreshing}>{t("Refresh")}</button>
         </header>
         <section class="panel">
-          <div class="panel-heading"><h2>{t("Recent tasks")}</h2><span class="muted">{t('Recent jobs: {count}', { count: jobs.length })}</span></div>
-          {@render instanceTable(jobs, false)}
+          <div class="list-toolbar">
+            <label>{t('Search tasks')}<input type="search" bind:value={taskSearch} /></label>
+            <label>{t('Status')}<select bind:value={taskStatus}>
+              <option value="">{t('All')}</option>
+              {#each taskStatuses as status (status)}<option value={status}>{t(status)}</option>{/each}
+            </select></label>
+            <small>{filteredTasks.length} / {jobs.length}</small>
+          </div>
+          {#if jobs.length && !filteredTasks.length}
+            <p class="empty muted">{t('No matching resources')}</p>
+          {:else}
+            <InstanceTable rows={filteredTasks} manage={false} {t} {adminSurface} {showDetails} {openSsh} {askDelete} {retry} {busy} {standalone} bind:instanceSearch bind:instanceStatus />
+          {/if}
         </section>
       {:else if page === 'nodes'}
-        <header class="page-title">
-          <div><h1>{t("Nodes")}</h1><p class="muted">{t("Set the total vCPU allocation for each worker.")}</p></div>
-          <button type="button" class="secondary" onclick={loadCapacity}>{t("Refresh")}</button>
-        </header>
-        <section class="node-list" aria-label={t("Registered nodes")}>
-          {#each capacities as worker (worker.name)}
-            <section class="panel">
-              <div class="panel-heading"><h2>{worker.name}</h2></div>
-              <form class="create-form node-form" onsubmit={(event) => saveCpuAllocation(event, worker)}>
-                {#if worker.capacity}
-                  <dl class="node-stats">
-                    <div><dt>{t("Logical CPUs")}</dt><dd>{worker.capacity.total_vcpus}</dd></div>
-                    <div><dt>{t("VM vCPU budget")}</dt><dd>{worker.capacity.allocatable_vcpus}</dd></div>
-                    <div><dt>{t("Assigned vCPUs")}</dt><dd>{worker.capacity.allocated_vcpus}</dd></div>
-                    <div><dt>{t("Available vCPUs")}</dt><dd>{worker.capacity.available_vcpus}</dd></div>
-                  </dl>
-                {:else}
-                  <p class="muted">{t("Capacity unavailable")}</p>
-                {/if}
-                <div class="inline-form">
-                  <label>{t("vCPU allocation (%)")}
-                    <input type="number" min="100" max="200" step="1" required disabled={nodeCpuUpdates[worker.name]?.saving}
-                      value={Object.hasOwn(nodeCpuDrafts, worker.name) ? nodeCpuDrafts[worker.name] ?? '' : worker.cpu_allocation_percent}
-                      oninput={(event) => {
-                        nodeCpuDrafts[worker.name] = event.currentTarget.value ? event.currentTarget.valueAsNumber : null;
-                        delete nodeCpuUpdates[worker.name];
-                      }} />
-                  </label>
-                  <button type="submit" class="primary"
-                    disabled={nodeCpuUpdates[worker.name]?.saving || !Number.isInteger(nodeCpuDrafts[worker.name]) || nodeCpuDrafts[worker.name] === worker.cpu_allocation_percent}>{t(nodeCpuUpdates[worker.name]?.saving ? 'Saving…' : 'Save')}</button>
-                </div>
-                {#if nodeCpuUpdates[worker.name]?.error}
-                  <p class="error" role="alert">{t(nodeCpuUpdates[worker.name].error)}</p>
-                {:else if nodeCpuUpdates[worker.name]?.message}
-                  <p class="notice" role="status">{t(nodeCpuUpdates[worker.name].message)}</p>
-                {/if}
-              </form>
-            </section>
-          {:else}<p class="muted">{t("Reading worker capacity…")}</p>{/each}
-        </section>
+        <CpuAllocation {t} {api} {ui} {management} bind:error />
       {:else if page === 'connectivity'}
         <ProjectConnectivity {api} {t} />
         {#if computing}<ProjectInternet {api} {t} />{/if}
+      {:else if page === 'balancer-traffic' && computing}
+        <BalancerTraffic {t} {api} {ui} pool={balancers.pool} loadBalancers={balancers.loadBalancers} balancerPrivateHostname={balancers.balancerPrivateHostname} balancerTraffic={balancers.balancerTraffic} bind:selectedPool={balancers.selectedPool} />
       {:else if page === 'load-balancers'}
-        {#if pool}
-          {@const privateHost = `lb-${balancerName(pool.hostname)}.private.${domainSettings.private_suffix}`}
-          <header class="page-title"><h1>{balancerName(pool.hostname)}</h1>
-            <button class="secondary" onclick={() => { selectedPool = ''; }}>{t('Back to load balancers')}</button>
-          </header>
-          <section class="panel">
-            <div class="panel-heading"><h2>{t('Load balancer configuration')}</h2><button class="secondary" onclick={refreshLoadBalancers}>{t('Refresh')}</button></div>
-              <div class="table-scroll"><table>
-                <thead><tr><th>{t('Endpoint')}</th><th>{t('Targets')}</th><th>{t('HTTP traffic · last minute')}</th><th>{t('Actions')}</th></tr></thead>
-                <tbody>
-
-
-                    <tr>
-                      <td>
-                        {#if domainSettings.private_load_balancers}
-                          <small>{t('Private HTTP')} <a href={`http://${privateHost}/`}>{privateHost}</a></small>
-                        {/if}
-                        {#if pool.public ?? true}<small>{t('Public HTTPS')} <a href={`https://${pool.hostname}/`}>{pool.hostname}</a></small>{/if}
-                      </td>
-                      <td>
-                        {#each pool.targets as target (target.vm)}
-                          {@const guest = balancerGuests.find((job) => job.result.id === target.vm)}
-                          <strong>{guest?.name ?? target.vm}</strong>
-                          <small>{guest?.private_ip ?? t('Waiting for DHCP')} · TCP {target.port}</small>
-                        {:else}<small>{t('No targets')}</small>{/each}
-                      </td>
-                      <td>
-                        {#each [[pool.public ?? true, pool.hostname, 'Public HTTPS'], [domainSettings.private_load_balancers, privateHost, 'Private HTTP']] as [enabled, endpoint, label] (label)}
-                          {#if enabled}
-                            {@const traffic = balancerTraffic?.endpoints?.[endpoint]}
-                            <small>{t(label)} · {traffic ? `${traffic.requests} ${t('Requests')} · ${traffic.errors_5xx} × 5xx` : '—'}</small>
-                            {#if traffic}
-                              <small>RX {formatBytes(traffic.received_bytes)} · TX {formatBytes(traffic.sent_bytes)}</small>
-                            {/if}
-                          {/if}
-                        {/each}
-                        {#if balancerTraffic?.truncated}<small>{t('Partial sample')}</small>{/if}
-                      </td>
-                      <td>
-                        <button class="secondary" type="button" disabled={busy} onclick={() => editBalancer(pool)}>{t('Edit')}</button>
-                        <button class="secondary danger-text" type="button" disabled={busy} onclick={() => deleteBalancer(pool.hostname)}>{t('Remove')}</button>
-                      </td>
-                    </tr>
-                </tbody>
-              </table></div>
-            {#if pool.id}<LoadBalancerHistory id={pool.id} {api} {t} />{/if}
-          </section>
-        {:else}
-        <header class="page-title">
-          <div><h1>{t('Load balancers')}</h1><p class="muted">{t('Distribute HTTPS traffic across multiple VMs.')}</p></div>
-          <button class="primary" type="button" onclick={() => editBalancer()} disabled={busy || (!domainSettings?.cloudflare_zone && !domainSettings?.private_load_balancers) || !loadBalancers}>{t('Create load balancer')}</button>
-        </header>
-        {#if !domainSettings?.cloudflare_zone && !domainSettings?.private_load_balancers}
-          <p class="muted">{t('Configure a load balancer domain in the infrastructure dashboard.')}</p>
-        {/if}
-        {#if (domainSettings?.cloudflare_zone || domainSettings?.private_load_balancers) && loadBalancers}
-          <section class="panel">
-            <div class="panel-heading">
-              <h2>{t('Configured load balancers')}</h2>
-              <button class="secondary" type="button" onclick={refreshLoadBalancers}>{t('Refresh status')}</button>
-            </div>
-            <div class="table-scroll">
-              <table>
-                <thead><tr>
-                  <th>{t('Load balancer name')}</th><th>{t('Endpoint')}</th>
-                  <th>{t('Targets')} · DHCP</th><th>{t('Actions')}</th>
-                </tr></thead>
-                <tbody>
-                  {#each loadBalancers as item (item.hostname)}
-                    {@const count = item.targets.filter(target => balancerGuests.some(job => job.result.id === target.vm && job.private_ip)).length}
-                    <tr>
-                      <td><button class="text-button" onclick={() => { selectedPool = item.hostname; }}>{balancerName(item.hostname)}</button></td>
-                      <td>
-                        {#if item.public ?? true}<small>{t('Public HTTPS')} · {item.hostname}</small>{/if}
-                        {#if domainSettings.private_load_balancers}<small>{t('Private HTTP')} · lb-{balancerName(item.hostname)}.private.{domainSettings.private_suffix}</small>{/if}
-                      </td>
-                      <td><span class="pill status-pill" class:green={count > 0 && count === item.targets.length}>{count} / {item.targets.length}</span></td>
-                      <td><div class="action-list">
-                        <button class="secondary" disabled={busy} onclick={() => editBalancer(item)}>{t('Edit')}</button>
-                        <button class="secondary danger-text" disabled={busy} onclick={() => deleteBalancer(item.hostname)}>{t('Remove')}</button>
-                      </div></td>
-                    </tr>
-                  {:else}
-                    <tr><td colspan="4" class="empty muted">{t('No load balancers yet.')}</td></tr>
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        {/if}
-        {/if}
-      {:else if page === 'balancer-form' && balancer}
-        <header class="page-title">
-          <h1>{t(balancer.editing ? 'Edit load balancer' : 'Create load balancer')}</h1>
-          <button type="button" class="secondary" onclick={closeBalancerForm} disabled={busy}>{t('Back to load balancers')}</button>
-        </header>
-          <section class="panel">
-            <div class="panel-heading"><h2>{t('Load balancer configuration')}</h2></div>
-            <form class="create-form balancer-form" onsubmit={saveBalancer}>
-              {#if balancer.editing}
-                <p>{t('Load balancer name')} <strong>{balancer.name}</strong></p>
-                {#if domainSettings.private_load_balancers}
-                  <p>{t('Private HTTP')} <strong>lb-{balancer.name}.private.{domainSettings.private_suffix}</strong></p>
-                {/if}
-              {:else}
-                <p class="muted">{t('VMOtter assigns an address when you create the load balancer.')}</p>
-              {/if}
-              {#if domainSettings.cloudflare_zone}
-                {#if domainSettings.private_load_balancers}
-                  <label class="checkbox-label"><input type="checkbox" bind:checked={balancer.public} disabled={busy} /> {t('Enable public HTTPS')}</label>
-                {/if}
-                {#if balancer.editing && balancer.public}<p>{t('Public HTTPS')} <strong>lb-{balancer.name}.{domainSettings.cloudflare_zone}</strong></p>{/if}
-              {/if}
-              <div class="balancer-targets">
-                {#each balancer.targets as target (target.key)}
-                  <div class="balancer-target">
-                    <label>{t('Target VM')}
-                      <select bind:value={target.vm} required disabled={busy}>
-                        <option value="" disabled>{t('Select a VM')}</option>
-                        {#each balancerGuests as job (job.id)}
-                          <option value={job.result.id} disabled={balancer.targets.some((other) => other.key !== target.key && other.vm === job.result.id)}>
-                            {job.name} · {job.host}
-                          </option>
-                        {/each}
-                      </select>
-                    </label>
-                    <label>{t('VM HTTP port')}<input type="number" bind:value={target.port} min="1" max="65535" required disabled={busy} /></label>
-                    <button class="secondary" type="button" disabled={busy || balancer.targets.length === 1} onclick={() => {
-                      balancer.targets = balancer.targets.filter((other) => other.key !== target.key);
-                    }}>{t('Remove')}</button>
-                  </div>
-                {/each}
-              </div>
-              <div class="inline-form">
-                <button class="secondary" type="button" onclick={addBalancerTarget} disabled={busy || balancer.targets.length >= Math.min(16, balancerGuests.length)}>{t('Add target')}</button>
-                <button class="secondary" type="button" onclick={closeBalancerForm} disabled={busy}>{t('Cancel')}</button>
-                <button class="primary" type="submit" disabled={busy || !balancerGuests.length}>{t(balancer.editing ? 'Save' : 'Create load balancer')}</button>
-              </div>
-            </form>
-          </section>
+        <LoadBalancers {t} {api} {ui} pool={balancers.pool} loadBalancers={balancers.loadBalancers} balancerPrivateHostname={balancers.balancerPrivateHostname} balancerTraffic={balancers.balancerTraffic} {busy} {domainSettings} editBalancer={balancers.editBalancer} deleteBalancer={balancers.deleteBalancer} refreshLoadBalancers={balancers.refreshLoadBalancers} {balancerGuests} bind:selectedPool={balancers.selectedPool} />
+      {:else if page === 'balancer-form' && balancers.balancer}
+        <BalancerForm {t} {busy} {domainSettings} closeBalancerForm={balancers.closeBalancerForm} saveBalancer={balancers.saveBalancer} addBalancerTarget={balancers.addBalancerTarget} {balancerGuests} {maxBalancerTargets} bind:balancer={balancers.balancer} />
       {:else if page === 'domains'}
         <header class="page-title"><div><h1>{t("Domains")}</h1><p class="muted">{t("Default names for new instances.")}</p></div></header>
         <section class="panel">
@@ -1198,23 +802,18 @@
             <button class="primary" type="submit" disabled={busy || region === domainSettings?.default_dns_region}>{t('Save region')}</button>
           </form>
         </section>
-        <GuestNetwork {api} {t} />
         <CloudflareDns {api} {t} defaultRegion={domainSettings?.default_dns_region} changed={async () => { domainSettings = await api('/api/settings/domains'); }} />
+      {:else if page === 'network-settings' && management}
+        <header class="page-title"><h1>{t('Network settings')}</h1></header>
+        {#if !managedVpc}<GuestNetwork {api} {t} />{/if}
+        {#key managedVpc}<InternalNetwork {api} {t} initialVpc={managedVpc} />{/key}
+      {:else if page === 'port-verification' && management}
+        <header class="page-title"><h1>{t('Port verification')}</h1></header>
+        <NetworkEvidence {api} {t} manage />
       {:else if page === 'ssh-keys'}
-        <SshAccess {api} {t} {instances} />
+        <SshAccess {api} {t} instances={networkTargets} bind:id={sshAccessInstanceId} />
       {:else if page === 'account'}
-        <header class="page-title"><div><h1>{t("Account")}</h1><p class="muted">{t("Administrator account")}</p></div></header>
-        <section class="panel account-panel">
-          <div class="panel-heading"><h2>{t("Change password")}</h2></div>
-          <form class="create-form account-form" onsubmit={changePassword}>
-            <label>{t("Username")}<input name="username" value="admin" autocomplete="username" readonly /></label>
-            <label>{t("Current password")}<input type="password" bind:value={currentPassword} autocomplete="current-password" maxlength="512" required /></label>
-            <label>{t("New password")}<input type="password" bind:value={newPassword} autocomplete="new-password" minlength="12" maxlength="512" required /></label>
-            <label>{t("Confirm new password")}<input type="password" bind:value={confirmPassword} autocomplete="new-password" minlength="12" maxlength="512" required /></label>
-            <small>{t("Use at least 12 characters. Saving signs you out of all browser sessions.")}</small>
-            <button class="primary" type="submit" disabled={busy}>{t("Change password")}</button>
-          </form>
-        </section>
+        <Account {t} {changePassword} {passwordMax} {passwordMin} {busy} bind:currentPassword bind:newPassword bind:confirmPassword />
       {:else}
         <header class="page-title">
           <div><h1>{t("Access rules")}</h1><p class="muted">{t("Connect to VMs through a web hostname or a public TCP endpoint.")}</p></div>
@@ -1256,9 +855,7 @@
           </section>
         {/if}
       {/if}
-      </main>
-    </div>
-  </div>
+  </Workspace>
 {/if}
 
 {#if connected && sshInstance && SshTerminal}

@@ -14,3 +14,15 @@ export function formatBytes(bytes) {
 export function formatMetricNumber(value) {
   return formatter.format(value);
 }
+
+export function formatNullableNumber(value) {
+  return value == null ? '—' : value.toLocaleString();
+}
+
+export function formatByteRate(value) {
+  return value == null ? '—' : formatBytes(value) + '/s';
+}
+
+export function formatMebibytes(value) {
+  return formatBytes(value == null ? null : value * 1048576);
+}

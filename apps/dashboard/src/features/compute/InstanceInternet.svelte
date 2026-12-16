@@ -1,8 +1,8 @@
 <script>
   let { instance, api, t } = $props();
-  let result = $state('unverified');
+  let lastCheck = $state(null);
+  let check = $derived(lastCheck?.address === instance.private_ip ? lastCheck : null);
   let busy = $state(false);
-  let checkedAt = $state(null);
 
   const labels = {
     unverified: 'Internet connection unverified',
@@ -12,15 +12,13 @@
   };
 
   async function checkInternet() {
+    const address = instance.private_ip;
     busy = true;
-    checkedAt = null;
-    result = 'unverified';
     try {
-      const check = await api(`/api/instances/${instance.id}/internet-check`, { method: 'POST' });
-      result = check.status;
-      checkedAt = new Date();
+      const result = await api(`/api/instances/${instance.id}/internet-check`, { method: 'POST' });
+      lastCheck = { address, status: result.status, time: new Date() };
     } catch {
-      result = 'unverified';
+      lastCheck = { address, status: 'unverified', time: null };
     } finally {
       busy = false;
     }
@@ -31,8 +29,8 @@
   <div>
     <strong>{t('Internet connection')}</strong>
     <p aria-live="polite">
-      {t(instance.internal_only ? 'Internal only' : instance.can_edit_dns && !instance.private_ip ? 'Waiting for DHCP' : (labels[result] ?? labels.unverified))}
-      {#if checkedAt}<time datetime={checkedAt.toISOString()}>{checkedAt.toLocaleTimeString()}</time>{/if}
+      {t(instance.internal_only ? 'Internal only' : instance.can_edit_dns && !instance.private_ip ? 'Waiting for DHCP' : (labels[check?.status] ?? labels.unverified))}
+      {#if check?.time}<time datetime={check.time.toISOString()}>{check.time.toLocaleTimeString()}</time>{/if}
     </p>
   </div>
   {#if instance.managed_ssh && !instance.internal_only}
