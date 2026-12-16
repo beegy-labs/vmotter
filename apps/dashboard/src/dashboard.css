@@ -18,7 +18,7 @@ h2 { font-size: 1.13rem; letter-spacing: -.025em; }
 small { color: #586e63; font-size: .77rem; font-weight: 450; }
 .muted { color: var(--muted); font-size: .88rem; }
 .brand { display: flex; align-items: center; gap: .7rem; font-size: 1.35rem; font-weight: 760; letter-spacing: -.045em; }
-.brand-mark { display: grid; place-items: center; width: 2.15rem; height: 2.15rem; border-radius: .55rem; background: #cceab2; color: #173a2c; font-family: ui-monospace, monospace; }
+.brand-mark { display: block; flex-shrink: 0; width: 2.15rem; height: 2.15rem; border-radius: .55rem; background: #cceab2; }
 .auth-shell { display: grid; grid-template-columns: 1fr 1fr; min-height: 100svh; }
 .auth-art { display: grid; position: relative; grid-template-rows: auto 1fr; min-height: 32rem; overflow: hidden; padding: clamp(1.4rem, 4vw, 3.5rem); background: radial-gradient(ellipse at 50% 55%, #28594a, #122c24 65%); color: #ecf6ea; }
 .auth-art::after { position: absolute; inset: 18% 12% 15%; border: 1px solid #c7e7b32b; border-radius: 50%; content: ''; pointer-events: none; }

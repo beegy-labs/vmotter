@@ -30,7 +30,7 @@
 <div class="workspace-layout">
   <a class="admin-skip" href="#workspace-content">{t('Skip to content')}</a>
   <nav class="rail" aria-label={t('Workspace')}>
-    <span class="brand-mark" aria-hidden="true">V</span>
+    <img class="brand-mark" src="/vmotter-mark.png" alt="VMOtter" />
     {#each Object.keys(menus) as item}
       <button type="button" aria-pressed={item === mode} onclick={() => switchMode(item)}>
         <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
@@ -84,7 +84,7 @@
   }
   .rail,.destinations { position:sticky; top:0; display:flex; flex-direction:column; height:100dvh; overflow-y:auto; border-right:1px solid var(--line); }
   .rail { background:#edf1f3; align-items:center; padding:1rem .3rem; gap:.6rem; }
-  .brand-mark { color:#c8f1d6; background:#153e38; margin-bottom:1rem; }
+  .brand-mark { margin-bottom:1rem; }
   nav button { border:0; background:transparent; white-space:normal; overflow-wrap:anywhere; font-weight:550; }
   nav button:hover { background:#e9eff1; }
   nav button:focus-visible { outline-offset:-2px; }
