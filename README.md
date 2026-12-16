@@ -1,8 +1,11 @@
 # VMOtter
 
-**English** · [한국어](README.ko.md)
+**English** · [한국어](README.ko.md) · [Project homepage](https://vmotter.com/)
 
 **Build a small private cloud on the KVM hosts you already have.**
+
+> **In development**
+> VMOtter is a project for simple management of virtual machines and servers at homelab scale.
 
 VMOtter provisions Ubuntu VMs on KVM and gives you a web console for
 instances and a separate Admin workspace for infrastructure. Start with
