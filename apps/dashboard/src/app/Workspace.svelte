@@ -30,7 +30,7 @@
 <div class="workspace-layout">
   <a class="admin-skip" href="#workspace-content">{t('Skip to content')}</a>
   <nav class="rail" aria-label={t('Workspace')}>
-    <img class="brand-mark" src="/vmotter-mark.png" alt="VMOtter" />
+    <img class="brand-mark" src="/vmotter-mark.png?v=2" alt="VMOtter" />
     {#each Object.keys(menus) as item}
       <button type="button" aria-pressed={item === mode} onclick={() => switchMode(item)}>
         <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">

@@ -615,7 +615,7 @@
 
 
 {#snippet brand()}
-  <div class="brand"><img class="brand-mark" src="/vmotter-mark.png" alt="" />VMOtter</div>
+  <div class="brand"><img class="brand-mark" src="/vmotter-mark.png?v=2" alt="" />VMOtter</div>
 {/snippet}
 
 {#snippet languagePicker()}
