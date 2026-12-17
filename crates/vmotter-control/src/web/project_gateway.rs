@@ -186,6 +186,14 @@ fn accepted_routes<'a>(
 struct Candidate {
     until: u64,
     managed: Option<(Uuid, Uuid)>,
+    replacement: bool,
+}
+
+struct GatewayInventory {
+    nodes: Value,
+    jobs: Vec<Job>,
+    managed: HashMap<Uuid, edge::ManagedLease>,
+    replacement: Option<Uuid>,
 }
 
 #[derive(Clone, Copy)]
@@ -211,16 +219,14 @@ impl<'a> TargetScope<'a> {
 }
 
 fn targets(
-    nodes: &Value,
-    jobs: &[Job],
+    inventory: &GatewayInventory,
     leases: &HashMap<Uuid, ActiveLease>,
-    managed: &HashMap<Uuid, edge::ManagedLease>,
     pool: &str,
     port: u16,
     scope: TargetScope<'_>,
 ) -> BTreeMap<SocketAddrV4, Candidate> {
     let mut addresses = BTreeMap::new();
-    for job in jobs {
+    for job in &inventory.jobs {
         let Some(group) = job.worker_group_id.as_deref() else {
             continue;
         };
@@ -235,7 +241,7 @@ fn targets(
             continue;
         };
         let vm_label = vm.to_string();
-        let lease = managed.get(&vm);
+        let lease = inventory.managed.get(&vm);
         if !scope.allows(lease) {
             continue;
         }
@@ -246,7 +252,7 @@ fn targets(
             vpc: lease.vpc,
             subnet: lease.subnet,
         });
-        let live = items(&nodes["items"]).any(|node| {
+        let live = items(&inventory.nodes["items"]).any(|node| {
             let labels = &node["metadata"]["labels"];
             node["metadata"]["name"] == job.name
                 && node["metadata"]["uid"] == uid
@@ -282,6 +288,7 @@ fn targets(
                 Candidate {
                     until: lease.expires_at,
                     managed: Some((lease.vpc, lease.subnet)),
+                    replacement: inventory.replacement == Some(job.id),
                 },
             );
         } else if job.network_port_id.is_none()
@@ -292,6 +299,7 @@ fn targets(
                 Candidate {
                     until: lease.expires_at,
                     managed: None,
+                    replacement: inventory.replacement == Some(job.id),
                 },
             );
         }
@@ -310,6 +318,19 @@ fn targets(
         addresses.retain(|_, candidate| candidate.managed.is_none());
     }
     addresses
+}
+
+fn limited_targets(
+    candidates: BTreeMap<SocketAddrV4, Candidate>,
+    now: u64,
+) -> Vec<(SocketAddrV4, Candidate)> {
+    let mut eligible: Vec<_> = candidates
+        .into_iter()
+        .filter(|(_, candidate)| candidate.until > now)
+        .collect();
+    eligible.sort_by_key(|(_, candidate)| !candidate.replacement);
+    eligible.truncate(vmotter_edge::MAX_BALANCER_TARGETS);
+    eligible
 }
 
 async fn gateway_entry_point(
@@ -434,17 +455,26 @@ pub(super) async fn routes(
         } else {
             HashMap::new()
         };
-        Ok((worker_group::provisioned()?, managed))
+        Ok((
+            worker_group::provisioned()?,
+            managed,
+            worker_rollout::active_gateway_replacement()?,
+        ))
     });
     let (nodes, inventory) = tokio::join!(
         config.get(kubectl, &["nodes", "-l", "vmotter.io/worker"]),
         inventory
     );
     let nodes = nodes?;
-    let (jobs, managed) = inventory??;
+    let (jobs, managed, replacement) = inventory??;
     let managed = verified_managed_leases(app, managed).await;
     let mut pending = tokio::task::JoinSet::new();
-    let observed = Arc::new((nodes, jobs, managed));
+    let observed = Arc::new(GatewayInventory {
+        nodes,
+        jobs,
+        managed,
+        replacement,
+    });
     let mut scopes = Vec::new();
     if !config.hostnames.is_empty() {
         scopes.push(None);
@@ -477,11 +507,9 @@ pub(super) async fn routes(
     Ok((routes, approvals))
 }
 
-type GatewayInventory = (Value, Vec<Job>, HashMap<Uuid, edge::ManagedLease>);
-
 async fn observed_scope(
     app: &App,
-    (nodes, jobs, managed): &GatewayInventory,
+    inventory: &GatewayInventory,
     leases: &HashMap<Uuid, ActiveLease>,
     vpc: Option<Uuid>,
     observed_at: u64,
@@ -546,19 +574,10 @@ async fn observed_scope(
     let boundary = observed_at / 5 * 5;
     let from = boundary.saturating_sub(5);
     let now = crate::clock::epoch_seconds()?;
-    let candidates: Vec<_> = targets(
-        nodes,
-        jobs,
-        leases,
-        managed,
-        &cluster.node_pool,
-        port,
-        scope,
-    )
-    .into_iter()
-    .filter(|(_, candidate)| candidate.until > now)
-    .take(vmotter_edge::MAX_BALANCER_TARGETS)
-    .collect();
+    let candidates = limited_targets(
+        targets(inventory, leases, &cluster.node_pool, port, scope),
+        now,
+    );
     let until = candidates
         .iter()
         .map(|(_, candidate)| candidate.until)
@@ -838,6 +857,7 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
             edge::observed_vks_leases(&app_config.edge_dhcp_subnets)?,
             linked,
             confirmation,
+            worker_rollout::active_gateway_replacement()?,
         ))
     });
     let (descriptions, backends, inventory) = tokio::join!(descriptions, backends, inventory);
@@ -847,27 +867,32 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
             "Gateway status is temporarily unavailable.",
         )
     })?;
-    let (policy, leases, jobs, managed, linked, confirmation) =
+    let (policy, leases, jobs, managed, linked, confirmation, replacement) =
         inventory.map_err(internal)?.map_err(internal)?;
     let managed = verified_managed_leases(&app, managed).await;
     let port = node_port(DEFAULT_BINDING, &gateway, &service);
     let observed_at = crate::clock::epoch_seconds().map_err(internal)?;
+    let inventory = GatewayInventory {
+        nodes,
+        jobs,
+        managed,
+        replacement,
+    };
     let sockets: Vec<_> = port
         .map(|port| {
-            targets(
-                &nodes,
-                &jobs,
-                &leases,
-                &managed,
-                &cluster.node_pool,
-                port,
-                TargetScope::Shared(&config.vpcs),
+            limited_targets(
+                targets(
+                    &inventory,
+                    &leases,
+                    &cluster.node_pool,
+                    port,
+                    TargetScope::Shared(&config.vpcs),
+                ),
+                observed_at,
             )
         })
         .unwrap_or_default()
         .into_iter()
-        .filter(|(_, candidate)| candidate.until > observed_at)
-        .take(vmotter_edge::MAX_BALANCER_TARGETS)
         .map(|(socket, _)| socket)
         .collect();
     let hosts = config
@@ -924,6 +949,31 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn active_replacement_keeps_one_slot_even_at_edge_target_capacity() {
+        let replacement = SocketAddrV4::new("172.30.1.30".parse().unwrap(), 30333);
+        let mut candidates: BTreeMap<_, _> = (2..=30)
+            .map(|last| {
+                (
+                    SocketAddrV4::new(std::net::Ipv4Addr::new(172, 30, 1, last), 30333),
+                    Candidate {
+                        until: 120,
+                        managed: None,
+                        replacement: last == 30,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            limited_targets(candidates.clone(), 110).first().unwrap().0,
+            replacement
+        );
+        candidates.get_mut(&replacement).unwrap().until = 110;
+        let eligible = limited_targets(candidates, 110);
+        assert_eq!(eligible.len(), vmotter_edge::MAX_BALANCER_TARGETS);
+        assert!(!eligible.iter().any(|(address, _)| *address == replacement));
+    }
 
     #[test]
     fn scoped_route_targets_cannot_fall_back_to_the_shared_network() {

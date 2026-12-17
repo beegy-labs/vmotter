@@ -45,11 +45,19 @@ async fn delete_on_worker(app: &App, job: &Job) -> Result<()> {
             task::spawn_blocking(move || worker_rollout::replacement_for_removal(id)).await??;
         super::reconcile::check_replacement(app, cluster, &replacement).await?;
         let old_vm = instance_uuid(job).context("missing previous worker VM UUID")?;
+        if job.network_port_id.is_some() {
+            let id = job.id;
+            task::spawn_blocking(move || jobs::verify_ready_deletion(id)).await??;
+        }
         cluster.drain(&job.name, old_vm, uid).await?;
         let vm = super::reconcile::check_replacement(app, cluster, &replacement).await?;
         if !verified.is_empty() {
             probe_load_balancer_replacement(app, replacement.id, vm, &verified).await?;
         }
+    }
+    if job.worker_release_id.is_some() && job.network_port_id.is_some() {
+        let id = job.id;
+        task::spawn_blocking(move || jobs::verify_ready_deletion(id)).await??;
     }
     let worker = config
         .workers

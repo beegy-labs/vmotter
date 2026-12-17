@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::SocketAddrV4,
+    net::{Ipv4Addr, SocketAddrV4},
 };
 use uuid::Uuid;
 use vmotter_edge::{GatewayDrain, HttpLoadBalancer};
@@ -127,7 +127,7 @@ pub(crate) fn acknowledge(
     Ok(())
 }
 
-pub(crate) fn current(db: &mut postgres::Client, generation: i64) -> Result<Option<Confirmation>> {
+pub(crate) fn current(db: &mut impl postgres::GenericClient, generation: i64) -> Result<Option<Confirmation>> {
     db.query_opt(
         "SELECT routes, complete_until FROM vmotter.gateway_applied WHERE id AND generation = $1",
         &[&generation],
@@ -142,6 +142,30 @@ pub(crate) fn current(db: &mut postgres::Client, generation: i64) -> Result<Opti
 }
 
 impl Confirmation {
+    pub(crate) fn replacement_hosts(
+        &self,
+        previous: Ipv4Addr,
+        replacement: Ipv4Addr,
+        dedicated_host: Option<&str>,
+        now: u64,
+    ) -> Result<Vec<String>> {
+        anyhow::ensure!(now < self.complete_until, "Waiting for a fresh Edge Gateway report");
+        let mut hosts = Vec::new();
+        for (name, route) in &self.hosts {
+            if dedicated_host != Some(name)
+                && !route.targets.iter().any(|target| *target.ip() == previous)
+            {
+                continue;
+            }
+            anyhow::ensure!(
+                now < route.until && route.targets.iter().any(|target| *target.ip() == replacement),
+                "Waiting for Edge to route {name} to the replacement worker"
+            );
+            hosts.push(name.clone());
+        }
+        Ok(hosts)
+    }
+
     pub(crate) fn ready_hosts(&self, now: u64) -> BTreeSet<String> {
         if now >= self.complete_until {
             return BTreeSet::new();

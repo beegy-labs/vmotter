@@ -98,7 +98,11 @@ pub(super) async fn reconcile_worker_cluster(
                     ))?;
                 }
                 runtime.block_on(retirement_cluster.ensure_no_local_volumes(&old.name, uid))?;
-                worker_rollout::queue_retirement(&mut db, &old, vm, new_vm, &planned)?;
+                let gateways = retirement_app.config.project_gateway.as_ref()
+                    .map(|gateway| &gateway.vpcs);
+                worker_rollout::queue_retirement(
+                    &mut db, &old, vm, new_vm, &planned, gateways.unwrap_or(&BTreeMap::new()),
+                )?;
                 Ok(false)
             })();
             match result {

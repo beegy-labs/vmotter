@@ -273,14 +273,61 @@ pub(crate) fn pending_retirement(db: &mut postgres::Client) -> Result<Option<(jo
         }))
 }
 
+pub(crate) fn active_gateway_replacement() -> Result<Option<Uuid>> {
+    Ok(crate::storage::connect()?.query_opt(
+        "SELECT step.new_job FROM vmotter.worker_replacements step
+         JOIN vmotter.worker_rollouts run ON run.id=step.rollout_id
+         WHERE NOT run.completed AND NOT step.node_removed",
+        &[],
+    )?.map(|row| row.get(0)))
+}
+
 pub(crate) fn queue_retirement(
     db: &mut postgres::Client,
     job: &jobs::Job,
     old: Uuid,
     new: Uuid,
     verified: &[crate::edge::LoadBalancerHandoff],
+    dedicated_gateways: &std::collections::BTreeMap<Uuid, String>,
 ) -> Result<()> {
     let mut tx = db.transaction()?;
+    if let Some(previous_port) = job.network_port_id {
+        let addresses = tx.query_one(
+            "SELECT host(previous.address),host(replacement.address),s.vpc_id
+             FROM vmotter.worker_replacements step
+             JOIN vmotter.jobs new ON new.id=step.new_job
+             JOIN vmotter.network_ports previous ON previous.id=$2
+             JOIN vmotter.network_ports replacement ON replacement.id=new.network_port_id
+                AND replacement.subnet_id=previous.subnet_id
+             JOIN vmotter.subnets s ON s.id=previous.subnet_id
+             JOIN vmotter.vpcs v ON v.id=s.vpc_id AND v.project_id=new.project_id
+             WHERE step.old_job=$1 AND NOT step.node_removed
+                AND new.result->>'id'=$3 AND new.worker_node_ready AND new.project_id=$4
+                AND new.worker_group_id IS NOT DISTINCT FROM $5::text
+                AND new.status='succeeded' AND new.deletion_state IS NULL
+                AND previous.withdrawn_at IS NULL AND previous.released_at IS NULL
+                AND replacement.withdrawn_at IS NULL AND replacement.released_at IS NULL",
+            &[&job.id, &previous_port, &new.to_string(), &job.project_id, &job.worker_group_id],
+        ).context("The replacement has no current reservation in the previous worker's subnet")?;
+        let generation: i64 = tx.query_one(
+            "SELECT generation FROM vmotter.edge_policy
+             WHERE id AND status->>'applied'='true' FOR UPDATE", &[],
+        ).context("Waiting for Edge to apply the current Gateway policy")?.get(0);
+        let snapshot = crate::gateway_publication::current(&mut tx, generation)?
+            .context("Waiting for Edge to acknowledge the current Gateway policy")?;
+        let dedicated_host = dedicated_gateways.get(&addresses.get(2)).map(String::as_str);
+        let required = snapshot.replacement_hosts(
+            addresses.get::<_, String>(0).parse()?,
+            addresses.get::<_, String>(1).parse()?,
+            dedicated_host,
+            crate::clock::epoch_seconds()?,
+        )?;
+        tx.execute(
+            "UPDATE vmotter.worker_replacements SET verified_gateway_hosts=$2
+             WHERE old_job=$1 AND NOT node_removed",
+            &[&job.id, &required],
+        )?;
+    }
     crate::edge::apply_handoffs(&mut tx, old, new, verified)?;
     // Preserve the verified routes if retirement is retried after the handoff.
     if !verified.is_empty() {

@@ -521,6 +521,27 @@ pub(crate) fn request_deletion(id: Uuid, project: &str) -> Result<bool> {
     Ok(true)
 }
 
+#[derive(Debug)]
+struct DeletionDeferred;
+
+impl std::fmt::Display for DeletionDeferred {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Waiting for current Edge Gateway retirement evidence")
+    }
+}
+
+impl std::error::Error for DeletionDeferred {}
+
+pub(crate) fn verify_ready_deletion(id: Uuid) -> Result<()> {
+    let ready: bool = connect()?.query_one(
+        "SELECT EXISTS (SELECT 1 FROM vmotter.ready_deletions WHERE id=$1)", &[&id],
+    )?.get(0);
+    if !ready {
+        return Err(DeletionDeferred.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn dispatch_deletion(
     claim: JobClaim,
     execute: impl FnOnce(&Job) -> Result<()>,
@@ -543,6 +564,7 @@ pub(crate) fn dispatch_deletion(
     };
     let (state, error) = match execute(&Job::from(row)) {
         Ok(()) => ("deleted", None),
+        Err(error) if error.is::<DeletionDeferred>() => ("queued", None),
         Err(error) => {
             eprintln!("VMOtter deletion {id}: {error:#}");
             (

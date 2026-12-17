@@ -559,8 +559,17 @@ mod tests {
             "INSERT INTO vmotter.worker_group (id, release_id, desired_count) VALUES ('fixture','fixture',1)",
             &[],
         )?;
-        let replacement = jobs::queue_create(Uuid::new_v4(), "node", "replacement", "ubuntu")?;
-        db.execute("UPDATE vmotter.jobs SET status='succeeded' WHERE id=$1", &[&replacement.id])?;
+        db.execute("UPDATE vmotter.subnets SET prefix='172.30.2.0/29' WHERE id=$1", &[&subnet])?;
+        let replacement_request = Uuid::new_v4();
+        let replacement = jobs::queue_create(replacement_request, "node", "replacement", "ubuntu")?;
+        let mut tx = db.transaction()?;
+        let replacement = attach_port(&mut tx, &replacement, subnet, replacement_request, "node", &[])
+            .map_err(|(_, message)| anyhow::anyhow!(message))?;
+        tx.execute(
+            "UPDATE vmotter.jobs SET status='succeeded', worker_node_ready=true, result=$2 WHERE id=$1",
+            &[&replacement.id, &serde_json::json!({"id":replacement_vm})],
+        )?;
+        tx.commit()?;
         let rollout = Uuid::new_v4();
         db.execute(
             "INSERT INTO vmotter.worker_rollouts (id,target_release,releases,group_id)
@@ -578,19 +587,8 @@ mod tests {
             &[&original_job, &serde_json::json!({"id":old_vm})],
         )?;
         let old_job = jobs::get(original_job)?.context("missing old worker")?;
-        worker_rollout::queue_retirement(&mut db, &old_job, old_vm, replacement_vm, &[])?;
-        let (generation, _) = crate::edge::policy()?;
-        assert_eq!(generation, previous_generation + 1);
-        assert!(crate::gateway_publication::drains(previous_generation)?.is_empty());
-        let drains = crate::gateway_publication::drains(generation)?;
-        assert_eq!(drains, vec![vmotter_edge::GatewayDrain {
-            port,
-            subnet,
-            address: "172.30.2.2".parse()?,
-        }]);
-
         let now = crate::clock::epoch_seconds()?;
-        let offer = |generation, target: &str, draining_ports: &[Uuid]| {
+        let offer = |generation, targets: &[&str], draining_ports: &[Uuid]| {
             crate::gateway_publication::offer(
                 generation,
                 now,
@@ -598,7 +596,7 @@ mod tests {
                     validity: Some(vmotter_edge::RouteValidity { from: now, until: now + 60 }),
                     resource_id: None,
                     hostname: "app.example.test".into(),
-                    targets: vec![target.parse().unwrap()],
+                    targets: targets.iter().map(|target| target.parse().unwrap()).collect(),
                     public: true,
                     private_hostname: None,
                 }],
@@ -616,20 +614,43 @@ mod tests {
             }))?;
             crate::edge::report(status, false, None, &subnets)
         };
-        let previous_offer = offer(previous_generation, "172.30.3.2:30080", &[port])?;
+        let vpc: Uuid = db.query_one("SELECT vpc_id FROM vmotter.subnets WHERE id=$1", &[&subnet])?.get(0);
+        let dedicated = BTreeMap::from([(vpc, "app.example.test".to_owned())]);
+        let pre_rollout = offer(previous_generation, &["172.30.2.2:30080"], &[])?;
+        assert!(report_gateway(previous_generation, Some(pre_rollout), true, &[])?);
+        assert!(worker_rollout::queue_retirement(&mut db, &old_job, old_vm, replacement_vm, &[], &dedicated).is_err());
+        assert!(jobs::get(original_job)?.unwrap().deletion_state.is_none());
+        let with_replacement = offer(previous_generation, &["172.30.2.2:30080", "172.30.2.3:30080"], &[])?;
+        assert!(report_gateway(previous_generation, Some(with_replacement), true, &[])?);
+        worker_rollout::queue_retirement(&mut db, &old_job, old_vm, replacement_vm, &[], &dedicated)?;
+        let (generation, _) = crate::edge::policy()?;
+        assert_eq!(generation, previous_generation + 1);
+        assert!(crate::gateway_publication::drains(previous_generation)?.is_empty());
+        let drains = crate::gateway_publication::drains(generation)?;
+        assert_eq!(drains, vec![vmotter_edge::GatewayDrain {
+            port,
+            subnet,
+            address: "172.30.2.2".parse()?,
+        }]);
+
+
+        let previous_offer = offer(previous_generation, &["172.30.2.3:30080"], &[port])?;
         assert!(!report_gateway(previous_generation, Some(previous_offer), true, &[port])?);
         assert!(report_gateway(generation, None, true, &[port])?);
         assert!(jobs::claim_next()?.is_none(), "generic Edge report allowed deletion");
-        let incorrect = offer(generation, "172.30.2.2:30081", &[port])?;
+        let incorrect = offer(generation, &["172.30.2.2:30081", "172.30.2.3:30080"], &[port])?;
         assert!(report_gateway(generation, Some(incorrect), true, &[port])?);
         assert!(jobs::claim_next()?.is_none(), "an old IP on a different port allowed deletion");
-        let unoffered = offer(generation, "172.30.3.2:30080", &[])?;
+        let unoffered = offer(generation, &["172.30.2.3:30080"], &[])?;
         assert!(report_gateway(generation, Some(unoffered), true, &[port])?);
         assert!(jobs::claim_next()?.is_none(), "an unoffered drain allowed deletion");
-        let open_socket = offer(generation, "172.30.3.2:30080", &[port])?;
+        let open_socket = offer(generation, &["172.30.2.3:30080"], &[port])?;
         assert!(report_gateway(generation, Some(open_socket), true, &[])?);
         assert!(jobs::claim_next()?.is_none(), "a live socket allowed deletion");
-        let correct = offer(generation, "172.30.3.2:30080", &[port])?;
+        let unrelated = offer(generation, &["172.30.3.2:30080"], &[port])?;
+        assert!(report_gateway(generation, Some(unrelated), true, &[port])?);
+        assert!(jobs::claim_next()?.is_none(), "an unrelated backend allowed worker deletion");
+        let correct = offer(generation, &["172.30.2.3:30080"], &[port])?;
         assert!(report_gateway(generation, Some(correct), true, &[port])?);
         let claim = jobs::claim_next()?.context("confirmed Gateway retirement did not unlock deletion")?;
         db.execute("UPDATE vmotter.gateway_applied SET complete_until=0", &[])?;
@@ -647,9 +668,18 @@ mod tests {
         assert_eq!(current_job.deletion_state.as_deref(), Some("queued"));
         assert_eq!(crate::edge::policy()?.0, generation);
         assert!(jobs::claim_next()?.is_none(), "retry bypassed expired drain evidence");
-        let retry_offer = offer(generation, "172.30.3.2:30080", &[port])?;
+        let retry_offer = offer(generation, &["172.30.2.3:30080"], &[port])?;
         assert!(report_gateway(generation, Some(retry_offer), true, &[port])?);
-        assert!(jobs::claim_next()?.is_some(), "fresh drain report did not resume deletion");
+        let claim = jobs::claim_next()?.context("fresh drain report did not resume deletion")?;
+        jobs::dispatch_deletion(claim, |job| {
+            db.execute("UPDATE vmotter.gateway_applied SET complete_until=0", &[])?;
+            jobs::verify_ready_deletion(job.id)
+        })?;
+        assert_eq!(jobs::get(original_job)?.unwrap().deletion_state.as_deref(), Some("queued"));
+        assert!(jobs::claim_next()?.is_none(), "expired report allowed an automatic retry");
+        let fresh = offer(generation, &["172.30.2.3:30080"], &[port])?;
+        assert!(report_gateway(generation, Some(fresh), true, &[port])?);
+        assert!(jobs::claim_next()?.is_some(), "a new report did not unlock the automatic retry");
 
         db.execute(
             "UPDATE vmotter.network_ports SET withdrawn_at=now()-interval '2 hours' WHERE id=$1",
@@ -658,9 +688,9 @@ mod tests {
         db.execute("UPDATE vmotter.jobs SET deletion_state='deleted' WHERE id=$1", &[&original_job])?;
         let mut tx = db.transaction()?;
         crate::networking::ipam::reserve_address(&mut tx, subnet, second)?;
-        assert!(tx.query_opt(
-            "SELECT id FROM vmotter.network_ports WHERE request_id=$1", &[&second]
-        )?.is_none());
+        assert_ne!(tx.query_one(
+            "SELECT host(address) FROM vmotter.network_ports WHERE request_id=$1", &[&second]
+        )?.get::<_, String>(0), "172.30.2.2");
         tx.rollback()?;
         assert!(!db.query_one(
             "SELECT released_at IS NOT NULL FROM vmotter.network_ports WHERE id=$1",
