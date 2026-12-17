@@ -8,6 +8,39 @@ use serde::Serialize;
 use uuid::Uuid;
 use vmotter_worker::VmSize;
 
+const WAIT_NODE_REMOVAL: &str = "Waiting for previous Kubernetes Node removal";
+const WAIT_EDGE_DRAIN: &str = "Waiting for Edge to confirm Gateway connections have drained";
+const WAIT_WORKER_REMOVAL: &str = "Waiting for previous worker removal";
+const WAIT_WORKLOADS: &str = "Replacement is ready. Waiting to move workloads";
+const WAIT_WORKER_JOIN: &str = "Waiting for replacement worker to join";
+const WAIT_VM: &str = "Waiting for replacement VM provisioning";
+const WAIT_CONTROL_PLANE: &str = "Waiting for the kubeadm control plane upgrade to finish";
+const WAIT_PROJECT_APPROVAL: &str = "Waiting for project VKS worker approval";
+
+fn project_message(message: &str) -> &str {
+    match message {
+        WAIT_NODE_REMOVAL
+        | WAIT_EDGE_DRAIN
+        | WAIT_WORKER_REMOVAL
+        | WAIT_WORKLOADS
+        | WAIT_WORKER_JOIN
+        | WAIT_VM
+        | WAIT_CONTROL_PLANE
+        | WAIT_PROJECT_APPROVAL
+        | super::worker_cluster::DRAIN_BLOCKED => message,
+        _ if message.starts_with("Waiting for Kubernetes API compatible with ") => {
+            "Waiting for a compatible Kubernetes API version"
+        }
+        _ if message.starts_with("Waiting for Edge to route ") => {
+            "Waiting for Edge to route traffic to the replacement worker"
+        }
+        _ if message.starts_with("Waiting for local volume data migration: ") => {
+            "Waiting for local volume data migration"
+        }
+        _ => "Worker operation failed.",
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct Rollout {
     id: Uuid,
@@ -17,6 +50,15 @@ pub(crate) struct Rollout {
     stage: i32,
     completed: bool,
     message: Option<String>,
+}
+
+impl Rollout {
+    pub(crate) fn for_project(mut self, project: &str) -> Self {
+        if project != jobs::DEFAULT_PROJECT {
+            self.message = self.message.as_deref().map(|message| project_message(message).to_owned());
+        }
+        self
+    }
 }
 
 impl From<Row> for Rollout {
@@ -59,8 +101,8 @@ pub(crate) fn latest(project: &str, name: &str) -> Result<Option<Rollout>> {
 
 pub(crate) fn wait_for_finalized_control_plane() -> Result<()> {
     crate::storage::connect()?.execute(
-        "UPDATE vmotter.worker_rollouts SET message = 'Waiting for the kubeadm control plane upgrade to finish' WHERE NOT completed",
-        &[],
+        "UPDATE vmotter.worker_rollouts SET message = $1 WHERE NOT completed",
+        &[&WAIT_CONTROL_PLANE],
     )?;
     Ok(())
 }
@@ -138,7 +180,7 @@ pub(crate) fn advance(catalog: &Catalog, server: &str, approved_vpcs: &std::coll
     };
     let project: String = group.get(7);
     if project != jobs::DEFAULT_PROJECT && !group.get::<_,Option<Uuid>>(8).is_some_and(|vpc| approved_vpcs.contains(&vpc)) {
-        tx.execute("UPDATE vmotter.worker_rollouts SET message='Waiting for project VKS worker approval' WHERE id=$1", &[&run.id])?;
+        tx.execute("UPDATE vmotter.worker_rollouts SET message=$2 WHERE id=$1", &[&run.id, &WAIT_PROJECT_APPROVAL])?;
         tx.commit()?;
         return Ok(());
     }
@@ -169,15 +211,15 @@ pub(crate) fn advance(catalog: &Catalog, server: &str, approved_vpcs: &std::coll
         {
             error
         } else if pending.get::<_, Option<String>>(0).as_deref() == Some("deleted") {
-            "Waiting for previous Kubernetes Node removal".to_owned()
+            WAIT_NODE_REMOVAL.to_owned()
         } else if pending.get::<_, Option<bool>>(6) == Some(true) {
-            "Waiting for Edge to confirm Gateway connections have drained".to_owned()
+            WAIT_EDGE_DRAIN.to_owned()
         } else if pending.get::<_, Option<String>>(0).is_some() {
-            "Waiting for previous worker removal".to_owned()
+            WAIT_WORKER_REMOVAL.to_owned()
         } else if pending.get::<_, bool>(2) {
-            "Replacement is ready. Waiting to move workloads".to_owned()
+            WAIT_WORKLOADS.to_owned()
         } else {
-            "Waiting for replacement worker to join".to_owned()
+            WAIT_WORKER_JOIN.to_owned()
         }
     } else {
         let old = tx.query_opt(
@@ -229,7 +271,7 @@ pub(crate) fn advance(catalog: &Catalog, server: &str, approved_vpcs: &std::coll
                      VALUES ($1, $2, $3, $4)",
                     &[&run.id, &run.stage, &old.get::<_, Uuid>(0), &job.id],
                 )?;
-                "Waiting for replacement VM provisioning".to_owned()
+                WAIT_VM.to_owned()
             }
         } else {
             let completed = usize::try_from(run.stage)? + 1 == run.releases.len();
@@ -415,4 +457,28 @@ pub(crate) fn resume(id: Uuid, project: &str) -> Result<bool> {
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenant_rollout_diagnostics_hide_infrastructure_details() {
+        assert_eq!(project_message(WAIT_EDGE_DRAIN), WAIT_EDGE_DRAIN);
+        let budget = crate::worker_cluster::DRAIN_BLOCKED;
+        assert_eq!(project_message(budget), budget);
+        assert_eq!(
+            project_message("Waiting for Edge to route app.example.test to the replacement worker"),
+            "Waiting for Edge to route traffic to the replacement worker"
+        );
+        assert_eq!(
+            project_message("Waiting for local volume data migration: private-storage"),
+            "Waiting for local volume data migration"
+        );
+        assert_eq!(
+            project_message("SSH to 192.168.1.42 failed"),
+            "Worker operation failed."
+        );
+    }
 }

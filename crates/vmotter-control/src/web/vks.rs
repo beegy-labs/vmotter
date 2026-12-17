@@ -125,7 +125,10 @@ pub(super) async fn get_worker_rollout(
     axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
 ) -> Result<Json<Option<worker_rollout::Rollout>>, ApiError> {
     let name = query.name()?;
-    task::spawn_blocking(move || worker_rollout::latest(&project, &name))
+    task::spawn_blocking(move || {
+        worker_rollout::latest(&project, &name)
+            .map(|run| run.map(|run| run.for_project(&project)))
+    })
         .await
         .map_err(internal)?
         .map(Json)
@@ -164,6 +167,7 @@ pub(super) async fn start_worker_rollout(
     }
     task::spawn_blocking(move || {
         worker_rollout::start(&config.worker_releases, &target.release_id, &project, &name)
+            .map(|run| run.for_project(&project))
     })
     .await
     .map_err(internal)?

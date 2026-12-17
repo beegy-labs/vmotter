@@ -16,7 +16,7 @@ pub(crate) const PLACEMENT_GROUP_LABEL: &str = "vmotter.io.node-restriction.kube
 pub(crate) const PLACEMENT_VPC_LABEL: &str = "vmotter.io.node-restriction.kubernetes.io/vpc";
 pub(crate) const PLACEMENT_SUBNET_LABEL: &str = "vmotter.io.node-restriction.kubernetes.io/subnet";
 const POOL_LABEL: &str = "apps.openyurt.io/nodepool";
-const DRAIN_BLOCKED: &str = "A PodDisruptionBudget is blocking worker drain";
+pub(super) const DRAIN_BLOCKED: &str = "A PodDisruptionBudget is blocking worker drain";
 
 pub(crate) fn kubernetes_command(executable: &Path, kubeconfig: &Path) -> Command {
     let mut command = Command::new(executable);

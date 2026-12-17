@@ -1,6 +1,9 @@
 {
   "Choose a worker group name and a VKS subnet in this project.": "워커 그룹 이름을 입력하고 이 프로젝트의 VKS 서브넷을 선택하세요.",
   "Verify the VKS data subnet and the project policies before provisioning workers.": "워커를 프로비저닝하기 전에 VKS 데이터 서브넷과 프로젝트 정책을 확인하세요.",
+  "Waiting for Edge to route traffic to the replacement worker": "Edge가 교체 워커로 트래픽을 연결할 때까지 대기 중",
+  "Waiting for a compatible Kubernetes API version": "호환되는 Kubernetes API 버전 대기 중",
+  "Waiting for local volume data migration": "로컬 볼륨 데이터 이전 대기 중",
   "Worker operation failed.": "워커 작업에 실패했습니다.",
   "Existing Kubernetes bootstrap files do not match the managed worker.": "기존 Kubernetes 가입 파일이 이 관리형 워커의 정보와 일치하지 않습니다.",
   "VKS worker group not found.": "VKS 워커 그룹을 찾을 수 없습니다.",
