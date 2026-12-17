@@ -1,4 +1,6 @@
 {
+  "Worker data network": "工作节点数据网络",
+  "Default VKS network": "默认 VKS 网络",
   "Project compute quota": "项目计算配额",
   "Unlimited": "无限制",
   "Public SSH over TLS": "公开 SSH over TLS",
@@ -601,6 +603,10 @@
   "Port not found in this scope.": "在此范围内找不到端口。",
   "VPC not found in this scope.": "在此范围内找不到 VPC。",
   "VPC": "VPC",
+  "Apply the Cilium profile and configure the VKS Gateway before using this data subnet.": "请应用此数据子网的 Cilium 配置并设置 VKS 网关。",
+  "Configure an eligible VKS data subnet before generating its Cilium profile.": "请先配置符合条件的 VKS 数据子网，再生成 Cilium 配置。",
+  "Download Cilium profile": "下载 Cilium 配置",
+  "IPs awaiting release": "待释放的 IP",
   "Subnet": "子网",
   "Reserved prefix": "保留网段",
   "Reserved prefixes": "保留网段",

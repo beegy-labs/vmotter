@@ -78,3 +78,62 @@ See [Cloudflare Tunnel DNS](https://developers.cloudflare.com/cloudflare-one/net
 Open **Connectivity** in Console or Admin and select a hostname. The page shows Route acceptance, the number of ready backend addresses reported by EndpointSlices, the availability of a Gateway-owned NodePort, and eligible worker targets. It compares the current target sockets with the most recent matching Edge acknowledgment. A missing EndpointSlice observation is shown as unknown. The page timestamps the observation and retains the last result if a refresh fails.
 
 Managed DNS reports whether the last Cloudflare sync confirmed the record. That result and the Edge acknowledgment describe separate stages. Open the HTTPS link to verify public TLS and application responses from your browser.
+
+## Pilot with a managed VMOtter data subnet
+
+Use a disposable cluster for the first dual-NIC workers. Register the VPC and
+subnet in Admin, allocate its VNI, and reserve the underlay, management, Pod,
+and Service CIDRs before allowing placement. Prepare the Edge and Worker
+overlay using the measured profile. Record the smallest effective MTU on the
+actual Cilium transport path. VMOtter passes the observed VXLAN MTU into
+the guest's data NIC configuration. Apply the Cilium MTU appropriate for the
+interface used by its tunnel and verify it from inside a Pod.
+
+Configure the Worker setting `management_network` with an isolated libvirt
+network reachable by Controller SSH and the VKS control plane. The management
+NIC accepts a DHCP address and DNS, with static routes for off-subnet management
+destinations. For a remote API, set the Worker's `management_routes`, for
+example `[{"to":"198.51.100.14/32","via":"192.168.20.1"}]`, and include the
+destination in `reserved_networks`. The join preflight checks that every
+resolved Kubernetes API IPv4 address routes through `management0` with the
+management DHCP address as its source. The data NIC receives the default
+route only when that subnet's Edge advertises Internet access. Boot can
+proceed if data DHCP is unavailable. Before joining, the Controller requires
+a current Edge lease and checks that the guest's `data0` address matches its
+IPAM reservation. Set the Controller's `vks_management_leases` to the
+authoritative dnsmasq lease file for the management network. The Controller
+marks the managed worker ready only while Kubernetes reports a single IPv4
+`InternalIP` that matches the current management lease. Use
+`managed_subnets` with an `overlay_interface` and list
+the subnet in `edge_dhcp_subnets`. The Console worker group creation screen
+offers eligible subnets that already have a VNI. The chosen subnet and Worker
+persist through scaling and replacement.
+
+From the internal network screen in Admin, download the Cilium profile for
+the registered subnet. The download includes the per-node profile and the
+project workload guard. Deploy both and [cilium-reader.yaml](cilium-reader.yaml)
+through the cluster configuration workflow. The profile selects the exact
+`vmotter.io/vks-subnet` label that VMOtter adds during worker join. It limits
+Cilium NodePort addresses to the subnet's data CIDR, authorizes IPv4 masquerading, and keeps both guest NICs
+available to Cilium. The workload guard denies access to node identities,
+reserved network ranges, and other project namespaces. The existing project
+policies govern DNS and approved internet access. The controller checks the installed profile before admission
+and when selecting live Gateway targets. Overlapping per-node overrides of
+those settings prevent publication. Existing workers using the original
+network do not require this profile. Replace experimental dual-NIC workers
+that joined before VMOtter supplied the subnet label and data-only default route.
+
+[Cilium applies per-node settings on agent startup](https://docs.cilium.io/en/stable/configuration/per-node-config/).
+Verify Cilium's effective agent settings after starting the managed workers.
+Ensure other Cilium overrides and any kube-proxy installation do not publish
+the NodePort on the management network. The Worker data bridge allows only
+the registered Edge IP and MAC to reach the allocated Gateway NodePort.
+Test access from Edge and confirm that an ordinary VM, a Pod, and a management
+client cannot reach the NodePort directly. Project access in the existing
+example is pinned to the `default` worker group.
+
+Use the managed data subnet in a single VPC. Confirm DHCP renewal, kubelet
+management reachability, peer Cilium traffic, Gateway traffic, and Pod egress
+isolation in the disposable cluster before wider use. Keep retired addresses
+held until the Edge confirms DHCP withdrawal and connection cleanup. See
+[managed Edge gateway](../../managed-edge/README.md) for the Edge prerequisites.

@@ -224,6 +224,8 @@ impl Desired {
         Policy {
             target_subnets: BTreeMap::new(),
             managed_dhcp: BTreeMap::new(),
+            egress_exclusions: BTreeSet::new(),
+            withdrawals: Vec::new(),
             ssh_tls: Vec::new(),
             http: self
                 .http
@@ -373,8 +375,20 @@ pub(crate) fn dhcp_reservations(
     excluded: &[String],
 ) -> Result<BTreeMap<Uuid, vmotter_edge::DhcpSubnet>> {
     let ids: Vec<_> = subnets.iter().copied().collect();
+    let mut db = crate::storage::connect()?;
+    let mut tx = db.transaction()?;
+    // Once an address was offered to Edge DHCP, removing that subnet from the
+    // current config cannot turn its release into a local-only operation.
+    tx.execute(
+        "UPDATE vmotter.network_ports p SET edge_withdrawal_required=true
+         FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id=s.vpc_id
+         WHERE p.subnet_id=s.id AND s.id=ANY($1) AND v.project_id='default' AND NOT s.external_dhcp
+           AND p.released_at IS NULL AND p.withdrawn_at IS NULL AND NOT p.edge_withdrawal_required
+           AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS r(prefix) WHERE r.prefix::cidr && s.prefix)",
+        &[&ids, &excluded],
+    )?;
     let mut reservations = BTreeMap::new();
-    for row in crate::storage::connect()?.query(
+    for row in tx.query(
         "SELECT s.id,p.id,host(p.address),p.mac::text,v.id,host(network(s.prefix)),masklen(s.prefix) FROM vmotter.subnets s
          JOIN vmotter.vpcs v ON v.id=s.vpc_id
          LEFT JOIN vmotter.network_ports p ON p.subnet_id=s.id AND p.released_at IS NULL AND p.withdrawn_at IS NULL
@@ -402,6 +416,7 @@ pub(crate) fn dhcp_reservations(
         reservations.len() == subnets.len(),
         "each Edge DHCP subnet must be managed, reserved for this project, and non-overlapping"
     );
+    tx.commit()?;
     Ok(reservations)
 }
 
@@ -792,9 +807,72 @@ pub(crate) fn policy_with_identities() -> Result<(i64, Desired, HashMap<String, 
     ))
 }
 
-pub(crate) fn report(status: Status, archive: bool, private_suffix: Option<&str>) -> Result<bool> {
+pub(crate) fn withdrawals(subnets: &BTreeSet<Uuid>) -> Result<Vec<vmotter_edge::Withdrawal>> {
+    let subnets: Vec<_> = subnets.iter().copied().collect();
+    let offer = Uuid::new_v4();
+    let rows = crate::storage::connect()?.query(
+        "WITH pending AS (
+            SELECT p.id FROM vmotter.network_ports p
+            WHERE p.subnet_id=ANY($1) AND p.released_at IS NULL AND p.edge_withdrawal_required
+              AND p.edge_withdrawn_at IS NULL AND p.withdrawn_at < now()-interval '1 hour'
+              AND NOT EXISTS (SELECT 1 FROM vmotter.network_port_bindings b WHERE b.port_id=p.id)
+              AND NOT EXISTS (SELECT 1 FROM vmotter.jobs j WHERE j.network_port_id=p.id AND j.deletion_state IS DISTINCT FROM 'deleted')
+            ORDER BY p.edge_withdrawal_offered_at NULLS FIRST, p.withdrawn_at, p.id
+            LIMIT $2 FOR UPDATE SKIP LOCKED
+         )
+         UPDATE vmotter.network_ports p
+         SET edge_withdrawal_offer=$3, edge_withdrawal_offered_at=now()
+         FROM pending WHERE p.id=pending.id
+         RETURNING p.id, p.subnet_id, host(p.address)",
+        &[&subnets, &(vmotter_edge::MAX_WITHDRAWALS as i64), &offer],
+    )?;
+    rows.iter()
+        .map(|row| {
+            Ok(vmotter_edge::Withdrawal {
+                port: row.get(0),
+                offer,
+                subnet: row.get(1),
+                address: row.get::<_, String>(2).parse()?,
+            })
+        })
+        .collect()
+}
+
+fn acknowledge_withdrawals(
+    tx: &mut postgres::Transaction<'_>,
+    withdrawals: &[vmotter_edge::Withdrawal],
+    subnets: &BTreeSet<Uuid>,
+) -> Result<()> {
+    let configured: Vec<_> = subnets.iter().copied().collect();
+    tx.execute(
+        "UPDATE vmotter.network_ports p SET edge_withdrawn_at=now(), released_at=now()
+         FROM jsonb_to_recordset($1::jsonb) AS ack(port uuid, offer uuid, subnet uuid, address inet)
+         WHERE p.id=ack.port AND p.edge_withdrawal_offer=ack.offer
+           AND p.subnet_id=ack.subnet AND p.address=ack.address
+           AND p.subnet_id=ANY($2) AND p.released_at IS NULL AND p.edge_withdrawal_required
+           AND p.edge_withdrawn_at IS NULL AND p.withdrawn_at < now()-interval '1 hour'
+           AND NOT EXISTS (SELECT 1 FROM vmotter.network_port_bindings b WHERE b.port_id=p.id)
+           AND NOT EXISTS (SELECT 1 FROM vmotter.jobs j WHERE j.network_port_id=p.id AND j.deletion_state IS DISTINCT FROM 'deleted')",
+        &[&serde_json::to_value(withdrawals)?, &configured],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn report(
+    status: Status,
+    archive: bool,
+    private_suffix: Option<&str>,
+    managed_subnets: &BTreeSet<Uuid>,
+) -> Result<bool> {
     ensure!(
         status.http_routes.saturating_add(status.tcp_routes) <= MAX_ROUTES
+            && status.withdrawn.len() <= vmotter_edge::MAX_WITHDRAWALS
+            && status.managed_leases.as_ref().is_none_or(|leases| {
+                let now = crate::clock::epoch_seconds_or_zero();
+                leases.len() <= 64 * 256 && leases.iter().all(|lease| {
+                    lease.mac.len() == 17 && lease.expires_at <= now.saturating_add(3660)
+                })
+            })
             && status.edge_bytes.as_ref().is_none_or(|sample| {
                 sample.seconds.is_finite()
                     && sample.seconds >= 1.0
@@ -825,6 +903,9 @@ pub(crate) fn report(status: Status, archive: bool, private_suffix: Option<&str>
         "UPDATE vmotter.edge_policy SET status = $1, reported_at = now() WHERE id AND generation = $2",
         &[&value, &status.generation],
     )?;
+    if updated == 1 && status.applied && !status.withdrawn.is_empty() {
+        acknowledge_withdrawals(&mut tx, &status.withdrawn, managed_subnets)?;
+    }
     if updated == 1
         && let Some(offer) = status.gateway_offer
     {
@@ -853,6 +934,70 @@ pub(crate) fn report(status: Status, archive: bool, private_suffix: Option<&str>
     }
     tx.commit()?;
     Ok(updated == 1)
+}
+
+pub(crate) struct ManagedLease {
+    pub(crate) subnet: Uuid,
+    pub(crate) vpc: Uuid,
+    pub(crate) address: Ipv4Addr,
+    pub(crate) expires_at: u64,
+}
+
+pub(crate) fn managed_lease_confirmed(port: Uuid) -> Result<bool> {
+    Ok(crate::storage::connect()?.query_one(
+        "SELECT EXISTS (
+             SELECT 1 FROM vmotter.edge_policy edge
+             CROSS JOIN LATERAL jsonb_to_recordset(coalesce(edge.status->'managed_leases','[]'::jsonb))
+                  AS lease(subnet uuid,address text,mac text,expires_at bigint)
+             JOIN vmotter.network_ports p ON p.subnet_id=lease.subnet AND p.mac::text=lease.mac
+                  AND host(p.address)=lease.address
+             WHERE edge.id AND edge.status->>'applied'='true' AND edge.reported_at>now()-interval '90 seconds'
+               AND (edge.status->>'generation')::bigint=edge.generation
+               AND p.id=$1 AND p.released_at IS NULL AND p.withdrawn_at IS NULL
+               AND lease.expires_at>extract(epoch from now())
+         )", &[&port])?.get(0))
+}
+
+pub(crate) fn observed_vks_leases(
+    subnets: &BTreeSet<Uuid>,
+) -> Result<HashMap<Uuid, ManagedLease>> {
+    if subnets.is_empty() { return Ok(HashMap::new()); }
+    let ids: Vec<_> = subnets.iter().copied().collect();
+    let rows = crate::storage::connect()?.query(
+        "SELECT b.vm_id, p.subnet_id, host(p.address), MIN(lease.expires_at),v.id
+         FROM vmotter.edge_policy edge
+         CROSS JOIN LATERAL jsonb_to_recordset(coalesce(edge.status->'managed_leases','[]'::jsonb))
+           AS lease(subnet uuid,address text,mac text,expires_at bigint)
+         JOIN vmotter.network_ports p ON p.subnet_id=lease.subnet
+            AND host(p.address)=lease.address AND p.mac::text=lease.mac
+         JOIN vmotter.network_port_bindings b ON b.port_id=p.id
+         JOIN vmotter.network_port_evidence nic ON nic.binding_id=b.id
+         JOIN vmotter.jobs j ON j.result->>'id'=b.vm_id::text AND j.host=(
+             SELECT worker_name FROM vmotter.fleet_hosts WHERE id=b.host_id)
+         JOIN vmotter.subnets s ON s.id=p.subnet_id JOIN vmotter.vpcs v ON v.id=s.vpc_id
+         JOIN vmotter.worker_group g ON g.id=j.worker_group_id AND g.subnet_id=p.subnet_id AND g.project_id=j.project_id
+         WHERE edge.id AND edge.status->>'applied'='true'
+           AND (edge.status->>'generation')::bigint=edge.generation
+           AND edge.reported_at>now()-interval '90 seconds'
+           AND nic.state='connected' AND nic.observed_at>now()-interval '90 seconds'
+           AND p.subnet_id=ANY($1) AND p.released_at IS NULL AND p.withdrawn_at IS NULL
+           AND j.project_id=v.project_id AND j.project_id='default' AND j.status='succeeded'
+           AND j.deletion_state IS NULL AND j.network_port_id=p.id AND j.worker_node_ready
+           AND b.cluster_id='default' AND j.worker_node_uid=b.node_uid::text AND lease.expires_at>extract(epoch from now())
+         GROUP BY b.vm_id,p.subnet_id,p.address,v.id",
+        &[&ids],
+    )?;
+    let mut leases = HashMap::new();
+    let mut ambiguous = BTreeSet::new();
+    for row in rows {
+        let id: Uuid = row.get(0);
+        if leases.insert(id, ManagedLease { subnet: row.get(1), vpc: row.get(4), address: row.get::<_, String>(2).parse()?,
+            expires_at: u64::try_from(row.get::<_, i64>(3))?, }).is_some() {
+            ambiguous.insert(id);
+        }
+    }
+    leases.retain(|id, _| !ambiguous.contains(id));
+    Ok(leases)
 }
 
 pub(crate) fn observed_edge_bytes(db: &mut postgres::Client) -> Result<Option<Value>> {

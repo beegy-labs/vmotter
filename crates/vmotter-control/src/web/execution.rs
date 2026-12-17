@@ -131,7 +131,8 @@ pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobCl
             let attachment = managed_network::attachment(&mut db, &app.config, job)?
                 .context("missing managed port for deletion")?;
             runtime.block_on(delete_on_worker(app, job))?;
-            let policy = managed_network::policy(&mut db, &attachment, true)?;
+            let node_port = runtime.block_on(managed_network::gateway_port(app, attachment.subnet_id));
+            let policy = managed_network::policy(&mut db, &attachment, true, node_port)?;
             let worker = app
                 .config
                 .workers
@@ -189,7 +190,8 @@ pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobCl
                 .workers
                 .get(&job.host)
                 .context("worker no longer configured")?;
-            let policy = managed_network::policy(client, attachment, false)?;
+            let node_port = runtime.block_on(managed_network::gateway_port(app, attachment.subnet_id));
+            let policy = managed_network::policy(client, attachment, false, node_port)?;
             runtime.block_on(managed_network::sync(
                 &app.config,
                 worker,
@@ -293,7 +295,7 @@ async fn execute(
             .get(id)
             .context("worker release no longer configured")?;
         ensure!(
-            worker.network.is_some(),
+            worker.network.is_some() || (attachment.is_some() && worker.management_network.is_some()),
             "Kubernetes workers require a private guest network"
         );
         args.extend(["--image-sha256", &release.image_sha256]);
@@ -312,11 +314,26 @@ async fn execute(
     if let Some(gateway) = &internal_gateway {
         args.extend(["--internal-only-gateway", gateway]);
     }
+    let management_routes: Vec<_> = worker.management_routes.iter().map(ToString::to_string).collect();
     let policy_path = attachment.map(managed_network::Attachment::policy_path);
     if let (Some(attachment), Some(path)) = (attachment, &policy_path) {
         args.extend(["--bridge-policy", path, "--bridge-port", &attachment.tap]);
+        if job.worker_release_id.is_some() {
+            let management = worker.management_network.as_deref().context("the VKS host has no dedicated management network")?;
+            args.extend(["--management-network", management]);
+            for route in &management_routes {
+                args.extend(["--management-route", route]);
+            }
+        }
     } else if let Some(network) = &worker.network {
         args.extend(["--network", network]);
+    }
+    let uses_managed_ssh = if attachment.is_some() {
+        job.worker_release_id.is_some()
+    } else {
+        worker.network.is_some()
+    };
+    if uses_managed_ssh {
         if let Some(ssh) = &app.managed_ssh {
             if job.monitoring_slot.is_some() {
                 if let Some(deployment) = config

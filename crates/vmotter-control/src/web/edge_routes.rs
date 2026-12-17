@@ -185,9 +185,13 @@ pub(super) async fn edge_policy(
     let supports_route_evidence = headers
         .get("x-vmotter-route-evidence")
         .is_some_and(|value| value == "1");
+    let supports_managed_egress = headers.get("x-vmotter-managed-egress")
+        .is_some_and(|value| value == "1");
     let supports_managed_dhcp = headers
         .get("x-vmotter-managed-dhcp")
         .is_some_and(|value| value == "1");
+    let supports_withdrawals = headers.get("x-vmotter-withdrawals").is_some_and(|value| value == "1");
+    let supports_managed_subnets = headers.get("x-vmotter-managed-subnets").is_some_and(|value| value == "1");
     let ssh_tls_port = headers
         .get("x-vmotter-ssh-tls-port")
         .and_then(|value| value.to_str().ok())
@@ -226,6 +230,9 @@ pub(super) async fn edge_policy(
         .map_err(internal)?
         .map_err(internal)?;
     }
+    if supports_managed_egress && !policy.managed_dhcp.is_empty() {
+        policy.egress_exclusions = app.config.reserved_networks.iter().cloned().collect();
+    }
     let route_offer = if supports_route_evidence {
         let targets: Vec<_> = desired
             .public_targets()
@@ -250,10 +257,13 @@ pub(super) async fn edge_policy(
     }
     let mut gateway_offer = None;
     if supports_gateway {
-        match project_gateway::routes(&app, &leases, observed_at).await {
-            Ok(routes) => {
+        match project_gateway::routes(&app, &leases, observed_at, supports_managed_subnets).await {
+            Ok((routes, approvals)) => {
                 let manual_count = policy.load_balancers.len();
                 desired.merge_gateway_routes(&mut policy, routes);
+                policy.target_subnets.extend(approvals.into_iter().filter(|(socket, _)| {
+                    policy.load_balancers[manual_count..].iter().any(|pool| pool.targets.contains(socket))
+                }));
                 if app.config.project_gateway.is_some() {
                     let (offer, offered_policy) = task::spawn_blocking(move || {
                         let offer = crate::gateway_publication::offer(
@@ -284,6 +294,26 @@ pub(super) async fn edge_policy(
             failure => eprintln!("VMOtter SSH TLS routes are unavailable: {failure:?}"),
         }
     }
+    if supports_managed_dhcp && supports_withdrawals && !policy.managed_dhcp.is_empty() {
+        let subnets = app.config.edge_dhcp_subnets.clone();
+        let withdrawn = task::spawn_blocking(move || edge::withdrawals(&subnets))
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+        let live: std::collections::BTreeSet<_> =
+            policy.targets().map(|target| *target.ip()).collect();
+        policy.withdrawals = withdrawn
+            .into_iter()
+            .filter(|entry| {
+                !live.contains(&entry.address)
+                    && policy.managed_dhcp.get(&entry.subnet).is_some_and(|plan| {
+                        plan.reservations
+                            .iter()
+                            .all(|reservation| reservation.address != entry.address)
+                    })
+            })
+            .collect();
+    }
     let policy = vmotter_edge::Snapshot {
         generation,
         policy,
@@ -308,8 +338,9 @@ pub(super) async fn edge_report(
         .as_ref()
         .is_some_and(|settings| settings.load_balancers);
     let suffix = private_balancer_suffix(&app.config).map(str::to_owned);
+    let subnets = app.config.edge_dhcp_subnets.clone();
     let accepted = task::spawn_blocking(move || {
-        let accepted = edge::report(status, archive, suffix.as_deref())?;
+        let accepted = edge::report(status, archive, suffix.as_deref(), &subnets)?;
         if accepted && let Some(offer) = route_offer {
             let outcome = crate::storage::connect().and_then(|mut db| {
                 crate::route_evidence::acknowledge(&mut db, offer, generation, applied)

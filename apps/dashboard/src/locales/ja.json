@@ -1,4 +1,6 @@
 {
+  "Worker data network": "ワーカーデータネットワーク",
+  "Default VKS network": "既定の VKS ネットワーク",
   "Project compute quota": "プロジェクトのコンピュート上限",
   "Unlimited": "無制限",
   "Public SSH over TLS": "公開 SSH over TLS",
@@ -601,6 +603,10 @@
   "Port not found in this scope.": "この範囲にポートが見つかりません。",
   "VPC not found in this scope.": "この範囲に VPC が見つかりません。",
   "VPC": "VPC",
+  "Apply the Cilium profile and configure the VKS Gateway before using this data subnet.": "このデータサブネットの Cilium プロファイルを適用し、VKS ゲートウェイを設定してください。",
+  "Configure an eligible VKS data subnet before generating its Cilium profile.": "Cilium プロファイルを生成する前に、VKS データサブネットを設定してください。",
+  "Download Cilium profile": "Cilium プロファイルをダウンロード",
+  "IPs awaiting release": "解放待ちの IP",
   "Subnet": "サブネット",
   "Reserved prefix": "予約済みプレフィックス",
   "Reserved prefixes": "予約済みプレフィックス",

@@ -150,6 +150,7 @@ pub(super) async fn create_job(
     }
     let options = jobs::LaunchOptions {
         project_id: None,
+        subnet_id: None,
         lan: false,
         internal_only,
         template_id: Some(template.id),

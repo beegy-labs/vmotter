@@ -2,7 +2,9 @@ mod gateway;
 mod policy;
 mod traffic;
 
-pub use gateway::{DhcpReservation, DhcpSubnet};
+pub use gateway::{
+    DhcpLease, DhcpReservation, DhcpSubnet, MAX_WITHDRAWALS, Withdrawal, valid_ipv4_prefix,
+};
 pub use traffic::{EdgeBytes, Traffic, TrafficWindow};
 
 use anyhow::{Context, Result, ensure};
@@ -19,6 +21,19 @@ use uuid::Uuid;
 
 pub const MAX_ROUTES: usize = 256;
 pub const MAX_BALANCER_TARGETS: usize = 16;
+pub const MAX_EGRESS_EXCLUSIONS: usize = 128;
+pub const NON_INTERNET_IPV4: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "224.0.0.0/3",
+];
 
 #[derive(Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +46,10 @@ pub struct Policy {
     pub target_subnets: BTreeMap<SocketAddrV4, Uuid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub managed_dhcp: BTreeMap<Uuid, DhcpSubnet>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub egress_exclusions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawals: Vec<Withdrawal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_tls: Vec<SshTlsRoute>,
 }
@@ -199,6 +218,10 @@ pub struct Status {
     pub gateway_offer: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_offer: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_leases: Option<Vec<DhcpLease>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn: Vec<Withdrawal>,
     pub generation: i64,
     pub applied: bool,
     pub http_routes: usize,
@@ -532,6 +555,8 @@ fn controller_request(
     }
     if config.managed_dnsmasq {
         input.push_str("header = \"X-VMOtter-Managed-DHCP: 1\"\n");
+        input.push_str("header = \"X-VMOtter-Managed-Egress: 1\"\n");
+        input.push_str("header = \"X-VMOtter-Withdrawals: 1\"\n");
     }
     if let Some(ssh) = &config.ssh_tls {
         input.push_str(&format!(
@@ -562,6 +587,14 @@ fn controller_request(
 
 pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
     let config = read_config(path)?;
+    // Serialize fetch, activation and reporting so an older local poll cannot
+    // restore a reservation after a newer poll has confirmed withdrawal.
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(config.nginx_config.with_extension("edge.lock"))?;
+    lock.lock()?;
     let token = fs::read_to_string(token_file)?;
     let token = token.trim();
     ensure!(
@@ -581,6 +614,22 @@ pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
     let status = Status {
         gateway_offer: snapshot.gateway_offer,
         route_offer: snapshot.route_offer,
+        managed_leases: if outcome.is_ok() && config.managed_dnsmasq && !policy.managed_dhcp.is_empty() {
+            match gateway::leases(&policy) {
+                Ok(leases) => Some(leases),
+                Err(error) => {
+                    eprintln!("VMOtter managed DHCP observation: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        },
+        withdrawn: if outcome.is_ok() {
+            gateway::withdrawn(&policy)
+        } else {
+            Vec::new()
+        },
         generation: snapshot.generation,
         applied: outcome.is_ok(),
         http_routes: policy.http.len() + policy.load_balancers.len(),

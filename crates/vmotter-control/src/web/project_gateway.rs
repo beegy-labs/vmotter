@@ -42,7 +42,7 @@ impl Settings {
         Ok(())
     }
 
-    async fn get(&self, kubectl: &FilePath, args: &[&str]) -> Result<Value> {
+    pub(super) async fn get(&self, kubectl: &FilePath, args: &[&str]) -> Result<Value> {
         let output = timeout(
             Duration::from_secs(6),
             project_kubectl(kubectl, &self.reader_kubeconfig, 5)
@@ -127,17 +127,25 @@ fn accepted_routes<'a>(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct Candidate {
+    until: u64,
+    managed: Option<(Uuid, Uuid)>,
+}
+
 fn targets(
     nodes: &Value,
     jobs: &[Job],
     leases: &HashMap<Uuid, ActiveLease>,
+    managed: &HashMap<Uuid, edge::ManagedLease>,
     pool: &str,
     port: u16,
-) -> BTreeMap<SocketAddrV4, u64> {
+) -> BTreeMap<SocketAddrV4, Candidate> {
     let mut addresses = BTreeMap::new();
     for job in jobs {
+        let Some(group) = job.worker_group_id.as_deref() else { continue; };
         if job.project_id != "default"
-            || job.worker_group_id.as_deref() != Some("default")
+            || (job.network_port_id.is_none() && group != "default")
             || job.deletion_state.is_some()
             || !job.worker_node_ready
         {
@@ -147,13 +155,19 @@ fn targets(
             continue;
         };
         let vm_label = vm.to_string();
+        let lease = managed.get(&vm);
+        let expected_subnet = lease.map(|lease| lease.subnet.to_string());
         let live = items(&nodes["items"]).any(|node| {
             let labels = &node["metadata"]["labels"];
             node["metadata"]["name"] == job.name
                 && node["metadata"]["uid"] == uid
                 && node["metadata"]["deletionTimestamp"].is_null()
                 && labels["vmotter.io/worker"] == vm_label
-                && labels["vmotter.io/worker-group"] == "default"
+                && labels["vmotter.io/worker-group"] == group
+                && match expected_subnet.as_deref() {
+                    Some(subnet) => labels[worker_cluster::DATA_SUBNET_LABEL].as_str() == Some(subnet),
+                    None => job.network_port_id.is_none() && labels.get(worker_cluster::DATA_SUBNET_LABEL).is_none(),
+                }
                 && labels["apps.openyurt.io/nodepool"] == pool
                 && labels
                     .get("node-role.kubernetes.io/control-plane")
@@ -162,42 +176,85 @@ fn targets(
                 && items(&node["status"]["conditions"])
                     .any(|condition| condition["type"] == "Ready" && condition["status"] == "True")
         });
-        if live && let Some(lease) = leases.get(&vm) {
-            addresses.insert(SocketAddrV4::new(lease.address, port), lease.expires_at);
+        if !live { continue; }
+        if let Some(lease) = lease {
+            addresses.insert(SocketAddrV4::new(lease.address, port), Candidate {
+                until: lease.expires_at,
+                managed: Some((lease.vpc, lease.subnet)),
+            });
+        } else if let Some(lease) = leases.get(&vm) {
+            addresses.insert(SocketAddrV4::new(lease.address, port), Candidate {
+                until: lease.expires_at,
+                managed: None,
+            });
         }
+    }
+    let vpcs: BTreeSet<_> = addresses.values().filter_map(|candidate| candidate.managed.map(|(vpc, _)| vpc)).collect();
+    if vpcs.len() == 1 {
+        addresses.retain(|_, candidate| candidate.managed.is_some());
+    } else {
+        // Until the cluster has tenant-specific Gateways, never combine their backends.
+        addresses.retain(|_, candidate| candidate.managed.is_none());
     }
     addresses
 }
 
-async fn gateway_resources(app: &App, config: &Settings) -> Result<(Value, Value, Value, Value)> {
-    let cluster = app
-        .config
-        .worker_cluster
-        .as_ref()
-        .context("project Gateway cluster is unavailable")?;
-    let kubectl = cluster.kubectl_path();
+async fn gateway_entry_point(config: &Settings, kubectl: &FilePath) -> Result<(Value, Value)> {
     let gateway = config.get(kubectl, &["-n", GATEWAY_NAMESPACE, "gateway", GATEWAY_NAME]);
     let service = config.get(
         kubectl,
-        &[
-            "-n",
-            GATEWAY_NAMESPACE,
-            "service",
-            "cilium-gateway-project-default",
-        ],
+        &["-n", GATEWAY_NAMESPACE, "service", "cilium-gateway-project-default"],
     );
+    tokio::try_join!(gateway, service)
+}
+
+async fn gateway_resources(app: &App, config: &Settings) -> Result<(Value, Value, Value, Value)> {
+    let kubectl = app.config.worker_cluster.as_ref()
+        .context("project Gateway cluster is unavailable")?.kubectl_path();
+    let entry_point = gateway_entry_point(config, kubectl);
     let routes = config.get(kubectl, &["-n", PROJECT_NAMESPACE, "httproutes"]);
-    let nodes = config.get(kubectl, &["nodes", "-l", "vmotter.io/worker-group=default"]);
-    tokio::try_join!(gateway, service, routes, nodes)
+    let nodes = config.get(kubectl, &["nodes", "-l", "vmotter.io/worker"]);
+    let ((gateway, service), routes, nodes) = tokio::try_join!(entry_point, routes, nodes)?;
+    Ok((gateway, service, routes, nodes))
+}
+
+pub(super) async fn verified_node_port(app: &App, subnet: Uuid) -> Result<u16> {
+    let config = app
+        .config
+        .project_gateway
+        .as_ref()
+        .context("project Gateway is not configured")?;
+    let kubectl = app.config.worker_cluster.as_ref()
+        .context("project Gateway cluster is unavailable")?.kubectl_path();
+    let ((gateway, service), ()) = tokio::try_join!(
+        gateway_entry_point(config, kubectl),
+        super::vks_network::verify(app, subnet),
+    )?;
+    node_port(&gateway, &service).context("the Gateway-owned NodePort is not ready")
+}
+
+async fn verified_managed_leases(
+    app: &App,
+    mut leases: HashMap<Uuid, edge::ManagedLease>,
+) -> HashMap<Uuid, edge::ManagedLease> {
+    let candidates: BTreeSet<_> = leases.values().map(|lease| lease.subnet).collect();
+    for subnet in candidates {
+        if let Err(error) = super::vks_network::verify(app, subnet).await {
+            eprintln!("VMOtter VKS data subnet {subnet}: {error:#}");
+            leases.retain(|_, lease| lease.subnet != subnet);
+        }
+    }
+    leases
 }
 
 pub(super) async fn routes(
     app: &App,
     leases: &HashMap<Uuid, ActiveLease>,
     observed_at: u64,
-) -> Result<Vec<HttpLoadBalancer>> {
+    supports_managed: bool,
+) -> Result<(Vec<HttpLoadBalancer>, BTreeMap<SocketAddrV4, Uuid>)> {
     let Some(config) = &app.config.project_gateway else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), BTreeMap::new()));
     };
     let cluster = app
         .config
@@ -210,25 +267,30 @@ pub(super) async fn routes(
     );
     let (gateway, service, routes, nodes) = resources?;
     let port = node_port(&gateway, &service).context("Gateway NodePort is not ready")?;
-    let jobs = task::spawn_blocking(worker_group::provisioned).await??;
+    let subnets = app.config.edge_dhcp_subnets.clone();
+    let (jobs, managed) = task::spawn_blocking(move || -> Result<_> {
+        let managed = if supports_managed { edge::observed_vks_leases(&subnets)? } else { HashMap::new() };
+        Ok((worker_group::provisioned()?, managed))
+    }).await??;
+    let managed = verified_managed_leases(app, managed).await;
     let boundary = observed_at / 5 * 5;
     let from = boundary.saturating_sub(5);
     let now = crate::clock::epoch_seconds()?;
-    let candidates: Vec<_> = targets(&nodes, &jobs, leases, &cluster.node_pool, port)
+    let candidates: Vec<_> = targets(&nodes, &jobs, leases, &managed, &cluster.node_pool, port)
         .into_iter()
-        .filter(|(_, expiry)| *expiry > now)
+        .filter(|(_, candidate)| candidate.until > now)
         .take(vmotter_edge::MAX_BALANCER_TARGETS)
         .collect();
     let until = candidates
         .iter()
-        .map(|(_, expiry)| *expiry)
+        .map(|(_, candidate)| candidate.until)
         .fold(boundary.saturating_add(60), u64::min);
     let targets: Vec<_> = if until > now {
-        candidates.into_iter().map(|(address, _)| address).collect()
+        candidates.iter().map(|(address, _)| *address).collect()
     } else {
         Vec::new()
     };
-    Ok(accepted_routes(&routes, &config.hostnames)
+    let routes: Vec<_> = accepted_routes(&routes, &config.hostnames)
         .into_iter()
         .map(|(hostname, route)| {
             let targets = targets_for_route(route, backends.as_ref().ok(), &targets).to_vec();
@@ -241,7 +303,12 @@ pub(super) async fn routes(
                 private_hostname: None,
             }
         })
-        .collect())
+        .collect();
+    let approvals = candidates.into_iter().filter_map(|(socket, candidate)| {
+        let (_, subnet) = candidate.managed?;
+        routes.iter().any(|route| route.targets.contains(&socket)).then_some((socket, subnet))
+    }).collect();
+    Ok((routes, approvals))
 }
 
 #[derive(Serialize)]
@@ -466,6 +533,7 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
             policy,
             leases,
             worker_group::provisioned()?,
+            edge::observed_vks_leases(&app_config.edge_dhcp_subnets)?,
             linked,
             confirmation,
         ))
@@ -477,15 +545,16 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
             "Gateway status is temporarily unavailable.",
         )
     })?;
-    let (policy, leases, jobs, linked, confirmation) =
+    let (policy, leases, jobs, managed, linked, confirmation) =
         inventory.map_err(internal)?.map_err(internal)?;
+    let managed = verified_managed_leases(&app, managed).await;
     let port = node_port(&gateway, &service);
     let observed_at = crate::clock::epoch_seconds().map_err(internal)?;
     let sockets: Vec<_> = port
-        .map(|port| targets(&nodes, &jobs, &leases, &cluster.node_pool, port))
+        .map(|port| targets(&nodes, &jobs, &leases, &managed, &cluster.node_pool, port))
         .unwrap_or_default()
         .into_iter()
-        .filter(|(_, expiry)| *expiry > observed_at)
+        .filter(|(_, candidate)| candidate.until > observed_at)
         .take(vmotter_edge::MAX_BALANCER_TARGETS)
         .map(|(socket, _)| socket)
         .collect();

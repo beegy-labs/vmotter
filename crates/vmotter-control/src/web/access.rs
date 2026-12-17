@@ -51,12 +51,13 @@ pub(super) async fn ssh_target(app: &App, id: Uuid) -> Result<ssh::Target, ApiEr
             .as_str()
             .and_then(|key| vmotter_worker::ed25519_key(key).ok())
             .ok_or(not_ready)?;
-        let dns = config.dns.as_ref().ok_or(not_ready)?;
-        let ip = dns
-            .active_addresses()
-            .map_err(internal)?
-            .remove(&id)
-            .ok_or(not_ready)?;
+        let ip = if let Some(mac) = result["management_mac"].as_str() {
+            let leases = config.vks_management_leases.as_ref().ok_or(not_ready)?;
+            crate::dns::reserved_address(leases, id, mac).map_err(internal)?.ok_or(not_ready)?
+        } else {
+            let dns = config.dns.as_ref().ok_or(not_ready)?;
+            dns.active_addresses().map_err(internal)?.remove(&id).ok_or(not_ready)?
+        };
         Ok(ssh::Target { id, ip, host_key })
     })
     .await

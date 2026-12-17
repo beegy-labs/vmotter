@@ -292,6 +292,43 @@ impl Access {
         Ok(address)
     }
 
+    pub(crate) async fn check_worker_management_route(
+        &self,
+        target: &Target,
+        api_host: &str,
+    ) -> Result<()> {
+        self.worker_bootstrap(
+            target,
+            r#"set -eu
+                IFS= read -r host
+                IFS= read -r management_ip
+                defaults=$(ip -o -4 route show default)
+                printf '%s\n' "$defaults" | awk '
+                    NF {
+                        for (i=1; i<NF; i++) if ($i=="dev" && $(i+1)=="data0") next
+                        exit 1
+                    }'
+                resolved=$(getent ahostsv4 "$host")
+                addresses=$(printf '%s\n' "$resolved" | awk '{print $1}' | sort -u)
+                test -n "$addresses"
+                for address in $addresses; do
+                    route=$(ip -o -4 route get "$address")
+                    printf '%s\n' "$route" | awk -v management_ip="$management_ip" '
+                        {
+                            for (i=1; i<NF; i++) {
+                                if ($i=="dev" && $(i+1)=="management0") device=1
+                                if ($i=="src" && $(i+1)==management_ip) source=1
+                            }
+                        }
+                        END { exit !(device && source) }'
+                done"#,
+            format!("{api_host}\n{}\n", target.ip).as_bytes(),
+            15,
+        )
+        .await
+        .context("the VKS API must use management0 and the default route must use data0")
+    }
+
     pub(crate) async fn worker_tailnet_ip(&self, target: &Target) -> Result<Option<Ipv4Addr>> {
         let (_session, mut command) = self.guest_command(target, false).await?;
         let output = timeout(

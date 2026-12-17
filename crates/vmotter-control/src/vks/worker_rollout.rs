@@ -122,7 +122,7 @@ pub(crate) fn advance(catalog: &Catalog, server: &str) -> Result<()> {
     let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     let Some(group) = tx.query_opt(
-        "SELECT template_id, vcpus, memory_mib, root_disk_gib, data_disk_gib FROM vmotter.worker_group WHERE id = (SELECT group_id FROM vmotter.worker_rollouts WHERE NOT completed) FOR UPDATE",
+        "SELECT template_id, vcpus, memory_mib, root_disk_gib, data_disk_gib, subnet_id, subnet_worker FROM vmotter.worker_group WHERE id = (SELECT group_id FROM vmotter.worker_rollouts WHERE NOT completed) FOR UPDATE",
         &[],
     )?
     else {
@@ -186,10 +186,11 @@ pub(crate) fn advance(catalog: &Catalog, server: &str) -> Result<()> {
                     .context("missing pinned worker RAM")?
                     .try_into()?;
                 let request = Uuid::new_v4();
+                let subnet_host: Option<String> = group.get(6);
                 let job = jobs::queue_sized_in(
                     &mut tx,
                     request,
-                    None,
+                    subnet_host.as_deref(),
                     &crate::worker_group::node_name(request),
                     &release.image,
                     VmSize {
@@ -202,6 +203,7 @@ pub(crate) fn advance(catalog: &Catalog, server: &str) -> Result<()> {
                         template_id,
                         worker_release_id: Some(release_id.clone()),
                         worker_group_id: Some(run.group_id.clone()),
+                        subnet_id: group.get(5),
                         ..LaunchOptions::default()
                     },
                 )?;

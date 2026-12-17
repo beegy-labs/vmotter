@@ -66,6 +66,28 @@ pub(super) fn load_startup(config: &FilePath, dashboard: &FilePath) -> Result<St
             );
         }
         ensure!(
+            worker.management_routes.is_empty() || worker.management_network.is_some(),
+            "management routes require a dedicated VKS management network"
+        );
+        let mut management_destinations = std::collections::BTreeSet::new();
+        ensure!(worker.management_routes.len() <= 64, "too many VKS management routes");
+        for route in &worker.management_routes {
+            route.validate()?;
+            ensure!(
+                management_destinations.insert(&route.to)
+                    && config.reserved_networks.iter().any(|prefix| route.is_covered_by(prefix)),
+                "VKS management routes must be unique and covered by reserved networks"
+            );
+        }
+        if let Some(network) = &worker.management_network {
+            ensure!(!network.is_empty() && worker.network.as_ref() != Some(network)
+                && worker.lan_network.as_ref() != Some(network)
+                && network.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)),
+                "configure a dedicated libvirt management network for VKS workers");
+            ensure!(config.vks_management_leases.as_ref().is_some_and(|path| path.is_absolute()),
+                "configure the dedicated VKS management DHCP lease file");
+        }
+        ensure!(
             !worker.ssh_target.starts_with('-')
                 && !worker.ssh_target.is_empty()
                 && worker

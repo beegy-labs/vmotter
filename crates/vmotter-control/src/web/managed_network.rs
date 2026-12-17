@@ -46,6 +46,7 @@ pub(super) struct Subnet {
     pub(super) worker: String,
     bridge: String,
     gateway_mac: String,
+    pub(super) overlay_interface: Option<String>,
 }
 
 pub(super) fn validate(config: &Config) -> Result<()> {
@@ -59,18 +60,21 @@ pub(super) fn validate(config: &Config) -> Result<()> {
             && config
                 .edge_dhcp_subnets
                 .iter()
-                .all(|id| !id.is_nil() && !config.managed_subnets.contains_key(id)),
+                .all(|id| !id.is_nil() && config.managed_subnets.get(id).is_none_or(|subnet| subnet.overlay_interface.is_some())),
         "a subnet may have one DHCP owner and the Edge supports up to 64 subnets"
     );
     ensure!(
-        config
-            .reserved_networks
-            .iter()
-            .all(|prefix| internal_network::valid_prefix(prefix)),
+        config.reserved_networks.len() <= vmotter_edge::MAX_EGRESS_EXCLUSIONS
+            && config.reserved_networks.iter().all(|prefix| vmotter_edge::valid_ipv4_prefix(prefix)),
         "reserved networks must be canonical IPv4 prefixes"
     );
     let mut bridges = BTreeSet::new();
-    for subnet in config.managed_subnets.values() {
+    for (id, subnet) in &config.managed_subnets {
+        if let Some(overlay) = &subnet.overlay_interface {
+            ensure!(config.edge_dhcp_subnets.contains(id) && overlay.starts_with("vmx_")
+                && (5..16).contains(&overlay.len()) && overlay.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "VXLAN placement requires an approved Edge DHCP subnet and Worker interface");
+        }
         ensure!(
             config.workers.contains_key(&subnet.worker)
                 && subnet.bridge.starts_with("vmo_")
@@ -100,6 +104,17 @@ pub(super) struct Choice {
     id: Uuid,
     name: String,
     prefix: String,
+    vks_eligible: bool,
+}
+
+pub(super) fn vks_worker(config: &super::Config, subnet: Uuid) -> Option<&str> {
+    let settings = config.managed_subnets.get(&subnet)?;
+    let worker = config.workers.get(&settings.worker)?;
+    (settings.overlay_interface.is_some()
+        && config.edge_dhcp_subnets.contains(&subnet)
+        && worker.management_network.is_some()
+        && config.vks_management_leases.is_some())
+    .then_some(settings.worker.as_str())
 }
 
 pub(super) async fn available(State(app): State<App>) -> Result<Json<Vec<Choice>>, ApiError> {
@@ -111,7 +126,7 @@ pub(super) async fn available(State(app): State<App>) -> Result<Json<Vec<Choice>
         let settings = serde_json::to_value(app.config.managed_subnets.iter()
             .map(|(id, subnet)| (id.to_string(), subnet.worker.as_str())).collect::<BTreeMap<_, _>>())?;
         Ok(db.query(
-            "SELECT s.id, v.name || ' / ' || s.name, s.prefix::text
+            "SELECT s.id, v.name || ' / ' || s.name, s.prefix::text, s.vni IS NOT NULL
              FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id=s.vpc_id
              JOIN jsonb_each_text($1) configured ON configured.key=s.id::text
              WHERE v.project_id='default' AND NOT s.external_dhcp AND EXISTS (
@@ -120,7 +135,10 @@ pub(super) async fn available(State(app): State<App>) -> Result<Json<Vec<Choice>
              ) AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS r(prefix) WHERE r.prefix::cidr && s.prefix)
              ORDER BY v.name,s.name,s.id",
             &[&settings,&app.config.reserved_networks],
-        )?.into_iter().map(|row| Choice { id: row.get(0), name: row.get(1), prefix: row.get(2) }).collect())
+        )?.into_iter().map(|row| {
+            let id = row.get(0);
+            Choice { id, name: row.get(1), prefix: row.get(2), vks_eligible: row.get::<_, bool>(3) && vks_worker(&app.config, id).is_some() }
+        }).collect())
     }).await.map_err(internal)?.map_err(internal).map(Json)
 }
 
@@ -142,23 +160,17 @@ pub(super) fn attach_port(
     ).map_err(internal)?.is_none() {
         return Err((StatusCode::CONFLICT, "The managed subnet has no configured worker in its Zone."));
     }
-    internal_network::reserve_address(tx, subnet, request)?;
-    tx.query_opt(
-        "UPDATE vmotter.jobs j SET network_port_id=p.id
-         FROM vmotter.network_ports p
-         WHERE j.id=$1 AND j.project_id='default' AND p.request_id=$2 AND p.subnet_id=$3
-           AND (j.network_port_id IS NULL OR j.network_port_id=p.id)
-           AND p.released_at IS NULL AND (j.network_port_id = p.id OR NOT EXISTS (
-               SELECT 1 FROM vmotter.network_port_bindings b WHERE b.port_id=p.id))
-         RETURNING j.*",
-        &[&job.id, &request, &subnet],
-    )
-    .map_err(internal)?
-    .map(Job::from)
-    .ok_or((
-        StatusCode::CONFLICT,
-        "The request already identifies a different or reserved port.",
-    ))
+    crate::networking::ipam::allocate_vm_port(tx, job.id, &job.project_id, subnet, request, worker)
+        .map_err(|error| {
+            if error.downcast_ref::<postgres::Error>().is_some() {
+                internal(error)
+            } else {
+                (StatusCode::CONFLICT, "The subnet has no address available for this VM.")
+            }
+        })?;
+    tx.query_one("SELECT * FROM vmotter.jobs WHERE id=$1", &[&job.id])
+        .map(Job::from)
+        .map_err(internal)
 }
 
 pub(super) fn same_subnet(job: &Job, subnet: Option<Uuid>) -> Result<bool> {
@@ -240,13 +252,14 @@ pub(super) fn policy(
     db: &mut Client,
     attachment: &Attachment<'_>,
     exclude_current: bool,
+    node_port: Option<u16>,
 ) -> Result<Vec<u8>> {
     let rows = db.query(
         "SELECT p.id,b.tap
          FROM vmotter.network_ports p LEFT JOIN vmotter.network_port_bindings b ON b.port_id=p.id
          LEFT JOIN vmotter.jobs j ON j.network_port_id=p.id
          WHERE p.subnet_id=$1 AND p.released_at IS NULL AND p.withdrawn_at IS NULL
-           AND (b.host_id=$2 OR j.host=$3)
+           AND (b.host_id=$2 OR j.host=$3 OR ($6 AND b.host_id IS NOT NULL))
            AND (NOT $4 OR p.id<>$5)",
         &[
             &attachment.subnet_id,
@@ -254,6 +267,7 @@ pub(super) fn policy(
             &attachment.config.worker,
             &exclude_current,
             &attachment.port,
+            &attachment.config.overlay_interface.is_some(),
         ],
     )?;
     let ports = rows
@@ -267,6 +281,10 @@ pub(super) fn policy(
     let value = internal_network::compile_bridge_policy(
         db,
         internal_network::BridgePolicyRequest {
+            overlay: attachment.config.overlay_interface.as_ref().map(|interface| internal_network::OverlayWorker {
+                host_id: attachment.host, interface: interface.clone(), gateway: true, vks_gateway: node_port.is_some(),
+            }),
+            gateway_node_port: node_port.filter(|_| attachment.config.overlay_interface.is_some()),
             subnet_id: attachment.subnet_id,
             bridge: attachment.config.bridge.clone(),
             ports,
@@ -286,7 +304,7 @@ pub(super) async fn sync(
     worker_transport::worker_command_with_input(
         config,
         worker,
-        &["sync-isolated-bridge", &attachment.config.bridge],
+        &[if attachment.config.overlay_interface.is_some() {"sync-overlay-bridge"} else {"sync-isolated-bridge"}, &attachment.config.bridge],
         90,
         Some(policy),
     )
@@ -301,6 +319,14 @@ pub(super) async fn wait_for_lease(
 ) -> Result<()> {
     timeout(Duration::from_secs(75), async {
         loop {
+            if attachment.config.overlay_interface.is_some() {
+                let port = attachment.port;
+                if task::spawn_blocking(move || edge::managed_lease_confirmed(port)).await?? {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
             let output = worker_command(
                 config,
                 worker,
@@ -358,19 +384,25 @@ pub(super) fn bind(db: &mut Client, attachment: &Attachment<'_>, result: &Value)
 }
 
 pub(super) fn retire(db: &mut Client, attachment: &Attachment<'_>) -> Result<()> {
-    // The bridge policy and DHCP reservation have already been withdrawn. Keep the
-    // address reserved for the maximum remaining static dnsmasq lease lifetime.
+    // Local dnsmasq has withdrawn its reservation. For an Edge-owned port the
+    // allocator must also wait for explicit Edge withdrawal and flow cleanup.
     let mut tx = db.transaction()?;
     tx.execute(
         "DELETE FROM vmotter.network_port_bindings WHERE port_id=$1",
         &[&attachment.port],
     )?;
     tx.execute(
-        "UPDATE vmotter.network_ports SET withdrawn_at=COALESCE(withdrawn_at,now()) WHERE id=$1",
-        &[&attachment.port],
+        "UPDATE vmotter.network_ports SET withdrawn_at=COALESCE(withdrawn_at,now()),
+            edge_withdrawal_required=edge_withdrawal_required OR $2 WHERE id=$1",
+        &[&attachment.port, &attachment.config.overlay_interface.is_some()],
     )?;
     tx.commit()?;
     Ok(())
+}
+
+pub(super) async fn gateway_port(app: &App, subnet: Uuid) -> Option<u16> {
+    vks_worker(&app.config, subnet)?;
+    super::project_gateway::verified_node_port(app, subnet).await.ok()
 }
 
 pub(super) async fn reconcile(app: App) {
@@ -378,6 +410,7 @@ pub(super) async fn reconcile(app: App) {
     loop {
         tick.tick().await;
         for &subnet in app.config.managed_subnets.keys() {
+            let node_port = gateway_port(&app, subnet).await;
             let runtime = runtime::Handle::current();
             let config = app.config.clone();
             let result = task::spawn_blocking(move || -> Result<()> {
@@ -395,7 +428,7 @@ pub(super) async fn reconcile(app: App) {
                 )?.map(Job::from) else { return Ok(()); };
                 let attached = attachment(&mut db, &config, &job)?.context("managed job lost its port")?;
                 let worker = config.workers.get(&job.host).context("worker is unavailable")?;
-                let desired = policy(&mut db, &attached, false)?;
+                let desired = policy(&mut db, &attached, false, node_port)?;
                 runtime.block_on(sync(&config, worker, &attached, &desired))
             }).await;
             match result {
@@ -450,12 +483,15 @@ mod tests {
         let job = attach_port(&mut tx, &job, subnet, request, "node", &[])
             .map_err(|(_, msg)| anyhow::anyhow!(msg))?;
         let port = job.network_port_id.context("job has no port")?;
+        let original_job = job.id;
         tx.commit()?;
         assert!(same_subnet(&job, Some(subnet))?);
         assert!(!same_subnet(&job, None)?);
         let policy = internal_network::compile_bridge_policy(
             &mut db,
             internal_network::BridgePolicyRequest {
+                overlay: None,
+                gateway_node_port: None,
                 subnet_id: subnet,
                 bridge: "vmo_test".into(),
                 gateway_mac: Some("02:00:00:00:00:01".into()),
@@ -478,6 +514,57 @@ mod tests {
         assert!(attach_port(&mut tx, &job, subnet, second, "node", &[]).is_err());
         tx.rollback()?;
         assert!(jobs::get_by_request(second)?.is_none());
+
+        // A stopped Worker cannot provide enough evidence to reuse an Edge-owned IP.
+        let subnets = BTreeSet::from([subnet]);
+        let leases = crate::edge::dhcp_reservations(&subnets, &[])?;
+        assert_eq!(leases[&subnet].reservations[0].address.to_string(), "172.30.2.2");
+        assert!(db.query_one(
+            "SELECT edge_withdrawal_required FROM vmotter.network_ports WHERE id=$1",
+            &[&port],
+        )?.get::<_, bool>(0));
+        db.execute(
+            "UPDATE vmotter.network_ports SET withdrawn_at=now()-interval '2 hours' WHERE id=$1",
+            &[&port],
+        )?;
+        db.execute("UPDATE vmotter.jobs SET deletion_state='deleted' WHERE id=$1", &[&original_job])?;
+        let mut tx = db.transaction()?;
+        crate::networking::ipam::reserve_address(&mut tx, subnet, second)?;
+        assert!(tx.query_opt(
+            "SELECT id FROM vmotter.network_ports WHERE request_id=$1", &[&second]
+        )?.is_none());
+        tx.rollback()?;
+        assert!(!db.query_one(
+            "SELECT released_at IS NOT NULL FROM vmotter.network_ports WHERE id=$1",
+            &[&port],
+        )?.get::<_, bool>(0));
+
+        let stale = crate::edge::withdrawals(&subnets)?[0];
+        let current = crate::edge::withdrawals(&subnets)?[0];
+        assert_eq!(current.port, port);
+        assert_ne!(stale.offer, current.offer);
+        let (generation, _) = crate::edge::policy()?;
+        let report = |proof: vmotter_edge::Withdrawal, applied: bool, generation: i64| {
+            let status = serde_json::from_value(serde_json::json!({
+                "applied": applied,
+                "generation": generation,
+                "http_routes": 0,
+                "tcp_routes": 0,
+                "withdrawn": [proof],
+            }))?;
+            crate::edge::report(status, false, None, &subnets)
+        };
+        report(stale, true, generation)?;
+        report(current, false, generation)?;
+        report(current, true, generation - 1)?;
+        report(vmotter_edge::Withdrawal { address: "172.30.2.3".parse()?, ..current }, true, generation)?;
+        assert!(db.query_one("SELECT edge_withdrawn_at IS NULL FROM vmotter.network_ports WHERE id=$1", &[&port])?.get::<_, bool>(0));
+        report(current, true, generation)?;
+        report(stale, true, generation)?;
+        let mut tx = db.transaction()?;
+        crate::networking::ipam::reserve_address(&mut tx, subnet, second)?;
+        assert_eq!(tx.query_one("SELECT host(address) FROM vmotter.network_ports WHERE request_id=$1", &[&second])?.get::<_, String>(0), "172.30.2.2");
+        tx.commit()?;
         Ok(())
     }
 }

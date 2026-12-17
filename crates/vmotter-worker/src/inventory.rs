@@ -13,6 +13,8 @@ pub struct Instance {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) lan_mac: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) management_mac: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ssh_host_key: Option<String>,
 }
 
@@ -63,6 +65,7 @@ pub(crate) fn instance_info(id: Uuid) -> Result<Instance> {
         state: field("State")?.into(),
         private_mac: None,
         lan_mac: None,
+        management_mac: None,
         ssh_host_key: None,
     })
 }

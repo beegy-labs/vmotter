@@ -125,6 +125,24 @@
     }
   }
 
+  async function downloadCiliumProfile(subnet) {
+    busy = true;
+    error = '';
+    try {
+      const profile = await api('/api/settings/vks-network/' + encodeURIComponent(subnet.id) + '/bundle');
+      const url = URL.createObjectURL(new Blob([JSON.stringify(profile, null, 2) + '\n'], { type: 'application/json' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'vmotter-vks-' + subnet.id + '.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+    }
+  }
+
   async function loadQuota() {
     try {
       quota = await api('/api/settings/project-quota/default');
@@ -206,7 +224,7 @@
               <div class="table-scroll">
                 <table class="admin-table" role={'table'}>
                   <thead role={'rowgroup'}><tr role={'row'}>
-                    {#each ['VPC', 'Subnet', 'Zone', 'IPv4 prefix', 'DHCP', 'VXLAN VNI'] as label}
+                    {#each ['VPC', 'Subnet', 'Zone', 'IPv4 prefix', 'DHCP', 'VXLAN VNI', 'IPs awaiting release'] as label}
                       <th role={'columnheader'} scope="col">{t(label)}</th>
                     {/each}
                   </tr></thead>
@@ -220,14 +238,19 @@
                           <td role={'cell'} data-label={t('IPv4 prefix')}><code>{subnet.prefix}</code></td>
                           <td role={'cell'} data-label={t('DHCP')}>{subnet.external_dhcp ? t('External DHCP') : '—'}</td>
                           <td role={'cell'} data-label={t('VXLAN VNI')}>
-                            {#if subnet.vni}<code>{subnet.vni}</code>
+                            {#if subnet.vni}
+                              <code>{subnet.vni}</code>
+                              {#if subnet.vks_profile_available}
+                                <button class="secondary" type="button" disabled={busy} onclick={() => downloadCiliumProfile(subnet)}>{t('Download Cilium profile')}</button>
+                              {/if}
                             {:else if !subnet.external_dhcp}
                               <button class="secondary" type="button" disabled={busy} onclick={() => reserveVni(subnet)}>{t('Reserve VNI')}</button>
                             {:else}—{/if}
                           </td>
+                          <td role={'cell'} data-label={t('IPs awaiting release')}>{subnet.pending_address_releases ?? '—'}</td>
                         </tr>
                       {:else}
-                        <tr role={'row'}><th role={'rowheader'} scope="row">{network.name}</th><td role={'cell'} colspan="5" class="muted">{t('No subnets registered.')}</td></tr>
+                        <tr role={'row'}><th role={'rowheader'} scope="row">{network.name}</th><td role={'cell'} colspan="6" class="muted">{t('No subnets registered.')}</td></tr>
                       {/each}
                     {/each}
                   </tbody>

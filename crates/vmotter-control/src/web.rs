@@ -23,6 +23,7 @@ use instances::{
     network_targets, sample_instance,
 };
 mod vks;
+mod vks_network;
 use vks::{
     get_worker_group, get_worker_rollout, kubeconfig, list_groups, list_worker_releases,
     resume_worker_rollout, set_worker_group, start_worker_rollout, worker_cluster_status,
@@ -126,6 +127,9 @@ struct Worker {
     storage: PathBuf,
     #[serde(default)]
     network: Option<String>,
+    management_network: Option<String>,
+    #[serde(default)]
+    management_routes: Vec<vmotter_worker::ManagementRoute>,
     #[serde(default)]
     lan_network: Option<String>,
     #[serde(default)]
@@ -146,6 +150,7 @@ struct Config {
     managed_subnets: BTreeMap<Uuid, managed_network::Subnet>,
     #[serde(default)]
     edge_dhcp_subnets: std::collections::BTreeSet<Uuid>,
+    vks_management_leases: Option<PathBuf>,
     #[serde(default)]
     reserved_networks: Vec<String>,
     project_gateway: Option<project_gateway::Settings>,
@@ -493,6 +498,8 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/fleet-hosts/{id}", axum::routing::put(fleet_registry::update_host))
                 .route("/settings/internal-network", get(internal_network::list).post(internal_network::register))
                 .route("/settings/project-quota/{project}", get(managed_network::project_quota).put(managed_network::update_project_quota))
+                .route("/settings/vks-network/{subnet}", get(vks_network::manifest))
+                .route("/settings/vks-network/{subnet}/bundle", get(vks_network::bundle))
                 .route("/settings/internal-network/bridge-policy", post(internal_network::bridge_policy))
                 .route("/settings/internal-network/security-group-rules", axum::routing::put(internal_network::change_rule))
                 .route("/settings/internal-network/ports", get(internal_network::list_ports).post(internal_network::reserve_port))

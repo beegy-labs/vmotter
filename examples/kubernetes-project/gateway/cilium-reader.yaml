@@ -1,0 +1,48 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vmotter-vks-cilium-reader
+  namespace: kube-system
+rules:
+  - apiGroups: [cilium.io]
+    resources: [ciliumnodeconfigs]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vmotter-vks-cilium-reader
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vmotter-vks-cilium-reader
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: vmotter-edge-gateway-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vmotter-vks-workload-guard-reader
+  namespace: vmotter-project-default
+rules:
+  - apiGroups: [cilium.io]
+    resources: [ciliumnetworkpolicies]
+    resourceNames: [vmotter-infrastructure-guard]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vmotter-vks-workload-guard-reader
+  namespace: vmotter-project-default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vmotter-vks-workload-guard-reader
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: vmotter-edge-gateway-reader

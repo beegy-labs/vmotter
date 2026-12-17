@@ -28,6 +28,8 @@
   let releases = $state({});
   let upgradeTargets = $state([]);
   let templates = $state([]);
+  let subnets = $state([]);
+  let subnetId = $state('');
   let configured = $state(false);
   let releaseId = $state('');
   let templateId = $state('');
@@ -70,6 +72,7 @@
       newName = groups.length ? '' : 'default';
       releaseId = availableReleases[0]?.[0] ?? '';
       desired = 2;
+      subnetId = '';
       selectDefaultTemplate();
     } else if (next === 'scale') {
       desired = group.desired_count + 1;
@@ -86,10 +89,11 @@
     if (refreshing) return;
     refreshing = true;
     try {
-      const [result, discovery, options, rollout, list] = await Promise.all([
-        api('/api/worker-group' + suffix), api('/api/worker-cluster'), api('/api/worker-templates'), api('/api/worker-group/rollout' + suffix), api('/api/worker-groups')
+      const [result, discovery, options, rollout, list, networks] = await Promise.all([
+        api('/api/worker-group' + suffix), api('/api/worker-cluster'), api('/api/worker-templates'), api('/api/worker-group/rollout' + suffix), api('/api/worker-groups'), api('/api/instance-subnets').catch(() => null)
       ]);
       groups = list;
+      if (networks) subnets = networks.filter((network) => network.vks_eligible);
       state = result.state;
       releases = result.releases;
       upgradeTargets = result.upgrade_targets ?? [];
@@ -127,7 +131,8 @@
           release_id: scaling ? group.release_id : releaseId,
           template_id: scaling ? group.template_id : selected.id,
           template_revision: scaling ? group.template_revision : selected.revision,
-          desired_count: desired
+          desired_count: desired,
+          subnet_id: (scaling ? group.subnet_id : subnetId) || undefined
         })
       });
       if (!scaling) groupName = newName;
@@ -253,6 +258,16 @@
         {#if view === 'create'}
           <label>{t('Group name')}<input bind:value={newName} maxlength="63" pattern={'[a-z0-9](([a-z0-9]|-){0,61}[a-z0-9])?'} placeholder="web" required disabled={busy} /></label>
           {#if groups.some(item => item.name === newName)}<p role="alert">{t('Group name already exists.')}</p>{/if}
+          {#if subnets.length}
+            <label>{t('Worker data network')}
+              <select bind:value={subnetId} disabled={busy}>
+                <option value="">{t('Default VKS network')}</option>
+                {#each subnets as subnet (subnet.id)}
+                  <option value={subnet.id}>{subnet.name} · {subnet.prefix}</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
           <label>{t('Worker release')}
             <select bind:value={releaseId} onchange={selectDefaultTemplate} required disabled={busy || Boolean(group)}>
               {#each availableReleases as [id, release] (id)}
@@ -351,6 +366,7 @@
       {#if group}
         <div><dt>{t('Worker release')}</dt><dd>{releases[group.release_id]?.kubernetes ?? group.release_id}</dd></div>
         <div><dt>{t('Workers ready')}</dt><dd>{cluster.reachable ? ready : '—'} / {group.desired_count}</dd></div>
+        <div><dt>{t('Worker data network')}</dt><dd>{group.subnet_id ? (subnets.find((subnet) => subnet.id === group.subnet_id)?.name ?? group.subnet_id) : t('Default VKS network')}</dd></div>
       {/if}
     </dl>
   {/if}

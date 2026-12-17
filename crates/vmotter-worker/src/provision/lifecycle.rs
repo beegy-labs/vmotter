@@ -1,4 +1,4 @@
-use super::{Reservation, domain_name, validate_name};
+use super::{Reservation, domain_name, provisioned, validate_name};
 use crate::inventory::{Instance, instance_info, instances, virsh};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -57,13 +57,21 @@ fn power_checked(
         "libvirt name does not match the reserved VM"
     );
     let id = reserved.id.to_string();
+    let running = |instance: Instance| {
+        if let Some(port) = &reserved.bridge_attachment {
+            crate::bridge_policy::restore_attachment(&port.bridge, &port.interface, &port.mac)?;
+            return provisioned(instance, &reserved, &directory);
+        }
+        Ok(instance)
+    };
 
     if managed_worker.is_some() {
         virsh(&["autostart", &id]).context("enable automatic start of the Kubernetes worker VM")?;
     }
 
     match (action, instance.state.as_str()) {
-        (PowerAction::Start, "running") | (PowerAction::Stop, "shut off") => return Ok(instance),
+        (PowerAction::Start, "running") => return running(instance),
+        (PowerAction::Stop, "shut off") => return Ok(instance),
         (PowerAction::Start, "shut off") => {
             virsh(&["start", &id])?;
         }
@@ -90,7 +98,7 @@ fn power_checked(
         }
         _ => anyhow::bail!("power operation is unavailable in state {}", instance.state),
     }
-    instance_info(reserved.id)
+    running(instance_info(reserved.id)?)
 }
 
 /// Delete only a guest with the exact recorded VMOtter reservation.

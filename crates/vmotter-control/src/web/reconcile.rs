@@ -1,4 +1,5 @@
 use super::*;
+use std::net::Ipv4Addr;
 
 pub(super) async fn reconcile_worker_cluster(
     app: &App,
@@ -211,7 +212,8 @@ async fn reconcile_worker_membership(
             job.worker_group_id.as_deref(),
         )
         .await?;
-    if member.as_ref().is_some_and(|member| member.ready) {
+    let managed_network = job.network_port_id.is_some();
+    if !managed_network && member.as_ref().is_some_and(|member| member.ready) {
         return Ok(member);
     }
 
@@ -232,13 +234,37 @@ async fn reconcile_worker_membership(
         .get(&job.host)
         .context("worker host is unavailable")?;
     ensure_worker_running(&app.config, worker, &job.name, vm).await?;
+    if let Some(ready) = member.as_ref().filter(|member| member.ready) {
+        let mac = job.result.as_ref()
+            .and_then(|result| result["management_mac"].as_str())
+            .context("managed VKS worker has no management NIC identity")?;
+        let leases = app.config.vks_management_leases.as_ref()
+            .context("VKS management DHCP leases are not configured")?;
+        let address = crate::dns::reserved_address(leases, vm, mac)?
+            .context("waiting for the worker management DHCP lease")?;
+        ensure!(
+            ready.internal_ipv4 == Some(address),
+            "Kubernetes InternalIP differs from the worker management DHCP lease"
+        );
+        return Ok(member);
+    }
     if member.is_some() {
         let (target, access, _permit) = worker_ssh_session(app, job.id, vm).await?;
         access.configure_worker_boot(&target).await?;
         return Ok(member);
     }
     let (target, access, _permit) = worker_ssh_session(app, job.id, vm).await?;
-    let node_ip = if let Some(tailnet) = cluster.tailnet() {
+    let node_ip = if managed_network {
+        ensure!(
+            job.result.as_ref().is_some_and(|result| result["management_mac"].is_string()),
+            "managed VKS worker has no management NIC identity"
+        );
+        let ip = access.worker_node_ip(&target, "management0").await?;
+        ensure!(ip == target.ip, "the kubelet address differs from the reserved management lease");
+        let api_host = cluster.api_host().context("the VKS API endpoint is not configured")?;
+        access.check_worker_management_route(&target, api_host).await?;
+        Some(ip)
+    } else if let Some(tailnet) = cluster.tailnet() {
         let ip = match access.worker_tailnet_ip(&target).await? {
             Some(ip) => ip,
             None => {
@@ -259,7 +285,37 @@ async fn reconcile_worker_membership(
         None
     };
     access.configure_worker_boot(&target).await?;
-    let config = cluster.join_config(&job.name, vm, node_ip).await?;
+    let subnet = if let Some(port) = job.network_port_id {
+        let job_id = job.id;
+        let (subnet, data_ip) = task::spawn_blocking(move || -> Result<(Uuid, Ipv4Addr)> {
+            let row = crate::storage::connect()?.query_opt(
+                "SELECT p.subnet_id, host(p.address) FROM vmotter.network_ports p
+                 JOIN vmotter.jobs j ON j.network_port_id=p.id
+                 JOIN vmotter.worker_group g ON g.id=j.worker_group_id AND g.subnet_id=p.subnet_id
+                 WHERE p.id=$1 AND j.id=$2 AND p.released_at IS NULL AND p.withdrawn_at IS NULL",
+                &[&port, &job_id],
+            )?.context("the managed VKS worker has no reserved data subnet")?;
+            Ok((row.get(0), row.get::<_, String>(1).parse()?))
+        }).await??;
+        ensure!(
+            task::spawn_blocking(move || edge::managed_lease_confirmed(port)).await??,
+            "waiting for the Edge to confirm the VKS data DHCP lease"
+        );
+        ensure!(
+            access.worker_node_ip(&target, "data0").await? == data_ip,
+            "worker data NIC address differs from its IPAM reservation"
+        );
+        super::vks_network::verify(app, subnet).await?;
+        Some(subnet)
+    } else {
+        None
+    };
+    let config = cluster.join_config(&job.name, vm, node_ip, subnet).await?;
     access.join_worker(&target, &config).await?;
-    cluster.member(&job.name, vm, None).await
+    if managed_network {
+        // The next pass verifies that Kubernetes observed the management address.
+        Ok(None)
+    } else {
+        cluster.member(&job.name, vm, None).await
+    }
 }

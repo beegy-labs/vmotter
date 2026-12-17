@@ -13,8 +13,14 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct BridgePolicy {
     bridge: String,
+    #[serde(default)]
+    overlay: Option<String>,
+    #[serde(default)]
+    gateway_via_overlay: bool,
     ports: Vec<Port>,
     flows: Vec<Flow>,
+    #[serde(default)]
+    gateway_ports: Vec<GatewayPort>,
     #[serde(default)]
     dhcp: Option<Dhcp>,
 }
@@ -35,6 +41,18 @@ struct Port {
     mac: String,
     #[serde(default)]
     dns_label: Option<String>,
+    #[serde(default)]
+    remote: bool,
+    #[serde(default)]
+    vks: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatewayPort {
+    destination: String,
+    port: u16,
+    until: u64,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +96,15 @@ impl BridgePolicy {
             self.ports.len() <= 256 && self.flows.len() <= 4096,
             "bridge policy exceeds limits"
         );
+        ensure!(
+            self.overlay
+                .as_ref()
+                .is_none_or(|name| name.starts_with("vmx_") && safe_interface(name))
+                && (!self.gateway_via_overlay || (self.overlay.is_some() && self.dhcp.is_some()))
+                && self.gateway_ports.len() <= 256
+                && (self.gateway_ports.is_empty() || self.gateway_via_overlay),
+            "invalid bridge overlay policy"
+        );
         let service_port = self.service_port();
         let mut interfaces = HashSet::new();
         let mut addresses = HashSet::new();
@@ -88,6 +115,8 @@ impl BridgePolicy {
                 safe_interface(&port.interface)
                     && port.interface != self.bridge
                     && port.interface != service_port
+                    && self.overlay.as_ref() != Some(&port.interface)
+                    && (!port.remote || self.overlay.is_some())
                     && port.address.is_private()
                     && safe_mac(&port.mac)
                     && interfaces.insert(&port.interface)
@@ -143,6 +172,7 @@ impl BridgePolicy {
         let mut rules = format!(
             "add table bridge {table}\ndelete table bridge {table}\ntable bridge {table} {{\n"
         );
+        self.gateway_set(&mut rules)?;
         writeln!(
             rules,
             "chain input {{ type filter hook input priority filter; policy accept; meta ibrname \"{}\" drop; }}",
@@ -158,6 +188,14 @@ impl BridgePolicy {
             "chain forward {{ type filter hook forward priority filter; policy accept;"
         )?;
         self.service_rules(&mut rules)?;
+        self.gateway_rules(&mut rules)?;
+        for port in self.ports.iter().filter(|port| port.vks) {
+            writeln!(
+                rules,
+                "meta ibrname \"{}\" meta obrname \"{}\" oifname \"{}\" ether daddr {} meta l4proto {{ tcp, udp }} th dport 30000-32767 drop",
+                self.bridge, self.bridge, self.wire_interface(port), port.mac
+            )?;
+        }
         for flow in &self.flows {
             ensure!(
                 flow.source != flow.destination && flow.port != 0,
@@ -173,6 +211,10 @@ impl BridgePolicy {
                 .iter()
                 .find(|port| port.interface == flow.destination)
                 .context("unknown destination port")?;
+            ensure!(
+                !(src.remote && dst.remote),
+                "a forwarded security rule must have a local endpoint"
+            );
             let proto = match flow.protocol {
                 Protocol::Tcp => "tcp",
                 Protocol::Udp => "udp",
@@ -184,8 +226,8 @@ impl BridgePolicy {
                     "meta ibrname \"{}\" meta obrname \"{}\" iifname \"{}\" oifname \"{}\" ether saddr {} ether daddr {{ {}, ff:ff:ff:ff:ff:ff }} arp saddr ether {} arp saddr ip {} arp daddr ip {} accept",
                     self.bridge,
                     self.bridge,
-                    sender.interface,
-                    receiver.interface,
+                    self.wire_interface(sender),
+                    self.wire_interface(receiver),
                     sender.mac,
                     receiver.mac,
                     sender.mac,
@@ -198,8 +240,8 @@ impl BridgePolicy {
                 "meta ibrname \"{}\" meta obrname \"{}\" iifname \"{}\" oifname \"{}\" ether saddr {} ether daddr {} ip saddr {} ip daddr {} {proto} dport {} ct direction original ct state {{ new, established }} accept",
                 self.bridge,
                 self.bridge,
-                src.interface,
-                dst.interface,
+                self.wire_interface(src),
+                self.wire_interface(dst),
                 src.mac,
                 dst.mac,
                 src.address,
@@ -211,8 +253,8 @@ impl BridgePolicy {
                 "meta ibrname \"{}\" meta obrname \"{}\" iifname \"{}\" oifname \"{}\" ether saddr {} ether daddr {} ip saddr {} ip daddr {} {proto} sport {} ct direction reply ct state established accept",
                 self.bridge,
                 self.bridge,
-                dst.interface,
-                src.interface,
+                self.wire_interface(dst),
+                self.wire_interface(src),
                 dst.mac,
                 src.mac,
                 dst.address,
@@ -225,7 +267,88 @@ impl BridgePolicy {
         Ok(rules)
     }
     fn service_port(&self) -> String {
+        if self.gateway_via_overlay {
+            return self.overlay.clone().unwrap_or_default();
+        }
         format!("vms_{}", self.bridge.strip_prefix("vmo_").unwrap_or(""))
+    }
+
+    fn wire_interface<'a>(&'a self, port: &'a Port) -> &'a str {
+        if port.remote {
+            self.overlay.as_deref().expect("validated overlay")
+        } else {
+            &port.interface
+        }
+    }
+
+    fn gateway_rules(&self, rules: &mut String) -> Result<()> {
+        if self.gateway_ports.is_empty() {
+            return Ok(());
+        }
+        let gateway = self.dhcp.as_ref().context("gateway identity is missing")?;
+        let service = self.service_port();
+        for entry in &self.gateway_ports {
+            ensure!(
+                (30000..=32767).contains(&entry.port),
+                "use the allocated Kubernetes NodePort"
+            );
+            let destination = self
+                .ports
+                .iter()
+                .find(|port| port.interface == entry.destination && !port.remote)
+                .context("the NodePort must belong to a local reserved NIC")?;
+            writeln!(
+                rules,
+                "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" iifname \"{service}\" oifname \"{tap}\" ether saddr {edge_mac} ether daddr {mac} ip saddr {edge} ip daddr {ip} tcp dport {port} ct direction original ct state {{ new, established }} oifname . tcp dport @gateway_lease accept",
+                bridge = self.bridge,
+                tap = destination.interface,
+                edge_mac = gateway.mac,
+                mac = destination.mac,
+                edge = gateway.gateway,
+                ip = destination.address,
+                port = entry.port,
+            )?;
+            writeln!(
+                rules,
+                "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" iifname \"{tap}\" oifname \"{service}\" ether saddr {mac} ether daddr {edge_mac} ip saddr {ip} ip daddr {edge} tcp sport {port} ct direction reply ct state established iifname . tcp sport @gateway_lease accept",
+                bridge = self.bridge,
+                tap = destination.interface,
+                edge_mac = gateway.mac,
+                mac = destination.mac,
+                edge = gateway.gateway,
+                ip = destination.address,
+                port = entry.port,
+            )?;
+            writeln!(
+                rules,
+                "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" oifname \"{tap}\" tcp dport {port} drop",
+                bridge = self.bridge,
+                tap = destination.interface,
+                port = entry.port,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn gateway_set(&self, rules: &mut String) -> Result<()> {
+        if self.gateway_ports.is_empty() { return Ok(()); }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        let mut elements = std::collections::BTreeMap::new();
+        for entry in &self.gateway_ports {
+            ensure!(safe_interface(&entry.destination), "invalid gateway interface");
+            if let Some(seconds) = entry.until.checked_sub(now).filter(|seconds| (1..=65).contains(seconds)) {
+                elements.insert((&entry.destination, entry.port), seconds);
+            }
+        }
+        writeln!(rules, "set gateway_lease {{ type ifname . inet_service; flags timeout;")?;
+        if !elements.is_empty() {
+            let entries = elements.into_iter().map(|((tap, port), seconds)| {
+                format!("\"{tap}\" . {port} timeout {seconds}s")
+            }).collect::<Vec<_>>().join(", ");
+            writeln!(rules, "elements = {{ {entries} }}")?;
+        }
+        writeln!(rules, "}}")?;
+        Ok(())
     }
 
     fn service_rules(&self, rules: &mut String) -> Result<()> {
@@ -239,7 +362,7 @@ impl BridgePolicy {
             address,
             mac,
             ..
-        } in &self.ports
+        } in self.ports.iter().filter(|port| !port.remote)
         {
             let request = format!(
                 "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" iifname \"{interface}\" oifname \"{service}\" ether saddr {mac}"
@@ -276,12 +399,28 @@ impl BridgePolicy {
                     "{response} ether daddr {mac} ip saddr {gateway} ip daddr {address} {protocol} sport 53 ct state established accept"
                 )?;
             }
+            if self.gateway_via_overlay {
+                // The bridge verifies the guest and the next hop. Only Edge may
+                // decide whether the packet can enter an external network.
+                writeln!(
+                    rules,
+                    "{request} ether daddr {gateway_mac} ip saddr {address} ct direction original ct state {{ new, established }} accept"
+                )?;
+                writeln!(
+                    rules,
+                    "{response} ether daddr {mac} ip daddr {address} ct direction reply ct state {{ established, related }} accept"
+                )?;
+            }
         }
         Ok(())
     }
 
     fn dnsmasq(&self) -> Result<String> {
         self.validate()?;
+        ensure!(
+            !self.gateway_via_overlay && self.ports.iter().all(|port| !port.remote),
+            "DHCP on a multi-host bridge is owned by Edge"
+        );
         let dhcp = self
             .dhcp
             .as_ref()
@@ -317,6 +456,8 @@ pub(crate) struct Attachment {
     pub bridge: String,
     pub interface: String,
     pub mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u64>,
 }
 
 pub(crate) fn prepare_attachment(path: &Path, interface: &str) -> Result<(Attachment, String)> {
@@ -329,7 +470,7 @@ pub(crate) fn prepare_attachment(path: &Path, interface: &str) -> Result<(Attach
     let port = policy
         .ports
         .iter()
-        .find(|port| port.interface == interface)
+        .find(|port| port.interface == interface && !port.remote)
         .context("tap has no active reservation in this policy")?;
     ensure!(
         policy.dhcp.is_some(),
@@ -347,6 +488,42 @@ pub(crate) fn prepare_attachment(path: &Path, interface: &str) -> Result<(Attach
     );
     let dhcp = policy.dhcp.as_ref().context("missing DHCP configuration")?;
     let service = policy.service_port();
+    if policy.gateway_via_overlay {
+        let state = crate::inventory::run(
+            "10s",
+            "ip",
+            &["-json", "-details", "link", "show", "dev", &service],
+        )?;
+        let state: serde_json::Value = serde_json::from_str(&state)?;
+        ensure!(
+            state[0]["linkinfo"]["info_kind"] == "vxlan"
+                && state[0]["master"] == policy.bridge
+                && state[0]["ifalias"]
+                    .as_str()
+                    .is_some_and(|alias| alias.starts_with("vmotter-vxlan:")),
+            "Edge DHCP must arrive on the managed subnet's VXLAN port"
+        );
+        let host_ips = crate::inventory::run(
+            "10s",
+            "ip",
+            &["-4", "-o", "address", "show", "dev", &policy.bridge],
+        )?;
+        ensure!(
+            host_ips.trim().is_empty(),
+            "a Worker bridge must not own the Edge gateway address"
+        );
+        let mtu = state[0]["mtu"].as_u64().filter(|mtu| (576..=65535).contains(mtu))
+            .context("the VXLAN interface has no usable MTU")?;
+        return Ok((
+            Attachment {
+                bridge: policy.bridge,
+                interface: port.interface.clone(),
+                mac: port.mac.to_ascii_lowercase(),
+                mtu: Some(mtu),
+            },
+            rules,
+        ));
+    }
     let host_veth = crate::inventory::run(
         "10s",
         "ip",
@@ -421,6 +598,7 @@ pub(crate) fn prepare_attachment(path: &Path, interface: &str) -> Result<(Attach
             bridge: policy.bridge,
             interface: port.interface.clone(),
             mac: port.mac.to_ascii_lowercase(),
+            mtu: None,
         },
         rules,
     ))
@@ -428,6 +606,63 @@ pub(crate) fn prepare_attachment(path: &Path, interface: &str) -> Result<(Attach
 
 pub fn apply_bridge_policy(path: &Path, check: bool) -> Result<()> {
     apply_rules(&render_bridge_policy(path)?, check)
+}
+
+pub(crate) fn restore_attachment(bridge: &str, interface: &str, mac: &str) -> Result<()> {
+    ensure!(bridge.starts_with("vmo_") && safe_interface(bridge), "invalid managed bridge");
+    let root = Path::new("/var/lib/vmotter/isolated-network").join(bridge);
+    ensure!(!root.is_symlink(), "managed bridge directory cannot be a symlink");
+    let lock = std::fs::OpenOptions::new().write(true).open(root.join("sync.lock"))?;
+    lock.lock()?;
+    let path = root.join("policy.json");
+    ensure!(!path.is_symlink(), "managed bridge policy cannot be a symlink");
+    let policy: BridgePolicy = serde_json::from_reader(std::fs::File::open(path)?)?;
+    ensure!(
+        policy.bridge == bridge && policy.ports.iter().any(|port| {
+            !port.remote && port.interface == interface && port.mac.eq_ignore_ascii_case(mac)
+        }),
+        "the active network policy lacks the reserved VM NIC"
+    );
+    if !policy.gateway_via_overlay {
+        let unit = format!("vmotter-isolated-{bridge}.service");
+        crate::inventory::run("10s", "systemctl", &["is-active", "--quiet", &unit])?;
+    }
+    apply_rules(&policy.render()?, false)
+}
+
+pub fn sync_overlay_bridge(bridge: &str, input: impl Read) -> Result<()> {
+    ensure!(bridge.starts_with("vmo_") && safe_interface(bridge), "invalid managed bridge");
+    let mut bytes = Vec::new();
+    input.take(524_289).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 524_288, "managed bridge policy exceeds the input limit");
+    let policy: BridgePolicy = serde_json::from_slice(&bytes)?;
+    ensure!(policy.bridge == bridge && policy.gateway_via_overlay, "expected a managed Edge-owned bridge policy");
+    let overlay = policy.overlay.as_deref().context("missing VXLAN policy interface")?;
+    let state: serde_json::Value = serde_json::from_str(&crate::inventory::run("5s", "ip", &[
+        "-j", "-d", "link", "show", "dev", overlay,
+    ])?)?;
+    ensure!(state[0]["master"] == bridge && state[0]["linkinfo"]["info_kind"] == "vxlan"
+        && state[0]["ifalias"].as_str().is_some_and(|name| name.starts_with("vmotter-vxlan:")),
+        "install the verified VXLAN interface before applying its port policy");
+    let root = Path::new("/var/lib/vmotter/isolated-network").join(bridge);
+    ensure!(!root.is_symlink(), "managed bridge directory cannot be a symlink");
+    std::fs::create_dir_all(&root)?;
+    ensure!(!root.join("dnsmasq.conf").exists(), "the Worker cannot run DHCP for an Edge-managed bridge");
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(root.join("sync.lock"))?;
+    lock.lock()?;
+    let path = root.join("policy.json");
+    ensure!(!path.is_symlink(), "managed bridge policy cannot be a symlink");
+    let mut candidate = tempfile::NamedTempFile::new_in(&root)?;
+    candidate.write_all(&bytes)?;
+    candidate.as_file().sync_all()?;
+    apply_rules(&policy.render()?, false)?;
+    if let Err(error) = candidate.persist(&path) {
+        if path.is_file() {
+            apply_bridge_policy(&path, false).context("restore the previous overlay port policy")?;
+        }
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 pub fn sync_isolated_bridge(bridge: &str, input: impl Read) -> Result<()> {
@@ -562,6 +797,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overlay_flows_pin_endpoint_identities_and_nodeport_is_reachable_only_from_edge() {
+        let policy: BridgePolicy = serde_json::from_value(serde_json::json!({
+            "bridge":"vmo_demo", "overlay":"vmx_demo", "gateway_via_overlay":true,
+            "dhcp":{"gateway":"172.30.1.1","prefix":24,"mac":"02:00:00:00:00:01"},
+            "ports":[
+                {"interface":"vmp_local","address":"172.30.1.2","mac":"02:00:00:00:00:02","vks":true},
+                {"interface":"vmp_remote","address":"172.30.1.3","mac":"02:00:00:00:00:03","remote":true}
+            ],
+            "flows":[{"source":"vmp_remote","destination":"vmp_local","protocol":"tcp","port":443}],
+            "gateway_ports":[{"destination":"vmp_local","port":31872,"until":0}]
+        })).unwrap();
+        let rendered = policy.render().unwrap();
+        assert!(rendered.lines().any(|line| {
+            line.contains("iifname \"vmx_demo\" oifname \"vmp_local\"")
+                && line.contains("ip saddr 172.30.1.3 ip daddr 172.30.1.2 tcp dport 443")
+        }));
+        assert!(
+            rendered
+                .lines()
+                .filter(|line| line.contains("tcp dport 31872") && line.ends_with("accept"))
+                .all(|line| line.contains("ether saddr 02:00:00:00:00:01")
+                    && line.contains("ip saddr 172.30.1.1"))
+        );
+        assert!(rendered.contains("tcp dport 31872 drop"));
+        assert!(!rendered.contains("elements ="));
+        assert!(rendered.contains("th dport 30000-32767 drop"));
+        assert!(!rendered.contains("vmp_remote\""));
+        assert!(rendered.lines().any(|line| {
+            line.contains("iifname \"vmp_local\" oifname \"vmx_demo\" ether saddr 02:00:00:00:00:02")
+                && line.contains("ether daddr 02:00:00:00:00:01 ip saddr 172.30.1.2 ct direction original")
+        }));
+        assert!(policy.dnsmasq().is_err());
+    }
+
+    #[test]
     fn dhcp_uses_the_namespace_veth_and_cannot_use_a_guest_port() {
         let mut policy: BridgePolicy = serde_json::from_value(serde_json::json!({
             "bridge": "vmo_test",
@@ -571,6 +841,7 @@ mod tests {
         })).unwrap();
         let rules = policy.render().unwrap();
         assert!(policy.dnsmasq().unwrap().starts_with("interface=svc0\n"));
+        assert!(!rules.contains("ct direction original"));
         assert!(rules.lines().any(
             |line| line.contains("iifname \"vmp_test\" oifname \"vms_test\"")
                 && line.contains("udp sport 68 udp dport 67 accept")

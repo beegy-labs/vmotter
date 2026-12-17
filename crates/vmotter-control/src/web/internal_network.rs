@@ -65,18 +65,10 @@ pub(super) fn valid_prefix(value: &str) -> bool {
     bits <= 32 && u32::from(ip).trailing_zeros() >= u32::from(32 - bits)
 }
 
-pub(super) fn require_legacy_placement(subnet_id: Option<Uuid>) -> Result<(), ApiError> {
-    if subnet_id.is_some() {
-        return Err((
-            StatusCode::CONFLICT,
-            "Managed subnets are not ready for workload placement.",
-        ));
-    }
-    Ok(())
-}
-
 pub(super) async fn list(State(app): State<App>) -> Result<Json<Value>, ApiError> {
     let enabled = !app.config.managed_subnets.is_empty();
+    let vks_subnets: Vec<_> = app.config.managed_subnets.keys().copied()
+        .filter(|id| super::managed_network::vks_worker(&app.config, *id).is_some()).collect();
     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let row = crate::storage::connect()?.query_one(
             "SELECT jsonb_build_object(
@@ -84,7 +76,11 @@ pub(super) async fn list(State(app): State<App>) -> Result<Json<Value>, ApiError
                 'regions', (SELECT COALESCE(jsonb_agg(r ORDER BY r.name), '[]') FROM vmotter.network_regions r),
                 'zones', (SELECT COALESCE(jsonb_agg(z ORDER BY z.name, z.id), '[]') FROM vmotter.network_zones z),
                 'vpcs', (SELECT COALESCE(jsonb_agg(v ORDER BY v.name, v.id), '[]') FROM vmotter.vpcs v WHERE v.project_id = 'default'),
-                'subnets', (SELECT COALESCE(jsonb_agg(s ORDER BY s.name, s.id), '[]')
+                'subnets', (SELECT COALESCE(jsonb_agg(to_jsonb(s) || jsonb_build_object(
+                                'vks_profile_available', s.id=ANY($2) AND s.vni IS NOT NULL,
+                                'pending_address_releases', (SELECT count(*) FROM vmotter.network_ports p
+                                    WHERE p.subnet_id=s.id AND p.released_at IS NULL AND p.withdrawn_at IS NOT NULL)
+                            ) ORDER BY s.name, s.id), '[]')
                             FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id = s.vpc_id
                             WHERE v.project_id = 'default'),
                 'exclusions', (SELECT COALESCE(jsonb_agg(prefix ORDER BY prefix), '[]') FROM vmotter.network_exclusions),
@@ -93,7 +89,7 @@ pub(super) async fn list(State(app): State<App>) -> Result<Json<Value>, ApiError
                 'security_group_rules', (SELECT COALESCE(jsonb_agg(r ORDER BY r.group_id, r.peer_id, r.direction, r.protocol, r.port), '[]')
                     FROM vmotter.security_group_rules r JOIN vmotter.vpcs v ON v.id = r.vpc_id WHERE v.project_id = 'default')
             )",
-            &[&enabled],
+            &[&enabled, &vks_subnets],
         )?;
         Ok(Json(row.get(0)))
     })
@@ -265,37 +261,7 @@ pub(super) fn reserve_address(
     )
     .map_err(internal)?
     .ok_or((StatusCode::NOT_FOUND, "Subnet not found."))?;
-    tx.execute(
-        "UPDATE vmotter.network_ports p SET released_at=now() FROM vmotter.jobs j
-             WHERE p.subnet_id=$1 AND j.network_port_id=p.id AND j.deletion_state='deleted'
-               AND p.released_at IS NULL AND p.withdrawn_at < now() - interval '1 hour'",
-        &[&subnet_id],
-    )
-    .map_err(internal)?;
-
-    // Test the first usable address after the gateway, then the address
-    // following each live reservation. This also finds holes after release.
-    tx.execute(
-            "WITH candidates AS (
-                SELECT network(prefix)::inet + 2 AS address FROM vmotter.subnets WHERE id = $1
-                UNION ALL
-                SELECT address + 1 FROM vmotter.network_ports WHERE subnet_id = $1 AND released_at IS NULL
-            ), free AS (
-                SELECT set_masklen(c.address, 32) AS address
-                FROM candidates c JOIN vmotter.subnets s ON s.id = $1
-                WHERE set_masklen(c.address, 32) < set_masklen(broadcast(s.prefix), 32)
-                  AND NOT EXISTS (
-                    SELECT 1 FROM vmotter.network_ports p
-                    WHERE p.subnet_id = s.id AND p.address = set_masklen(c.address, 32) AND p.released_at IS NULL
-                  )
-                ORDER BY c.address LIMIT 1
-            )
-            INSERT INTO vmotter.network_ports (request_id, subnet_id, address, mac)
-            SELECT $2::uuid, $1, address,
-                ('02' || substr(md5($2::uuid::text), 1, 10))::macaddr
-            FROM free ON CONFLICT (request_id) DO NOTHING",
-            &[&subnet_id, &request_id],
-        ).map_err(registration_error)?;
+    crate::networking::ipam::reserve_address(tx, subnet_id, request_id).map_err(registration_error)?;
     Ok(())
 }
 
@@ -308,7 +274,7 @@ pub(super) async fn reserve_port(
         reserve_address(&mut tx, request.subnet_id, request.request_id)?;
         let row = tx
             .query_opt(
-                "SELECT p.subnet_id, p.released_at IS NOT NULL, to_jsonb(p)
+                "SELECT p.subnet_id, (p.released_at IS NOT NULL OR p.withdrawn_at IS NOT NULL), to_jsonb(p)
              FROM vmotter.network_ports p WHERE p.request_id = $1",
                 &[&request.request_id],
             )
@@ -336,13 +302,14 @@ pub(super) async fn release_port(
         let mut client = crate::storage::connect().map_err(internal)?;
         let mut tx = client.transaction().map_err(internal)?;
         let port = tx.query_opt(
-            "SELECT p.subnet_id FROM vmotter.network_ports p JOIN vmotter.subnets s ON s.id=p.subnet_id
+            "SELECT p.subnet_id, p.edge_withdrawal_required, p.released_at IS NOT NULL FROM vmotter.network_ports p JOIN vmotter.subnets s ON s.id=p.subnet_id
              JOIN vmotter.vpcs v ON v.id=s.vpc_id WHERE p.id=$1 AND v.project_id='default' FOR UPDATE OF p",
             &[&id],
         ).map_err(internal)?.ok_or((StatusCode::NOT_FOUND, "Port not found."))?;
-        if app.config.edge_dhcp_subnets.contains(&port.get::<_, Uuid>(0)) {
-            return Err((StatusCode::CONFLICT, "Wait for Edge DHCP withdrawal before releasing this port."));
+        if port.get::<_, bool>(2) {
+            return Ok(());
         }
+        let edge_owned = port.get::<_, bool>(1) || app.config.edge_dhcp_subnets.contains(&port.get::<_, Uuid>(0));
         if tx.query_opt("SELECT id FROM vmotter.jobs WHERE network_port_id=$1", &[&id]).map_err(internal)?.is_some() {
             return Err((StatusCode::CONFLICT, "Delete the managed VM to release this port."));
         }
@@ -357,10 +324,13 @@ pub(super) async fn release_port(
             return Err((StatusCode::CONFLICT, "Wait for the worker to confirm that the bound VM was removed."));
         }
         tx.execute("DELETE FROM vmotter.network_port_bindings WHERE port_id=$1", &[&id]).map_err(internal)?;
-        tx.execute(
-            "UPDATE vmotter.network_ports SET released_at=coalesce(released_at, now()) WHERE id=$1",
-            &[&id],
-        ).map_err(internal)?;
+        let release = if edge_owned {
+            "UPDATE vmotter.network_ports SET edge_withdrawal_required=true,
+                withdrawn_at=coalesce(withdrawn_at, now()) WHERE id=$1"
+        } else {
+            "UPDATE vmotter.network_ports SET released_at=now() WHERE id=$1"
+        };
+        tx.execute(release, &[&id]).map_err(internal)?;
         tx.commit().map_err(internal)
     }).await.map_err(internal)??;
     Ok(StatusCode::NO_CONTENT)
@@ -427,7 +397,7 @@ pub(super) async fn set_port_group(
             "SELECT p.id FROM vmotter.network_ports p JOIN vmotter.subnets s ON s.id = p.subnet_id
              JOIN vmotter.vpcs v ON v.id = s.vpc_id
              JOIN vmotter.security_groups g ON g.vpc_id = v.id
-             WHERE p.id = $1 AND g.id = $2 AND p.released_at IS NULL AND v.project_id = 'default'
+             WHERE p.id = $1 AND g.id = $2 AND p.released_at IS NULL AND p.withdrawn_at IS NULL AND v.project_id = 'default'
              FOR UPDATE OF p",
             &[&id, &input.group_id],
         )
@@ -458,6 +428,20 @@ pub(super) struct BridgePolicyRequest {
     pub(super) bridge: String,
     pub(super) gateway_mac: Option<String>,
     pub(super) ports: std::collections::BTreeMap<Uuid, String>,
+    pub(super) overlay: Option<OverlayWorker>,
+    #[serde(skip)]
+    pub(super) gateway_node_port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OverlayWorker {
+    pub(super) host_id: Uuid,
+    pub(super) interface: String,
+    #[serde(default)]
+    pub(super) gateway: bool,
+    #[serde(default)]
+    pub(super) vks_gateway: bool,
 }
 
 fn interface_name(name: &str) -> bool {
@@ -469,7 +453,8 @@ fn interface_name(name: &str) -> bool {
 }
 
 pub(super) async fn bridge_policy(
-    Json(input): Json<BridgePolicyRequest>,
+    State(app): State<App>,
+    Json(mut input): Json<BridgePolicyRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let distinct = input
         .ports
@@ -488,6 +473,25 @@ pub(super) async fn bridge_policy(
             "Use a dedicated VMOtter bridge and distinct port interface names.",
         ));
     }
+    if let Some(overlay) = &input.overlay {
+        if !interface_name(&overlay.interface)
+            || !overlay.interface.starts_with("vmx_")
+            || (overlay.gateway && input.gateway_mac.is_none())
+            || (overlay.vks_gateway && !overlay.gateway)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Use a dedicated VXLAN port and declare the Edge gateway MAC.",
+            ));
+        }
+        if overlay.vks_gateway {
+            input.gateway_node_port = Some(
+                super::project_gateway::verified_node_port(&app, input.subnet_id)
+                    .await
+                    .map_err(internal)?,
+            );
+        }
+    }
     tokio::task::spawn_blocking(move || {
         let mut db = crate::storage::connect().map_err(internal)?;
         compile_bridge_policy(&mut db, input).map(Json)
@@ -501,16 +505,38 @@ pub(super) fn compile_bridge_policy(
     input: BridgePolicyRequest,
 ) -> Result<Value, ApiError> {
     let ports = serde_json::to_value(&input.ports).map_err(internal)?;
+    let worker = input.overlay.as_ref().map(|overlay| overlay.host_id);
+    let overlay = input
+        .overlay
+        .as_ref()
+        .map(|overlay| overlay.interface.as_str());
+    let gateway = input
+        .overlay
+        .as_ref()
+        .is_some_and(|overlay| overlay.gateway);
+    let node_port = input.gateway_node_port.map(i32::from);
     let row = db.query_opt(
             "WITH subnet AS (
-                SELECT s.id, s.vpc_id, s.prefix FROM vmotter.subnets s
+                SELECT s.id, s.vpc_id, s.prefix, s.zone_id FROM vmotter.subnets s
                 JOIN vmotter.vpcs v ON v.id = s.vpc_id WHERE s.id = $1 AND v.project_id = 'default' AND NOT s.external_dhcp
+                AND ($5::uuid IS NULL OR (s.vni IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM vmotter.fleet_hosts h JOIN vmotter.fleet_sites site ON site.id=h.site_id
+                    WHERE h.id=$5 AND site.zone_id=s.zone_id
+                )))
             ), selected AS (
-                SELECT p.id, p.address, p.mac, input.value AS interface
+                SELECT p.id, p.address, p.mac, input.value AS interface, b.vm_id, b.node_uid,
+                       COALESCE(b.host_id <> $5::uuid,false) AS remote, j.worker_release_id IS NOT NULL AS vks
                 FROM jsonb_each_text($2) input
                 JOIN vmotter.network_ports p ON p.id = input.key::uuid
                 JOIN subnet s ON s.id = p.subnet_id
-                WHERE p.released_at IS NULL
+                LEFT JOIN vmotter.network_port_bindings b ON b.port_id=p.id
+                LEFT JOIN vmotter.jobs j ON j.network_port_id=p.id
+                LEFT JOIN vmotter.fleet_hosts host ON host.id=b.host_id
+                LEFT JOIN vmotter.fleet_sites site ON site.id=host.site_id
+                WHERE p.released_at IS NULL AND p.withdrawn_at IS NULL
+                  AND ($5::uuid IS NULL OR (s.zone_id=site.zone_id AND input.value=b.tap)
+                       OR (b.port_id IS NULL AND j.host=(SELECT worker_name FROM vmotter.fleet_hosts WHERE id=$5)
+                           AND input.value='vmp_' || left(replace(p.id::text,'-',''),11)))
             ), flows AS (
                 SELECT DISTINCT src.interface AS source, dst.interface AS destination,
                                 out_rule.protocol, out_rule.port
@@ -519,7 +545,7 @@ pub(super) fn compile_bridge_policy(
                 JOIN vmotter.security_group_rules out_rule ON out_rule.group_id = sg.group_id
                 JOIN vmotter.network_port_security_groups dg ON dg.group_id = out_rule.peer_id
                 JOIN selected dst ON dst.id = dg.port_id AND src.id <> dst.id
-                WHERE out_rule.direction = 'egress' AND EXISTS (
+                WHERE NOT (src.remote AND dst.remote) AND out_rule.direction = 'egress' AND EXISTS (
                     SELECT 1 FROM vmotter.security_group_rules in_rule
                     JOIN vmotter.network_port_security_groups receiver ON receiver.group_id = in_rule.group_id
                     JOIN vmotter.network_port_security_groups sender ON sender.group_id = in_rule.peer_id
@@ -532,6 +558,7 @@ pub(super) fn compile_bridge_policy(
             SELECT (SELECT count(*) FROM selected), (SELECT count(*) FROM flows),
                 jsonb_build_object(
                     'bridge', $3::text,
+                    'overlay', $6::text, 'gateway_via_overlay', $7::boolean,
                     'dhcp', CASE WHEN $4::text IS NOT NULL THEN jsonb_build_object(
                         'gateway', host(network(subnet.prefix)::inet + 1),
                         'prefix', masklen(subnet.prefix),
@@ -539,12 +566,18 @@ pub(super) fn compile_bridge_policy(
                     ) END,
                     'ports', (SELECT COALESCE(jsonb_agg(jsonb_build_object(
                         'interface', interface, 'address', host(address), 'mac', mac,
-                        'dns_label', 'p-' || replace(id::text, '-', '')
+                        'dns_label', 'p-' || replace(id::text, '-', ''), 'remote', remote, 'vks', vks
                     ) ORDER BY interface), '[]') FROM selected),
+                    'gateway_ports', (SELECT COALESCE(jsonb_agg(jsonb_build_object('destination', p.interface, 'port', $8::int,
+                        'until', floor(extract(epoch from statement_timestamp()))::bigint + 60)), '[]')
+                        FROM selected p JOIN vmotter.jobs j ON j.result->>'id'=p.vm_id::text
+                        WHERE $8::int IS NOT NULL AND NOT p.remote AND j.deletion_state IS NULL AND j.status='succeeded'
+                          AND j.project_id='default' AND j.worker_group_id IS NOT NULL AND j.worker_node_ready
+                          AND j.network_port_id=p.id AND j.worker_node_uid=p.node_uid::text),
                     'flows', (SELECT COALESCE(jsonb_agg(flows ORDER BY source, destination, protocol, port), '[]')
                               FROM flows)
                 ) FROM subnet",
-            &[&input.subnet_id, &ports, &input.bridge, &input.gateway_mac],
+            &[&input.subnet_id, &ports, &input.bridge, &input.gateway_mac,&worker,&overlay,&gateway,&node_port],
         ).map_err(internal)?.ok_or((StatusCode::NOT_FOUND, "Subnet not found."))?;
     if row.get::<_, i64>(0) != input.ports.len() as i64 {
         return Err((

@@ -7,7 +7,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     net::Ipv4Addr,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -15,6 +15,13 @@ use uuid::Uuid;
 pub(crate) struct ActiveLease {
     pub(crate) address: Ipv4Addr,
     pub(crate) expires_at: u64,
+}
+
+pub(crate) fn reserved_address(path: &Path, vm: Uuid, mac: &str) -> Result<Option<Ipv4Addr>> {
+    let lease_data = fs::read_to_string(path)?;
+    let instance = serde_json::json!({"id":vm,"private_mac":mac});
+    Ok(active_leases(&lease_data, &[instance], crate::clock::epoch_seconds()?)
+        .get(&vm).map(|lease| lease.address))
 }
 
 #[derive(Deserialize)]

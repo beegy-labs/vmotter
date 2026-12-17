@@ -38,6 +38,8 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/045_overlay_identity.sql"))?;
     transaction.batch_execute(include_str!("../migrations/046_ssh_tls.sql"))?;
     transaction.batch_execute(include_str!("../migrations/047_project_compute_quota.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/048_vks_managed_subnet.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/049_edge_withdrawal.sql"))?;
     transaction.commit()?;
     Ok(())
 }

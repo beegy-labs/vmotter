@@ -78,6 +78,8 @@ enum Command {
     },
     /// Update an installed isolated bridge from a controller policy on standard input
     SyncIsolatedBridge { bridge: String },
+    /// Apply an Edge-owned VXLAN bridge port policy supplied by the controller
+    SyncOverlayBridge { bridge: String },
     /// Read the active DHCP lease for a reserved MAC on an isolated subnet
     IsolatedBridgeLease { bridge: String, mac: String },
     /// Verify or configure a private single-site VXLAN and report effective MTUs
@@ -131,6 +133,12 @@ enum Command {
         bridge_policy: Option<PathBuf>,
         #[arg(long, requires = "bridge_policy")]
         bridge_port: Option<String>,
+        /// Attach a separate libvirt management network alongside the managed bridge
+        #[arg(long, requires = "bridge_policy", conflicts_with_all = ["network", "lan_network", "internal_only_gateway"])]
+        management_network: Option<String>,
+        /// Route one destination CIDR through a private management gateway
+        #[arg(long, requires = "management_network")]
+        management_route: Vec<vmotter_worker::ManagementRoute>,
         /// Attach the VM to an active libvirt network
         #[arg(long)]
         network: Option<String>,
@@ -239,6 +247,9 @@ fn main() -> Result<()> {
         Command::SyncIsolatedBridge { bridge } => {
             return vmotter_worker::sync_isolated_bridge(&bridge, std::io::stdin().lock());
         }
+        Command::SyncOverlayBridge { bridge } => {
+            return vmotter_worker::sync_overlay_bridge(&bridge, std::io::stdin().lock());
+        }
         Command::IsolatedBridgeLease { bridge, mac } => {
             serde_json::to_value(vmotter_worker::isolated_bridge_lease(&bridge, &mac)?)?
         }
@@ -289,6 +300,8 @@ fn main() -> Result<()> {
             image_sha256,
             bridge_policy,
             bridge_port,
+            management_network,
+            management_route,
             storage,
             os_profile,
             network,
@@ -328,6 +341,8 @@ fn main() -> Result<()> {
                     cpu_allocation_percent,
                     &policy,
                     &port,
+                    management_network.as_deref(),
+                    &management_route,
                     ssh_user_ca.as_deref(),
                     ssh_key_generation,
                     &ssh_device_keys,

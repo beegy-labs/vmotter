@@ -10,6 +10,112 @@ use uuid::Uuid;
 
 const DNSMASQ_DIR: &str = "/etc/vmotter/edge-dhcp";
 
+pub const MAX_WITHDRAWALS: usize = 32;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Withdrawal {
+    pub port: Uuid,
+    pub offer: Uuid,
+    pub subnet: Uuid,
+    pub address: Ipv4Addr,
+}
+
+fn lease_file(subnet: Uuid) -> Result<String> {
+    let path = format!("/var/lib/vmotter/edge-dhcp/{subnet}.leases");
+    match fs::read_to_string(path) {
+        Ok(data) => Ok(data),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn live_lease(data: &str, address: Ipv4Addr, now: u64) -> Result<bool> {
+    for line in data.lines() {
+        let mut fields = line.split_whitespace();
+        let expiry: u64 = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("invalid DHCP lease"))?
+            .parse()?;
+        let _mac = fields.next();
+        let ip: Ipv4Addr = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("invalid DHCP lease"))?
+            .parse()?;
+        if ip == address && (expiry == 0 || expiry > now) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn drained(subnet: Uuid, address: Ipv4Addr) -> Result<bool> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    if live_lease(&lease_file(subnet)?, address, now)? {
+        return Ok(false);
+    }
+    let address = address.to_string();
+    let sockets = invoke(
+        Command::new("/usr/bin/timeout").args([
+            "2s",
+            "/usr/bin/ss",
+            "-4",
+            "-Htan",
+            "dst",
+            &address,
+        ]),
+        None,
+    )?;
+    if !sockets.is_empty() {
+        return Ok(false);
+    }
+
+    // IPv4 NAT can place the guest address in either direction of the tuple.
+    // No unqualified conntrack command may modify the Edge's shared table.
+    for field in ["--orig-src", "--orig-dst", "--reply-src", "--reply-dst"] {
+        let run = |operation| {
+            invoke(
+                Command::new("/usr/bin/timeout").args([
+                    "2s",
+                    "/usr/sbin/conntrack",
+                    "-f",
+                    "ipv4",
+                    operation,
+                    field,
+                    &address,
+                ]),
+                None,
+            )
+        };
+        if !run("-L")?.is_empty() {
+            run("-D")?;
+            if !run("-L")?.is_empty() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn withdrawn(policy: &Policy) -> Vec<Withdrawal> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    policy
+        .withdrawals
+        .iter()
+        .copied()
+        .take_while(|_| std::time::Instant::now() < deadline)
+        .filter(|target| match drained(target.subnet, target.address) {
+            Ok(done) => done,
+            Err(error) => {
+                eprintln!("VMOtter Edge withdrawal for {}: {error:#}", target.port);
+                false
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DhcpReservation {
@@ -27,11 +133,69 @@ pub struct DhcpSubnet {
     pub reservations: Vec<DhcpReservation>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DhcpLease {
+    pub subnet: Uuid,
+    pub address: Ipv4Addr,
+    pub mac: String,
+    pub expires_at: u64,
+}
+
+pub(super) fn leases(policy: &Policy) -> Result<Vec<DhcpLease>> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    let mut leases = Vec::new();
+    for (subnet, plan) in &policy.managed_dhcp {
+        let data = lease_file(*subnet)?;
+        for line in data.lines() {
+            let mut fields = line.split_whitespace();
+            if let (Some(expires_at), Some(mac), Some(address)) = (
+                fields.next().and_then(|raw| raw.parse::<u64>().ok()),
+                fields.next(),
+                fields.next().and_then(|raw| raw.parse::<Ipv4Addr>().ok()),
+            ) && expires_at > now
+                && plan.reservations.iter().any(|entry| entry.address == address && entry.mac.eq_ignore_ascii_case(mac))
+            {
+                leases.push(DhcpLease { subnet: *subnet, address, mac: mac.to_ascii_lowercase(), expires_at });
+            }
+        }
+    }
+    Ok(leases)
+}
+
+pub fn valid_ipv4_prefix(prefix: &str) -> bool {
+    let Some((address, bits)) = prefix.split_once('/') else { return false; };
+    let (Ok(address), Ok(bits)) = (address.parse::<Ipv4Addr>(), bits.parse::<u8>()) else {
+        return false;
+    };
+    bits <= 32
+        && u32::from(address).trailing_zeros() >= u32::from(32 - bits)
+        && format!("{address}/{bits}") == prefix
+}
+
 pub(super) fn validate(config: &Config, policy: &Policy) -> Result<()> {
+    ensure!(
+        policy.egress_exclusions.len() <= super::MAX_EGRESS_EXCLUSIONS
+            && policy.egress_exclusions.iter().all(|prefix| valid_ipv4_prefix(prefix)),
+        "invalid managed Edge egress exclusions"
+    );
     ensure!(
         policy.managed_dhcp.is_empty() || config.managed_dnsmasq,
         "managed DHCP is not enabled on this Edge"
     );
+    ensure!(policy.withdrawals.len() <= MAX_WITHDRAWALS, "too many Edge withdrawals");
+    let mut ports = BTreeSet::new();
+    let mut addresses = BTreeSet::new();
+    for entry in &policy.withdrawals {
+        ensure!(
+            !entry.port.is_nil() && !entry.offer.is_nil() && ports.insert(entry.port) && addresses.insert(entry.address)
+                && config.managed_subnets.get(&entry.subnet).is_some_and(|subnet| subnet.contains_host(entry.address))
+                && policy.managed_dhcp.get(&entry.subnet).is_some_and(|plan| {
+                    plan.reservations.iter().all(|reservation| reservation.address != entry.address)
+                }),
+            "an Edge withdrawal must retire an unreserved address in its managed subnet"
+        );
+    }
     let mut macs = BTreeSet::new();
     let mut labels = BTreeSet::new();
     for (id, lease_plan) in &policy.managed_dhcp {
@@ -249,6 +413,9 @@ pub(super) fn nftables(config: &Config, policy: &Policy) -> String {
     rules.push_str(
         "  }\n  chain subnet_forward { type filter hook forward priority filter; policy accept;\n",
     );
+    let prohibited: BTreeSet<_> = super::NON_INTERNET_IPV4.iter().copied()
+        .chain(policy.egress_exclusions.iter().map(String::as_str)).collect();
+    let prohibited = prohibited.into_iter().collect::<Vec<_>>().join(", ");
     for (id, subnet) in &config.managed_subnets {
         let iface = &subnet.interface;
         for route in &policy.tcp {
@@ -267,15 +434,15 @@ pub(super) fn nftables(config: &Config, policy: &Policy) -> String {
             && let Some(lease_plan) = policy.managed_dhcp.get(id)
         {
             rules.push_str(&format!(
-                "    iifname \"{iface}\" ip daddr {{ 0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.0.0.0/24,192.168.0.0/16,198.18.0.0/15,224.0.0.0/3 }} drop\n"
+                "    iifname \"{iface}\" ip daddr {{ {prohibited} }} ct direction original drop\n"
             ));
             for entry in &lease_plan.reservations {
                 rules.push_str(&format!(
-                    "    iifname \"{iface}\" oifname \"{}\" ip saddr {} ether saddr {} ct state {{ new, established, related }} accept\n",
+                    "    iifname \"{iface}\" oifname \"{}\" ip saddr {} ether saddr {} ct direction original ct state {{ new, established }} accept\n",
                     config.public_interface, entry.address, entry.mac
                 ));
                 rules.push_str(&format!(
-                    "    iifname \"{}\" oifname \"{iface}\" ip daddr {} ct state {{ established, related }} accept\n",
+                    "    iifname \"{}\" oifname \"{iface}\" ip daddr {} ct direction reply ct state {{ established, related }} accept\n",
                     config.public_interface, entry.address
                 ));
             }
@@ -375,7 +542,9 @@ mod tests {
         assert!(!dns[&a].contains("project-b.home.arpa"));
         assert!(!dns[&b].contains("project-a.home.arpa"));
         assert!(dns[&b].contains("dhcp-option=option:router\n"));
+        policy.egress_exclusions.insert("198.51.100.11/32".into());
         let nft = nftables(&config, &policy);
+        assert!(nft.lines().any(|line| line.contains("198.51.100.11/32") && line.ends_with("drop")));
         assert!(nft.contains("172.30.1.0/24 masquerade"));
         assert!(!nft.contains("172.30.2.0/24 masquerade"));
         policy.managed_dhcp.get_mut(&a).unwrap().vpc = vpc_b;

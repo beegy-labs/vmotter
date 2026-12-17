@@ -20,6 +20,8 @@ struct Reservation {
     network: Option<String>,
     #[serde(default)]
     bridge_attachment: Option<crate::bridge_policy::Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    management_routes: Option<Vec<crate::ManagementRoute>>,
     #[serde(default)]
     size: VmSize,
     #[serde(default)]
@@ -232,6 +234,7 @@ pub fn create_with_network_policy(
         ssh_device_keys,
         internal_only_gateway,
         None,
+        None,
     )
 }
 
@@ -244,6 +247,8 @@ pub fn create_on_bridge(
     cpu_allocation_percent: u16,
     policy: &Path,
     interface: &str,
+    management_network: Option<&str>,
+    management_routes: &[crate::ManagementRoute],
     ssh_user_ca: Option<&str>,
     ssh_key_generation: i64,
     ssh_device_keys: &[String],
@@ -253,7 +258,7 @@ pub fn create_on_bridge(
         image,
         storage,
         os_profile,
-        None,
+        management_network,
         size,
         None,
         cpu_allocation_percent,
@@ -262,6 +267,7 @@ pub fn create_on_bridge(
         ssh_device_keys,
         None,
         Some((policy, interface)),
+        management_network.map(|_| management_routes),
     )
 }
 
@@ -279,6 +285,7 @@ fn create_vm(
     ssh_device_keys: &[String],
     internal_only_gateway: Option<std::net::Ipv4Addr>,
     bridge_policy: Option<(&Path, &str)>,
+    management_routes: Option<&[crate::ManagementRoute]>,
 ) -> Result<Instance> {
     ensure!(
         ssh_key_generation >= 0 && (ssh_user_ca.is_some() || ssh_device_keys.is_empty()),
@@ -357,6 +364,7 @@ fn create_vm(
                 os_profile: os_profile.into(),
                 network: network.map(str::to_owned),
                 bridge_attachment: attachment.cloned(),
+                management_routes: management_routes.map(<[_]>::to_vec),
                 size,
                 lan_network: lan_network.map(str::to_owned),
                 internal_only_gateway,
@@ -373,6 +381,7 @@ fn create_vm(
             && reserved.os_profile == os_profile
             && reserved.network.as_deref() == network
             && reserved.bridge_attachment.as_ref() == attachment
+            && reserved.management_routes.as_deref() == management_routes
             && reserved.size == size
             && reserved.lan_network.as_deref() == lan_network
             && reserved.internal_only_gateway == internal_only_gateway,
@@ -427,15 +436,26 @@ fn create_vm(
     if internal_only_gateway.is_some() {
         private_interface.push_str(",filterref.filter=vmotter-internal-only");
     }
-    if new_reservation {
-        let staging = directory.join("instance.tmp");
-        fs::write(&staging, serde_json::to_vec(&reserved)?)?;
-        fs::rename(staging, &identity)?;
-    }
 
     let mut lan_interface = None;
     let mut network_config = None;
-    if let Some(lan) = lan_network {
+    if let (Some(port), Some(management)) = (&attachment, network) {
+        let mtu = port.mtu.context("VKS data NIC requires a verified VXLAN MTU")?;
+        let management_mac = guest_mac(id, 0x0a);
+        ensure!(!port.mac.eq_ignore_ascii_case(&management_mac), "management and data NICs must have different addresses");
+        lan_interface = Some(format!("network={management},model=virtio,mac={management_mac}"));
+        network_config = Some(crate::guest_network::vks_netplan(
+            &management_mac,
+            &port.mac,
+            mtu,
+            management_routes.context("missing management route configuration")?,
+        )?);
+    } else if let Some((port, mtu)) = attachment.and_then(|port| port.mtu.map(|mtu| (port, mtu))) {
+        network_config = Some(format!(
+            "version: 2\nethernets:\n  data:\n    match: {{macaddress: '{}'}}\n    set-name: data0\n    mtu: {mtu}\n    accept-ra: false\n    dhcp4: true\n",
+            port.mac
+        ));
+    } else if let Some(lan) = lan_network {
         let private_mac = guest_mac(id, 0x02);
         let lan_mac = guest_mac(id, 0x06);
         private_interface.push_str(&format!(",mac={private_mac}"));
@@ -444,6 +464,12 @@ fn create_vm(
             "version: 2\nethernets:\n  private:\n    match: {{macaddress: '{private_mac}'}}\n    dhcp4: true\n    dhcp4-overrides: {{route-metric: 100}}\n  lan:\n    match: {{macaddress: '{lan_mac}'}}\n    dhcp4: true\n    dhcp4-overrides: {{route-metric: 200, use-dns: false}}\n"
         ));
     }
+    if new_reservation {
+        let staging = directory.join("instance.tmp");
+        fs::write(&staging, serde_json::to_vec(&reserved)?)?;
+        fs::rename(staging, &identity)?;
+    }
+
     let seed_arg = if reserved.ssh_user_ca.is_some() || network_config.is_some() {
         let seed = crate::ssh::guest_seed(
             &directory,
@@ -552,9 +578,10 @@ fn provisioned(instance: Instance, reserved: &Reservation, directory: &Path) -> 
     )?;
     if let Some(port) = &reserved.bridge_attachment {
         let id = instance.id.to_string();
+        let interface_count = if reserved.network.is_some() { 2 } else { 1 };
         let interface = format!(
-            "/domain/devices[count(interface)=1]/interface[@type='bridge'][source/@bridge='{}'][target/@dev='{}'][mac/@address='{}']",
-            port.bridge, port.interface, port.mac
+            "/domain/devices[count(interface)={interface_count}]/interface[@type='bridge'][source/@bridge='{}'][target/@dev='{}'][mac/@address='{}']",
+            port.bridge, port.interface, port.mac,
         );
         let inactive = format!("{interface}[link/@state='down']");
         ensure!(
@@ -568,7 +595,7 @@ fn provisioned(instance: Instance, reserved: &Reservation, directory: &Path) -> 
             );
             virsh(&["domif-setlink", &id, &port.mac, "up"])?;
         }
-        instance.private_mac = Some(port.mac.clone());
+        instance.management_mac = instance.private_mac.replace(port.mac.clone());
     }
     if reserved.ssh_user_ca.is_some() {
         instance.ssh_host_key = Some(crate::ssh::ed25519_key(&fs::read_to_string(

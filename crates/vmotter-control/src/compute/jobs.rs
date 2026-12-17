@@ -132,6 +132,7 @@ pub fn queue_create(request_id: Uuid, host: &str, name: &str, image: &str) -> Re
 #[derive(Default)]
 pub(crate) struct LaunchOptions {
     pub(crate) project_id: Option<String>,
+    pub(crate) subnet_id: Option<Uuid>,
     pub(crate) lan: bool,
     pub(crate) internal_only: bool,
     pub(crate) template_id: Option<Uuid>,
@@ -235,7 +236,7 @@ pub(crate) fn queue_sized_in(
             public_http_port.is_some(),
         )?;
     }
-    let job = Job::from(transaction.query_one(
+    let mut job = Job::from(transaction.query_one(
         "SELECT * FROM vmotter.jobs WHERE request_id = $1",
         &[&request_id],
     )?);
@@ -255,6 +256,11 @@ pub(crate) fn queue_sized_in(
             && job.public_http_port == public_http_port,
         "request ID already identifies a different create request"
     );
+    if let Some(subnet) = options.subnet_id {
+        ensure!(!job.automatic, "managed ports require an assigned Worker");
+        crate::networking::ipam::allocate_vm_port(transaction,job.id,project,subnet,request_id,host)?;
+        job = Job::from(transaction.query_one("SELECT * FROM vmotter.jobs WHERE id=$1", &[&job.id])?);
+    }
     Ok(job)
 }
 

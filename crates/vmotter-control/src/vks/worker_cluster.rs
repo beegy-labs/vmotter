@@ -10,6 +10,7 @@ use std::{
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 const MEMBER_LABEL: &str = "vmotter.io/worker";
+pub(crate) const DATA_SUBNET_LABEL: &str = "vmotter.io/vks-subnet";
 const POOL_LABEL: &str = "apps.openyurt.io/nodepool";
 const DRAIN_BLOCKED: &str = "A PodDisruptionBudget is blocking worker drain";
 
@@ -139,6 +140,7 @@ pub(crate) struct Version {
 pub(crate) struct Member {
     pub(crate) uid: String,
     pub(crate) ready: bool,
+    pub(crate) internal_ipv4: Option<Ipv4Addr>,
 }
 
 impl Cluster {
@@ -198,6 +200,10 @@ impl Cluster {
         self.join
             .as_ref()
             .is_some_and(|join| join.admission_command.is_some())
+    }
+
+    pub(crate) fn api_host(&self) -> Option<&str> {
+        self.join.as_ref()?.endpoint.rsplit_once(':').map(|(host, _)| host)
     }
 
     pub(crate) fn can_join(&self) -> bool {
@@ -481,9 +487,17 @@ impl Cluster {
                         condition["type"] == "Ready" && condition["status"] == "True"
                     })
                 });
+        let mut internal_ipv4 = node["status"]["addresses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["type"] == "InternalIP")
+            .filter_map(|entry| entry["address"].as_str()?.parse::<Ipv4Addr>().ok());
+        let first_address = internal_ipv4.next();
         Ok(Some(Member {
             uid: uid.to_owned(),
             ready,
+            internal_ipv4: first_address.filter(|_| internal_ipv4.next().is_none()),
         }))
     }
 
@@ -610,6 +624,7 @@ impl Cluster {
         name: &str,
         vm: uuid::Uuid,
         node_ip: Option<Ipv4Addr>,
+        data_subnet: Option<uuid::Uuid>,
     ) -> Result<Vec<u8>> {
         let join = self
             .join
@@ -641,8 +656,11 @@ impl Cluster {
             }),
             "kubeadm returned an invalid token"
         );
-        let mut kubelet_args =
-            vec![json!({ "name": "node-labels", "value": format!("{MEMBER_LABEL}={vm}") })];
+        let mut labels = format!("{MEMBER_LABEL}={vm}");
+        if let Some(subnet) = data_subnet {
+            labels.push_str(&format!(",{DATA_SUBNET_LABEL}={subnet}"));
+        }
+        let mut kubelet_args = vec![json!({ "name": "node-labels", "value": labels })];
         if let Some(ip) = node_ip {
             kubelet_args.push(json!({ "name": "node-ip", "value": ip.to_string() }));
         }
@@ -805,14 +823,19 @@ mod tests {
             }),
         };
         let vm = Uuid::new_v4();
+        let subnet = Uuid::new_v4();
         let config: Value = serde_json::from_slice(
             &cluster
-                .join_config("worker-example", vm, Some("100.64.1.2".parse().unwrap()))
+                .join_config("worker-example", vm, Some("100.64.1.2".parse().unwrap()), Some(subnet))
                 .await
                 .unwrap(),
         )
         .unwrap();
         assert_eq!(config["nodeRegistration"]["name"], "worker-example");
+        assert_eq!(
+            config["nodeRegistration"]["kubeletExtraArgs"][0]["value"],
+            format!("{MEMBER_LABEL}={vm},{DATA_SUBNET_LABEL}={subnet}")
+        );
         assert_eq!(
             config["nodeRegistration"]["kubeletExtraArgs"][1]["value"],
             "100.64.1.2"
@@ -854,7 +877,7 @@ mod tests {
         assert!(cluster.prepare_worker("wrong-worker", vm).await.is_err());
         let config: Value = serde_json::from_slice(
             &cluster
-                .join_config("worker-example", vm, None)
+                .join_config("worker-example", vm, None, None)
                 .await
                 .unwrap(),
         )
@@ -902,6 +925,19 @@ mod tests {
                 .unwrap()
                 .ready
         );
+        node["status"]["addresses"] = json!([
+            {"type": "ExternalIP", "address": "192.0.2.5"},
+            {"type": "InternalIP", "address": "fd00::20"},
+            {"type": "InternalIP", "address": "172.31.246.13"}
+        ]);
+        fs::write(&cluster.kubeconfig, node.to_string()).unwrap();
+        let member = cluster.member("worker-example", vm, None).await.unwrap().unwrap();
+        assert_eq!(member.internal_ipv4, Some("172.31.246.13".parse().unwrap()));
+        node["status"]["addresses"].as_array_mut().unwrap()
+            .push(json!({"type": "InternalIP", "address": "172.30.7.10"}));
+        fs::write(&cluster.kubeconfig, node.to_string()).unwrap();
+        let member = cluster.member("worker-example", vm, None).await.unwrap().unwrap();
+        assert_eq!(member.internal_ipv4, None);
         node["spec"] = json!({"unschedulable": true});
         fs::write(&cluster.kubeconfig, node.to_string()).unwrap();
         assert!(

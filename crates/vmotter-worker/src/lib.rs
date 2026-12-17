@@ -1,5 +1,6 @@
 mod bridge_policy;
 mod capacity;
+mod guest_network;
 mod inventory;
 mod metrics;
 mod overlay;
@@ -8,7 +9,8 @@ mod port_inventory;
 mod provision;
 mod ssh;
 
-pub use bridge_policy::{apply_bridge_policy, isolated_bridge_lease, render_bridge_dhcp, render_bridge_policy, sync_isolated_bridge};
+pub use bridge_policy::{apply_bridge_policy, isolated_bridge_lease, render_bridge_dhcp, render_bridge_policy, sync_isolated_bridge, sync_overlay_bridge};
+pub use guest_network::ManagementRoute;
 pub use ssh::{device_keys_script, device_public_key, ed25519_key};
 
 pub use capacity::{

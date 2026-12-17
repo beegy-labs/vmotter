@@ -172,10 +172,20 @@ pub(super) async fn set_worker_group(
     Query(query): Query<GroupQuery>,
     Json(input): Json<DesiredWorkerGroup>,
 ) -> Result<StatusCode, ApiError> {
-    internal_network::require_legacy_placement(input.subnet_id)?;
     app.require_worker_join()?;
     let create = query.create;
     let name = query.name()?;
+    let placement = if let Some(subnet) = input.subnet_id {
+        let worker = super::managed_network::vks_worker(&app.config, subnet).ok_or((
+            StatusCode::CONFLICT,
+            "VKS requires an Edge-managed data subnet and a separate Worker management network.",
+        ))?;
+        super::project_gateway::verified_node_port(&app, subnet).await.map_err(|error| {
+            eprintln!("VMOtter VKS subnet {subnet}: {error:#}");
+            (StatusCode::CONFLICT, "Apply the Cilium profile and configure the VKS Gateway before using this data subnet.")
+        })?;
+        Some((subnet, worker.to_owned()))
+    } else { None };
     if input.desired_count < 0 || (create && input.desired_count == 0) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -201,6 +211,8 @@ pub(super) async fn set_worker_group(
             input.template_id,
             input.template_revision,
             input.desired_count,
+            placement,
+            &app.config.reserved_networks,
         )
     })
     .await
@@ -209,7 +221,7 @@ pub(super) async fn set_worker_group(
     if !applied {
         return Err((
             StatusCode::CONFLICT,
-            "Check the selected template revision. Worker removal and release changes require a rollout.",
+            "Check the template revision and data network. Worker removal and release changes require a rollout.",
         ));
     }
     Ok(StatusCode::NO_CONTENT)

@@ -135,6 +135,23 @@ pub(super) async fn change(
     Json(input): Json<Change>,
 ) -> Result<Json<Status>, ApiError> {
     let settings = settings(&app)?;
+    if input.mode == Mode::Shared {
+        let managed: bool = tokio::task::spawn_blocking(|| -> Result<_> {
+            Ok(crate::storage::connect()?.query_one(
+                "SELECT EXISTS (SELECT 1 FROM vmotter.worker_group WHERE project_id='default' AND subnet_id IS NOT NULL)",
+                &[],
+            )?.get(0))
+        })
+        .await
+        .context("check managed VKS worker groups")
+        .map_err(unavailable)?
+        .map_err(unavailable)?;
+        if managed {
+            super::vks_network::verify_workload_guard(&app)
+                .await
+                .map_err(unavailable)?;
+        }
+    }
     let policy = settings.policy().await.map_err(unavailable)?;
     if Mode::current(&policy).map_err(unavailable)? == input.mode {
         return Ok(Json(Status { mode: input.mode }));

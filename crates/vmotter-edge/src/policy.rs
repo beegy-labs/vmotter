@@ -19,14 +19,8 @@ impl Policy {
         }
     }
 
-    pub(super) fn validate(&self, config: &Config) -> Result<()> {
-        super::gateway::validate(config, self)?;
-        ensure!(
-            self.http.len() + self.tcp.len() + self.load_balancers.len() + self.ssh_tls.len()
-                <= MAX_ROUTES,
-            "too many edge routes"
-        );
-        let sockets: BTreeSet<_> = self
+    pub fn targets(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
+        self
             .http
             .iter()
             .map(|route| route.target)
@@ -37,12 +31,25 @@ impl Policy {
                     .iter()
                     .flat_map(|pool| pool.targets.iter().copied()),
             )
-            .collect();
+    }
+
+    pub(super) fn validate(&self, config: &Config) -> Result<()> {
+        super::gateway::validate(config, self)?;
+        ensure!(
+            self.http.len() + self.tcp.len() + self.load_balancers.len() + self.ssh_tls.len()
+                <= MAX_ROUTES,
+            "too many edge routes"
+        );
+        let sockets: BTreeSet<_> = self.targets().collect();
         ensure!(
             self.target_subnets
                 .keys()
                 .all(|target| sockets.contains(target)),
             "managed subnet approvals must refer to targets in the policy"
+        );
+        ensure!(
+            self.withdrawals.iter().all(|entry| sockets.iter().all(|target| *target.ip() != entry.address)),
+            "a withdrawn address still has a published route"
         );
         let mut hostnames = BTreeSet::new();
         let mut private_hostnames = BTreeSet::new();
@@ -297,6 +304,19 @@ impl Policy {
                 }
                 result.push_str("  }\n");
             }
+        }
+        if !self.withdrawals.is_empty() {
+            let addresses = self.withdrawals.iter().map(|entry| entry.address.to_string())
+                .collect::<Vec<_>>().join(", ");
+            for hook in ["prerouting", "output"] {
+                result.push_str(&format!(
+                    "  chain withdrawn_{hook} {{ type filter hook {hook} priority raw; policy accept; ip saddr {{ {addresses} }} drop; ip daddr {{ {addresses} }} drop; }}\n"
+                ));
+            }
+            // Apply after dnat as well, including entries still held by conntrack.
+            result.push_str(&format!(
+                "  chain withdrawn_forward {{ type filter hook forward priority -5; policy accept; ip daddr {{ {addresses} }} drop; }}\n"
+            ));
         }
         if let Some(start) = start {
             result.push_str(&traffic::meter_rules(config, self, start));
