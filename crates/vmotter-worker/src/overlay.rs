@@ -166,24 +166,34 @@ impl Overlay {
         Ok(report)
     }
 
+    fn validate_installed_link(&self, state: &Value) -> Result<()> {
+        let details = &state["linkinfo"]["info_data"];
+        ensure!(
+            state["ifalias"] == format!("vmotter-vxlan:{}", self.vni)
+                && state["master"] == self.bridge
+                && state["linkinfo"]["info_kind"] == "vxlan"
+                && details["id"] == self.vni
+                && details["local"] == self.local.to_string()
+                && details["link"] == self.underlay
+                && details["port"] == self.port
+                && (details["learning"] == false || details["learning"] == "off"),
+            "an existing interface does not match the installed VXLAN identity or underlay"
+        );
+        Ok(())
+    }
+
+    fn installed(&self) -> Result<bool> {
+        if !Path::new("/sys/class/net").join(&self.interface).exists() {
+            return Ok(false);
+        }
+        self.validate_installed_link(&link(&self.interface)?)?;
+        Ok(true)
+    }
+
     fn install(&self, report: &Mtu) -> Result<()> {
         let interface = self.interface.as_str();
         let marker = format!("vmotter-vxlan:{}", self.vni);
-        let existing = Path::new("/sys/class/net").join(interface).exists();
-        if existing {
-            let state = link(interface)?;
-            let details = &state["linkinfo"]["info_data"];
-            ensure!(
-                state["ifalias"] == marker
-                    && state["master"] == self.bridge
-                    && state["linkinfo"]["info_kind"] == "vxlan"
-                    && details["id"] == self.vni
-                    && details["local"] == self.local.to_string()
-                    && details["port"] == self.port
-                    && (details["learning"] == false || details["learning"] == "off"),
-                "an existing interface does not match the installed VXLAN identity"
-            );
-        }
+        let existing = self.installed()?;
         apply_rules(&self.firewall(), false)?;
         if !existing {
             run(
@@ -320,7 +330,9 @@ pub fn configure_overlay(path: &Path, check: bool) -> Result<Mtu> {
     overlay.validate()?;
     let report = overlay.measure()?;
     apply_rules(&overlay.firewall(), true)?;
-    if !check {
+    if check {
+        overlay.installed()?;
+    } else {
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -365,6 +377,15 @@ mod tests {
         }))
         .unwrap();
         overlay.validate().unwrap();
+        let mut installed = serde_json::json!({
+            "ifalias": "vmotter-vxlan:1001", "master": "vmo_test",
+            "linkinfo": {"info_kind": "vxlan", "info_data": {
+                "id": 1001, "local": "192.168.10.1", "link": "enp2s0", "port": 4789, "learning": false
+            }}
+        });
+        overlay.validate_installed_link(&installed).unwrap();
+        installed["linkinfo"]["info_data"]["link"] = "enp3s0".into();
+        assert!(overlay.validate_installed_link(&installed).is_err());
         let rules = overlay.firewall();
         assert!(rules.contains("@th,96,24 1001 ip saddr != { 192.168.10.2 } drop"));
         overlay.peers.insert("8.8.8.8".parse().unwrap());

@@ -517,7 +517,7 @@ pub(super) fn compile_bridge_policy(
     let node_port = input.gateway_node_port.map(i32::from);
     let row = db.query_opt(
             "WITH subnet AS (
-                SELECT s.id, s.vpc_id, s.prefix, s.zone_id FROM vmotter.subnets s
+                SELECT s.id, s.vpc_id, s.prefix, s.zone_id, s.vni FROM vmotter.subnets s
                 JOIN vmotter.vpcs v ON v.id = s.vpc_id WHERE s.id = $1 AND v.project_id = 'default' AND NOT s.external_dhcp
                 AND ($5::uuid IS NULL OR (s.vni IS NOT NULL AND EXISTS (
                     SELECT 1 FROM vmotter.fleet_hosts h JOIN vmotter.fleet_sites site ON site.id=h.site_id
@@ -578,7 +578,8 @@ pub(super) fn compile_bridge_policy(
                           AND j.network_port_id=p.id AND j.worker_node_uid=p.node_uid::text),
                     'flows', (SELECT COALESCE(jsonb_agg(flows ORDER BY source, destination, protocol, port), '[]')
                               FROM flows)
-                ) FROM subnet",
+                ) || CASE WHEN $6::text IS NOT NULL THEN jsonb_build_object('overlay_vni', subnet.vni)
+                          ELSE '{}'::jsonb END FROM subnet",
             &[&input.subnet_id, &ports, &input.bridge, &input.gateway_mac,&worker,&overlay,&gateway,&node_port],
         ).map_err(internal)?.ok_or((StatusCode::NOT_FOUND, "Subnet not found."))?;
     if row.get::<_, i64>(0) != input.ports.len() as i64 {

@@ -21,8 +21,12 @@ Run `sudo vmotter vxlan-overlay --profile /etc/vmotter/overlay-lab.json --check`
 before attaching any production VM. The check reads each underlay route and
 requires an IPv4 Don't Fragment probe to succeed at that path's interface or
 route MTU. It combines that limit with the existing bridge limit and reports
-both the VM link budget and the Pod budget. Specify `native` when the Cilium
-path carries no second encapsulation. Leave `cilium` out for VM-only networks.
+both the VM link budget and the Pod budget. It also checks that an existing
+VXLAN still uses the configured underlay. The Controller includes the
+subnet's reserved VNI in its bridge policy so the Worker can reject a
+different installed VNI. Update Controller and Workers together when using
+this policy. Specify `native` when the Cilium path carries no second
+encapsulation. Leave `cilium` out for VM-only networks.
 
 Run the same command without `--check` to create the dedicated VXLAN interface
 and explicit flood entries. Reapply the same profile with a systemd oneshot

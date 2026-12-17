@@ -500,6 +500,27 @@ mod tests {
         )
         .map_err(|(_, msg)| anyhow::anyhow!(msg))?;
         assert_eq!(policy["ports"][0]["address"], "172.30.2.2");
+        assert!(policy.get("overlay_vni").is_none());
+        db.execute("UPDATE vmotter.subnets SET vni=4096 WHERE id=$1", &[&subnet])?;
+        let host = db.query_one("SELECT id FROM vmotter.fleet_hosts WHERE worker_name='node'", &[])?.get(0);
+        let overlay = internal_network::compile_bridge_policy(
+            &mut db,
+            internal_network::BridgePolicyRequest {
+                overlay: Some(internal_network::OverlayWorker {
+                    host_id: host,
+                    interface: "vmx_test".into(),
+                    gateway: true,
+                    vks_gateway: false,
+                }),
+                gateway_node_port: None,
+                subnet_id: subnet,
+                bridge: "vmo_test".into(),
+                gateway_mac: Some("02:00:00:00:00:01".into()),
+                ports: BTreeMap::from([(port, tap(port))]),
+            },
+        )
+        .map_err(|(_, msg)| anyhow::anyhow!(msg))?;
+        assert_eq!(overlay["overlay_vni"], 4096);
         let mut tx = db.transaction()?;
         let second = Uuid::new_v4();
         let job = jobs::queue_sized_in(

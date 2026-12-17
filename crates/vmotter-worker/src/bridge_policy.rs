@@ -16,6 +16,8 @@ struct BridgePolicy {
     #[serde(default)]
     overlay: Option<String>,
     #[serde(default)]
+    overlay_vni: Option<u32>,
+    #[serde(default)]
     gateway_via_overlay: bool,
     ports: Vec<Port>,
     flows: Vec<Flow>,
@@ -100,6 +102,9 @@ impl BridgePolicy {
             self.overlay
                 .as_ref()
                 .is_none_or(|name| name.starts_with("vmx_") && safe_interface(name))
+                && self.overlay_vni.is_none_or(|vni| {
+                    self.overlay.is_some() && (1..=16_777_215).contains(&vni)
+                })
                 && (!self.gateway_via_overlay || (self.overlay.is_some() && self.dhcp.is_some()))
                 && self.gateway_ports.len() <= 256
                 && (self.gateway_ports.is_empty() || self.gateway_via_overlay),
@@ -279,6 +284,21 @@ impl BridgePolicy {
         } else {
             &port.interface
         }
+    }
+
+    fn verify_overlay_link(&self, state: &serde_json::Value) -> Result<()> {
+        let vni = state["linkinfo"]["info_data"]["id"]
+            .as_u64()
+            .filter(|vni| (1..=16_777_215).contains(vni))
+            .context("the VXLAN interface has no usable VNI")?;
+        ensure!(
+            state["linkinfo"]["info_kind"] == "vxlan"
+                && state["master"] == self.bridge
+                && state["ifalias"] == format!("vmotter-vxlan:{vni}")
+                && self.overlay_vni.is_none_or(|expected| u64::from(expected) == vni),
+            "the installed VXLAN does not match the managed subnet bridge and VNI"
+        );
+        Ok(())
     }
 
     fn gateway_rules(&self, rules: &mut String) -> Result<()> {
@@ -506,14 +526,7 @@ pub(crate) fn prepare_attachment(path: &Path, interface: &str) -> Result<(Attach
             &["-json", "-details", "link", "show", "dev", &service],
         )?;
         let state: serde_json::Value = serde_json::from_str(&state)?;
-        ensure!(
-            state[0]["linkinfo"]["info_kind"] == "vxlan"
-                && state[0]["master"] == policy.bridge
-                && state[0]["ifalias"]
-                    .as_str()
-                    .is_some_and(|alias| alias.starts_with("vmotter-vxlan:")),
-            "Edge DHCP must arrive on the managed subnet's VXLAN port"
-        );
+        policy.verify_overlay_link(&state[0])?;
         let host_ips = crate::inventory::run(
             "10s",
             "ip",
@@ -652,9 +665,7 @@ pub fn sync_overlay_bridge(bridge: &str, input: impl Read) -> Result<()> {
     let state: serde_json::Value = serde_json::from_str(&crate::inventory::run("5s", "ip", &[
         "-j", "-d", "link", "show", "dev", overlay,
     ])?)?;
-    ensure!(state[0]["master"] == bridge && state[0]["linkinfo"]["info_kind"] == "vxlan"
-        && state[0]["ifalias"].as_str().is_some_and(|name| name.starts_with("vmotter-vxlan:")),
-        "install the verified VXLAN interface before applying its port policy");
+    policy.verify_overlay_link(&state[0])?;
     let root = Path::new("/var/lib/vmotter/isolated-network").join(bridge);
     ensure!(!root.is_symlink(), "managed bridge directory cannot be a symlink");
     std::fs::create_dir_all(&root)?;
@@ -810,7 +821,7 @@ mod tests {
     #[test]
     fn overlay_flows_pin_endpoint_identities_and_nodeport_is_reachable_only_from_edge() {
         let policy: BridgePolicy = serde_json::from_value(serde_json::json!({
-            "bridge":"vmo_demo", "overlay":"vmx_demo", "gateway_via_overlay":true,
+            "bridge":"vmo_demo", "overlay":"vmx_demo", "overlay_vni":4096, "gateway_via_overlay":true,
             "dhcp":{"gateway":"172.30.1.1","prefix":24,"mac":"02:00:00:00:00:01"},
             "ports":[
                 {"interface":"vmp_local","address":"172.30.1.2","mac":"02:00:00:00:00:02","vks":true},
@@ -842,6 +853,14 @@ mod tests {
             line.contains("iifname \"vmp_local\" oifname \"vmx_demo\" ether saddr 02:00:00:00:00:02")
                 && line.contains("ether daddr 02:00:00:00:00:01 ip saddr 172.30.1.2 ct direction original")
         }));
+        let mut link = serde_json::json!({
+            "ifalias":"vmotter-vxlan:4096","master":"vmo_demo",
+            "linkinfo":{"info_kind":"vxlan","info_data":{"id":4096}}
+        });
+        policy.verify_overlay_link(&link).unwrap();
+        link["ifalias"] = "vmotter-vxlan:4097".into();
+        link["linkinfo"]["info_data"]["id"] = 4097.into();
+        assert!(policy.verify_overlay_link(&link).is_err());
         assert!(policy.dnsmasq().is_err());
     }
 
