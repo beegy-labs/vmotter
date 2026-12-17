@@ -183,8 +183,9 @@ the cluster's configuration workflow. It includes the VPC Gateway, the
 scoped reader roles, and the admission and ingress policies for its workload
 namespace. Keep the reader credential bound to `vmotter-edge-gateway-reader`.
 If the installation uses a Cloudflare tunnel, use the existing
-`project_gateway.tunnel_id` configuration. Otherwise point the exact name at
-Edge and provision a certificate that covers it.
+`project_gateway.tunnel_id` configuration. Otherwise point the exact name at Edge and configure the
+[Edge HTTPS listener](../../managed-edge/README.md#direct-https-on-edge) with
+a certificate that covers it.
 
 In Console, select the VPC under **VKS → kubectl** to copy the assigned URL
 and download a matching HTTPRoute example. Change its backend name and

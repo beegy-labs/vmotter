@@ -52,3 +52,33 @@ firewall configuration, checks that the old lease and local TCP sockets have
 drained, and removes any remaining matching IPv4 conntrack entries. If the
 Edge cannot complete a check, the address stays reserved and the Controller
 offers it again. Unrelated connection entries are preserved.
+
+## Direct HTTPS on Edge
+
+Add an `https` listener to terminate public VM and VKS HTTPS directly on
+Edge. Use an existing certificate chain and its private key. This example
+keeps the HTTP listener on loopback for any local reverse proxy.
+
+```json
+{
+  "listen": "127.0.0.1:8087",
+  "https": {
+    "listen": "0.0.0.0:443",
+    "certificate": "/etc/vmotter/tls/fullchain.pem",
+    "key": "/etc/vmotter/tls/privkey.pem"
+  }
+}
+```
+
+Point the public hostname at the Edge address. The Edge checks the leaf
+certificate's DNS SANs for each public HTTP or load balancer hostname before
+applying routes. A regional wildcard such as `*.seoul.public.example.net`
+covers `web.seoul.public.example.net`. Include the names or regional
+wildcards you plan to serve in the certificate. Use a different listening
+port for SSH over TLS and for the Kubernetes API stream. Keep the key
+restricted to the account that starts Nginx. An updated certificate chain is
+loaded during the next successful Edge reconciliation.
+[RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html)
+
+An Edge that already receives HTTP from Cloudflare Tunnel can keep its
+existing HTTP listener and omit `https`.

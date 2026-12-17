@@ -66,14 +66,9 @@ pub(crate) fn active(subnets: &[Uuid]) -> Result<HashMap<Uuid, (String, ManagedL
                     AND binding.vm_id::text=j.result->>'id'
                   JOIN vmotter.fleet_hosts host ON host.id=binding.host_id AND host.worker_name=j.host
                   JOIN vmotter.network_port_evidence nic ON nic.binding_id=binding.id
-                  CROSS JOIN vmotter.edge_policy edge
-                  CROSS JOIN LATERAL jsonb_to_recordset(coalesce(nullif(edge.status->'managed_leases','null'::jsonb),'[]'::jsonb))
-                    AS lease(subnet uuid,address text,mac text,expires_at bigint)
+                  JOIN vmotter.active_edge_leases lease ON lease.port_id=p.id
                   WHERE {ELIGIBLE} AND s.id=ANY($1)
-                    AND lease.subnet=s.id AND lease.address=host(p.address) AND lease.mac=p.mac::text
                     AND nic.state='connected' AND nic.observed_at>now()-interval '90 seconds'
-                    AND edge.id AND edge.status->>'applied'='true' AND edge.reported_at>now()-interval '90 seconds'
-                    AND (edge.status->>'generation')::bigint=edge.generation AND lease.expires_at>extract(epoch from now())
                   GROUP BY j.id,s.id,v.id,p.address"),
         &[&subnets],
     )?;

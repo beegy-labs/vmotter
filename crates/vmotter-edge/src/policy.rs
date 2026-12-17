@@ -33,6 +33,12 @@ impl Policy {
             )
     }
 
+    pub(super) fn public_http_hosts(&self) -> impl Iterator<Item = &str> {
+        self.http.iter().map(|route| route.hostname.as_str()).chain(
+            self.load_balancers.iter().filter(|pool| pool.public).map(|pool| pool.hostname.as_str())
+        )
+    }
+
     pub(super) fn validate(&self, config: &Config) -> Result<()> {
         super::gateway::validate(config, self)?;
         ensure!(
@@ -104,6 +110,10 @@ impl Policy {
             ensure!(
                 tcp.public.port() != 0
                     && config.public_addresses.contains(tcp.public.ip())
+                    && config.https.as_ref().is_none_or(|tls| {
+                        tls.listen.port() != tcp.public.port()
+                            || (!tls.listen.ip().is_unspecified() && tls.listen.ip() != tcp.public.ip())
+                    })
                     && config.ssh_ports.is_none_or(|[start, end]| {
                         tcp.target.port() == 22 && (start..=end).contains(&tcp.public.port())
                     })
@@ -134,6 +144,20 @@ impl Policy {
             "user www-data;\npid /run/vmotter-edge-nginx.pid;\nevents {{ worker_connections 256; }}\nhttp {{\n  log_format vmotter_traffic '$server_name $request_length $bytes_sent $status';\n  server {{ listen {} default_server; return 404; }}\n",
             config.listen
         );
+        let (public_tls, require_sni) = if let Some(tls) = &config.https {
+            result.push_str(&format!(
+                "  ssl_certificate {}; ssl_certificate_key {}; ssl_protocols TLSv1.2 TLSv1.3;\n  map $https $vmotter_tls_host {{ default $host; on $vmotter_https_name; }}\n  server {{ listen {} ssl default_server; return 404; }}\n",
+                tls.certificate.display(), tls.key.display(), tls.listen,
+            ));
+            result.push_str("  map $ssl_server_name $vmotter_https_name { default \"\";");
+            for name in self.public_http_hosts() {
+                result.push_str(&format!(" {name} {name};"));
+            }
+            result.push_str(" }\n");
+            (format!("listen {} ssl; ", tls.listen), "if ($host != $vmotter_tls_host) { return 421; } ")
+        } else {
+            (String::new(), "")
+        };
         if let Some(listener) = &config.private_listener {
             result.push_str(&format!(
                 "  server {{ listen {} default_server; return 404; }}\n",
@@ -142,7 +166,7 @@ impl Policy {
         }
         for route in &self.http {
             result.push_str(&format!(
-                "  server {{ listen {}; server_name {}; location / {{ proxy_set_header Host $host; proxy_pass http://{}; }} }}\n",
+                "  server {{ listen {}; {public_tls}server_name {}; {require_sni}location / {{ proxy_set_header Host $host; proxy_pass http://{}; }} }}\n",
                 config.listen, route.hostname, route.target
             ));
         }
@@ -188,6 +212,7 @@ impl Policy {
                 .public
                 .then_some((config.listen, pool.hostname.as_str(), false));
             for (listen, hostname, private) in public.into_iter().chain(private) {
+                let (tls, sni) = if private { ("", "") } else { (public_tls.as_str(), require_sni) };
                 let managed = pool.targets.first()
                     .and_then(|target| self.target_subnets.get(target))
                     .and_then(|id| config.managed_subnets.get(id));
@@ -211,11 +236,11 @@ impl Policy {
                 );
                 if pool.targets.is_empty() {
                     result.push_str(&format!(
-                        "  server {{ listen {listen}; server_name {hostname}; {log} return 503; }}\n"
+                        "  server {{ listen {listen}; {tls}server_name {hostname}; {log} {sni}return 503; }}\n"
                     ));
                 } else {
                     result.push_str(&format!(
-                        "  server {{ listen {listen}; server_name {hostname}; {log} {guard}location / {{ {access}{upstream_protocol}proxy_set_header Host $host; proxy_connect_timeout 2s; proxy_next_upstream error timeout http_502 http_503 http_504; proxy_pass http://{upstream}; }} }}\n"
+                        "  server {{ listen {listen}; {tls}server_name {hostname}; {log} {sni}{guard}location / {{ {access}{upstream_protocol}proxy_set_header Host $host; proxy_connect_timeout 2s; proxy_next_upstream error timeout http_502 http_503 http_504; proxy_pass http://{upstream}; }} }}\n"
                     ));
                 }
             }

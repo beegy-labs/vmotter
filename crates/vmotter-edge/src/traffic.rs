@@ -270,8 +270,10 @@ pub(crate) fn meter_rules(config: &Config, policy: &Policy, start: f64) -> Strin
         "  counter edge_rx {{ }}\n  counter edge_tx {{ }}\n  chain meter_start {{ comment \"{start}\"; }}\n"
     );
     let listeners = std::iter::once(config.listen)
+        .chain(config.https.iter().map(|v| v.listen))
         .chain(config.private_listener.iter().map(|v| v.listen))
-        .chain(config.kubernetes.iter().map(|v| v.listen));
+        .chain(config.kubernetes.iter().map(|v| v.listen))
+        .chain(config.ssh_tls.iter().map(|v| v.listen));
     for (hook, side, direction) in [("input", "d", "rx"), ("output", "s", "tx")] {
         rules.push_str(&format!(
             "  chain measure_{hook} {{ type filter hook {hook} priority 10; policy accept;\n"

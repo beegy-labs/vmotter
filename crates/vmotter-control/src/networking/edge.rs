@@ -970,9 +970,12 @@ pub(crate) fn report(
     let mut client = crate::storage::connect()?;
     let mut tx = client.transaction()?;
     let value = serde_json::to_value(&status)?;
+    let leases = value.get("managed_leases").filter(|leases| status.applied && leases.is_array());
     let updated = tx.execute(
-        "UPDATE vmotter.edge_policy SET status = $1, reported_at = now() WHERE id AND generation = $2",
-        &[&value, &status.generation],
+        "UPDATE vmotter.edge_policy SET status = $1, reported_at = now(),
+             managed_leases = $3, managed_leases_at = CASE WHEN $3::jsonb IS NOT NULL THEN now() END
+         WHERE id AND generation = $2",
+        &[&value, &status.generation, &leases],
     )?;
     if updated == 1 && status.applied && !status.withdrawn.is_empty() {
         acknowledge_withdrawals(&mut tx, &status.withdrawn, managed_subnets)?;
@@ -1017,17 +1020,9 @@ pub(crate) struct ManagedLease {
 
 pub(crate) fn managed_lease_confirmed(port: Uuid) -> Result<bool> {
     Ok(crate::storage::connect()?.query_one(
-        "SELECT EXISTS (
-             SELECT 1 FROM vmotter.edge_policy edge
-             CROSS JOIN LATERAL jsonb_to_recordset(coalesce(nullif(edge.status->'managed_leases','null'::jsonb),'[]'::jsonb))
-                  AS lease(subnet uuid,address text,mac text,expires_at bigint)
-             JOIN vmotter.network_ports p ON p.subnet_id=lease.subnet AND p.mac::text=lease.mac
-                  AND host(p.address)=lease.address
-             WHERE edge.id AND edge.status->>'applied'='true' AND edge.reported_at>now()-interval '90 seconds'
-               AND (edge.status->>'generation')::bigint=edge.generation
-               AND p.id=$1 AND p.released_at IS NULL AND p.withdrawn_at IS NULL
-               AND lease.expires_at>extract(epoch from now())
-         )", &[&port])?.get(0))
+        "SELECT EXISTS (SELECT 1 FROM vmotter.active_edge_leases WHERE port_id=$1)",
+        &[&port],
+    )?.get(0))
 }
 
 pub(crate) fn observed_vks_leases(
@@ -1037,25 +1032,19 @@ pub(crate) fn observed_vks_leases(
     let ids: Vec<_> = subnets.iter().copied().collect();
     let rows = crate::storage::connect()?.query(
         "SELECT b.vm_id, p.subnet_id, host(p.address), MIN(lease.expires_at),v.id
-         FROM vmotter.edge_policy edge
-         CROSS JOIN LATERAL jsonb_to_recordset(coalesce(nullif(edge.status->'managed_leases','null'::jsonb),'[]'::jsonb))
-           AS lease(subnet uuid,address text,mac text,expires_at bigint)
-         JOIN vmotter.network_ports p ON p.subnet_id=lease.subnet
-            AND host(p.address)=lease.address AND p.mac::text=lease.mac
+         FROM vmotter.active_edge_leases lease
+         JOIN vmotter.network_ports p ON p.id=lease.port_id
          JOIN vmotter.network_port_bindings b ON b.port_id=p.id
          JOIN vmotter.network_port_evidence nic ON nic.binding_id=b.id
          JOIN vmotter.jobs j ON j.result->>'id'=b.vm_id::text AND j.host=(
              SELECT worker_name FROM vmotter.fleet_hosts WHERE id=b.host_id)
          JOIN vmotter.subnets s ON s.id=p.subnet_id JOIN vmotter.vpcs v ON v.id=s.vpc_id
          JOIN vmotter.worker_group g ON g.id=j.worker_group_id AND g.subnet_id=p.subnet_id AND g.project_id=j.project_id
-         WHERE edge.id AND edge.status->>'applied'='true'
-           AND (edge.status->>'generation')::bigint=edge.generation
-           AND edge.reported_at>now()-interval '90 seconds'
-           AND nic.state='connected' AND nic.observed_at>now()-interval '90 seconds'
-           AND p.subnet_id=ANY($1) AND p.released_at IS NULL AND p.withdrawn_at IS NULL
+         WHERE nic.state='connected' AND nic.observed_at>now()-interval '90 seconds'
+           AND p.subnet_id=ANY($1)
            AND j.project_id=v.project_id AND j.status='succeeded'
            AND j.deletion_state IS NULL AND j.network_port_id=p.id AND j.worker_node_ready
-           AND b.cluster_id='default' AND j.worker_node_uid=b.node_uid::text AND lease.expires_at>extract(epoch from now())
+           AND b.cluster_id='default' AND j.worker_node_uid=b.node_uid::text
          GROUP BY b.vm_id,p.subnet_id,p.address,v.id",
         &[&ids],
     )?;
@@ -1085,6 +1074,65 @@ pub(crate) fn observed_edge_bytes(db: &mut postgres::Client) -> Result<Option<Va
 mod target_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn dhcp_evidence_survives_route_revisions_until_invalidated() -> Result<()> {
+        crate::storage::initialize()?;
+        let mut db = crate::storage::connect()?;
+        let port: Uuid = db.query_one(
+            "WITH region AS (INSERT INTO vmotter.network_regions(name)
+                VALUES ('lease-test') RETURNING id),
+             zone AS (INSERT INTO vmotter.network_zones(region_id,name)
+                SELECT id,'lease-test-a' FROM region RETURNING id,region_id),
+             vpc AS (INSERT INTO vmotter.vpcs(project_id,region_id,name)
+                SELECT 'default',id,'lease-test' FROM region RETURNING id),
+             subnet AS (INSERT INTO vmotter.subnets(vpc_id,zone_id,region_id,name,prefix)
+                SELECT vpc.id,zone.id,zone.region_id,'lease-test','172.30.62.0/24'
+                FROM vpc CROSS JOIN zone RETURNING id)
+             INSERT INTO vmotter.network_ports(request_id,subnet_id,address,mac)
+                SELECT gen_random_uuid(),id,'172.30.62.2','02:00:00:00:62:02'
+                FROM subnet RETURNING id",
+            &[],
+        )?.get(0);
+        let subnet: Uuid = db.query_one(
+            "SELECT subnet_id FROM vmotter.network_ports WHERE id=$1", &[&port],
+        )?.get(0);
+        let expires_at = crate::clock::epoch_seconds()? + 300;
+        let report_lease = |generation, applied| -> Result<bool> {
+            let status = serde_json::from_value(json!({
+                "generation": generation, "applied": applied, "http_routes": 0, "tcp_routes": 0,
+                "managed_leases": [{"subnet": subnet, "address": "172.30.62.2",
+                                    "mac": "02:00:00:00:62:02", "expires_at": expires_at}]
+            }))?;
+            report(status, false, None, &BTreeSet::from([subnet]))
+        };
+        db.execute("UPDATE vmotter.edge_policy SET generation=1 WHERE id", &[])?;
+        assert!(report_lease(1, true)?);
+        assert!(managed_lease_confirmed(port)?);
+        db.execute(
+            "UPDATE vmotter.edge_policy SET generation=2, status=NULL, reported_at=NULL WHERE id", &[],
+        )?;
+        assert!(managed_lease_confirmed(port)?);
+        assert!(!report_lease(1, false)?);
+        assert!(managed_lease_confirmed(port)?);
+        db.execute(
+            "UPDATE vmotter.edge_policy SET managed_leases_at=now()-interval '91 seconds' WHERE id", &[],
+        )?;
+        assert!(!managed_lease_confirmed(port)?);
+        assert!(report_lease(2, true)?);
+        db.execute(
+            "UPDATE vmotter.network_ports SET mac='02:00:00:00:62:03' WHERE id=$1", &[&port],
+        )?;
+        assert!(!managed_lease_confirmed(port)?);
+        db.execute(
+            "UPDATE vmotter.network_ports SET mac='02:00:00:00:62:02' WHERE id=$1", &[&port],
+        )?;
+        assert!(managed_lease_confirmed(port)?);
+        assert!(report_lease(2, false)?);
+        assert!(!managed_lease_confirmed(port)?);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]

@@ -1,4 +1,5 @@
 mod gateway;
+mod https;
 mod policy;
 mod traffic;
 
@@ -135,6 +136,8 @@ pub struct Config {
     listen: SocketAddrV4,
     #[serde(default)]
     private_listener: Option<PrivateListener>,
+    #[serde(default)]
+    https: Option<TlsListener>,
     guest_subnet: Ipv4Addr,
     guest_prefix: u8,
     #[serde(default)]
@@ -146,7 +149,7 @@ pub struct Config {
     public_addresses: BTreeSet<Ipv4Addr>,
     kubernetes: Option<KubernetesProxy>,
     ssh_ports: Option<[u16; 2]>,
-    ssh_tls: Option<SshTlsListener>,
+    ssh_tls: Option<TlsListener>,
     hostname_suffix: String,
     nginx_config: PathBuf,
 }
@@ -189,10 +192,20 @@ struct KubernetesProxy {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SshTlsListener {
+struct TlsListener {
     listen: SocketAddrV4,
     certificate: PathBuf,
     key: PathBuf,
+}
+
+impl TlsListener {
+    fn valid_files(&self) -> bool {
+        [&self.certificate, &self.key].into_iter().all(|path| {
+            path.is_absolute() && path.to_str().is_some_and(|value| {
+                value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-/.".contains(&byte))
+            })
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -288,6 +301,19 @@ impl Config {
                 "invalid Kubernetes proxy"
             );
         }
+        if let Some(https) = &self.https {
+            let port = https.listen.port();
+            ensure!(
+                (port == 443 || port > 1023)
+                    && self.listen.port() != port
+                    && self.private_listener.as_ref().is_none_or(|listener| listener.listen.port() != port)
+                    && self.kubernetes.as_ref().is_none_or(|proxy| proxy.listen.port() != port)
+                    && self.ssh_tls.as_ref().is_none_or(|ssh| ssh.listen.port() != port)
+                    && self.ssh_ports.is_none_or(|[start, end]| !(start..=end).contains(&port))
+                    && https.valid_files(),
+                "HTTPS requires a separate port and absolute certificate and key paths"
+            );
+        }
         if let Some(ssh) = &self.ssh_tls {
             ensure!(
                 ssh.listen.port() > 1023
@@ -300,16 +326,7 @@ impl Config {
                         .private_listener
                         .as_ref()
                         .is_none_or(|private| private.listen.port() != ssh.listen.port())
-                    && [ssh.certificate.as_path(), ssh.key.as_path()]
-                        .into_iter()
-                        .all(|path| {
-                            path.is_absolute()
-                                && path.to_str().is_some_and(|value| {
-                                    value
-                                        .bytes()
-                                        .all(|b| b.is_ascii_alphanumeric() || b"_-/.".contains(&b))
-                                })
-                        }),
+                    && ssh.valid_files(),
                 "SSH over TLS requires a dedicated port and trusted certificate files"
             );
         }
@@ -461,7 +478,7 @@ pub fn initialize(path: &Path) -> Result<()> {
     if !config.nginx_config.try_exists()? {
         install_config(
             &config.nginx_config,
-            Policy::default().nginx(&config).as_bytes(),
+            https::render(&config, &Policy::default())?.as_bytes(),
         )?;
     }
     nginx(&config, &["-t"])?;
@@ -470,6 +487,7 @@ pub fn initialize(path: &Path) -> Result<()> {
 
 fn apply(config: &Config, policy: &Policy) -> Result<()> {
     policy.validate(config)?;
+    let next = https::render(config, policy)?;
     let dhcp = gateway::changes(config, policy)?;
     let old_firewall = if dhcp.is_empty() {
         None
@@ -499,7 +517,6 @@ fn apply(config: &Config, policy: &Policy) -> Result<()> {
         check(&rules)?;
         eprintln!("Edge byte counters unavailable on this host");
     }
-    let next = policy.nginx(config);
     let previous = fs::read(&config.nginx_config)?;
     let changed = previous != next.as_bytes();
     if changed {
@@ -688,6 +705,7 @@ mod tests {
             controller: "https://console.example.net".into(),
             listen: "127.0.0.1:8087".parse().unwrap(),
             private_listener: None,
+            https: None,
             kubernetes: None,
             ssh_ports: None,
             ssh_tls: None,
@@ -701,6 +719,62 @@ mod tests {
             hostname_suffix: "example.net".into(),
             nginx_config: "/etc/vmotter/nginx.conf".into(),
         }
+    }
+
+    #[test]
+    fn edge_https_is_public_only_and_cannot_share_ssh_or_forwarded_tcp_ports() {
+        let mut config = config();
+        config.https = Some(TlsListener {
+            listen: "0.0.0.0:443".parse().unwrap(),
+            certificate: "/etc/vmotter/https/fullchain.pem".into(),
+            key: "/etc/vmotter/https/privkey.pem".into(),
+        });
+        config.private_listener = Some(PrivateListener {
+            listen: "127.0.0.1:9086".parse().unwrap(),
+            suffix: "private.example.net".to_owned(),
+        });
+        config.validate().unwrap();
+
+        let mut policy = Policy {
+            load_balancers: vec![
+                HttpLoadBalancer {
+                    hostname: "web.seoul.public.example.net".into(),
+                    targets: vec!["10.72.0.14:8080".parse().unwrap()],
+                    validity: None,
+                    resource_id: None,
+                    public: true,
+                    private_hostname: None,
+                },
+                HttpLoadBalancer {
+                    hostname: "private.example.net".into(),
+                    targets: vec!["10.72.0.15:8080".parse().unwrap()],
+                    validity: None,
+                    resource_id: None,
+                    public: false,
+                    private_hostname: Some("db.private.example.net".into()),
+                },
+            ],
+            ..Policy::default()
+        };
+        policy.validate(&config).unwrap();
+        let nginx = policy.nginx(&config);
+        assert!(nginx.contains("listen 0.0.0.0:443 ssl; server_name web.seoul.public.example.net;"));
+        assert!(nginx.contains("listen 127.0.0.1:9086; server_name db.private.example.net;"));
+        assert!(nginx.contains("if ($host != $vmotter_tls_host) { return 421; }"));
+        assert_eq!(nginx.matches("listen 0.0.0.0:443 ssl").count(), 2);
+
+        policy.tcp.push(TcpRoute {
+            public: "192.0.2.21:443".parse().unwrap(),
+            target: "10.72.0.14:22".parse().unwrap(),
+        });
+        assert!(policy.validate(&config).is_err());
+        config.https.as_mut().unwrap().listen = "192.0.2.21:2443".parse().unwrap();
+        config.ssh_tls = config.https.as_ref().map(|tls| TlsListener {
+            listen: tls.listen,
+            certificate: tls.certificate.clone(),
+            key: tls.key.clone(),
+        });
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -722,7 +796,7 @@ mod tests {
             ..Policy::default()
         };
         assert!(policy.validate(&config).is_err());
-        config.ssh_tls = Some(SshTlsListener {
+        config.ssh_tls = Some(TlsListener {
             listen: "192.0.2.21:2443".parse().unwrap(),
             certificate: "/etc/vmotter/ssh/fullchain.pem".into(),
             key: "/etc/vmotter/ssh/privkey.pem".into(),
