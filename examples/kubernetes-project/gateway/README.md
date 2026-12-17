@@ -40,7 +40,9 @@ Keep this NodePort on the worker network. Public DNS and TLS termination depend 
 
 ## Discover the Gateway from VMOtter
 
-Install [edge-reader.yaml](edge-reader.yaml) through the cluster configuration workflow. Issue a client kubeconfig for the Kubernetes identity `vmotter-edge-gateway-reader`. The reader can get the named Gateway and its Service, list Routes in the default project, and list Nodes to verify worker identity. Keep its kubeconfig on the VMOtter controller.
+Install [edge-reader.yaml](edge-reader.yaml) through the cluster configuration workflow before enabling or upgrading Gateway discovery. Issue a client kubeconfig for the Kubernetes identity `vmotter-edge-gateway-reader`. The reader can get the named Gateway and its Service, list HTTPRoutes, Services and EndpointSlices in the default project, and list Nodes to verify worker identity. Keep its kubeconfig on the VMOtter controller.
+
+Use one exact hostname, one HTTPRoute rule and one same-namespace ClusterIP Service backend. The Service needs a Pod selector and an explicit Service port in the backend reference. The controller matches the Service UID and that port to controller-managed IPv4 EndpointSlices. A missing observation or an unverified backend produces an empty upstream and HTTP 503.
 
 Add this top-level stanza to the controller configuration after configuring the existing worker cluster, DHCP lease file, and Edge credential.
 

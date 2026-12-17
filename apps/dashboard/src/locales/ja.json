@@ -1,4 +1,12 @@
 {
+  "Backend Service": "バックエンド Service",
+  "Unsupported HTTPRoute backend": "未対応の HTTPRoute バックエンド",
+  "Application unconfirmed": "適用未確認",
+  "Waiting for Edge application": "Edge の反映待ち",
+  "Edge application confirmed": "Edge の適用を確認済み",
+  "Direct SSH forwarding": "直接 SSH 転送",
+  "No forwarding rule": "転送ルールなし",
+  "External connection not tested": "外部接続は未検証",
   "No eligible VM instances are available.": "接続できる VM インスタンスがありません。",
   "Replace {count} unavailable targets when saving.": "保存すると接続できない対象 {count} 件を置き換えます。",
   "{count} targets need replacement.": "{count} 件の対象を置き換える必要があります。",

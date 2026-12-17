@@ -77,6 +77,8 @@ fn node_port(gateway: &Value, service: &Value) -> Option<u16> {
     let uid = gateway["metadata"]["uid"].as_str()?;
     let generation = &gateway["metadata"]["generation"];
     let listener = items(&gateway["spec"]["listeners"]).find(|item| item["name"] == LISTENER)?;
+    let listener_status =
+        items(&gateway["status"]["listeners"]).find(|item| item["name"] == LISTENER)?;
     if gateway["metadata"]["name"] != GATEWAY_NAME
         || gateway["metadata"]["namespace"] != GATEWAY_NAMESPACE
         || gateway["spec"]["gatewayClassName"] != GATEWAY_CLASS
@@ -85,6 +87,8 @@ fn node_port(gateway: &Value, service: &Value) -> Option<u16> {
         || !gateway["metadata"]["deletionTimestamp"].is_null()
         || !service["metadata"]["deletionTimestamp"].is_null()
         || !current_condition(&gateway["status"]["conditions"], "Accepted", generation)
+        || !current_condition(&listener_status["conditions"], "Accepted", generation)
+        || !current_condition(&listener_status["conditions"], "ResolvedRefs", generation)
         || service["spec"]["type"] != "NodePort"
         || !items(&service["metadata"]["ownerReferences"]).any(|owner| {
             owner["apiVersion"] == "gateway.networking.k8s.io/v1"
@@ -200,12 +204,9 @@ pub(super) async fn routes(
         .worker_cluster
         .as_ref()
         .context("project Gateway cluster is unavailable")?;
-    let (resources, slices) = tokio::join!(
+    let (resources, backends) = tokio::join!(
         gateway_resources(app, config),
-        config.get(
-            cluster.kubectl_path(),
-            &["-n", PROJECT_NAMESPACE, "endpointslices"]
-        ),
+        backend_resources(config, cluster.kubectl_path()),
     );
     let (gateway, service, routes, nodes) = resources?;
     let port = node_port(&gateway, &service).context("Gateway NodePort is not ready")?;
@@ -230,7 +231,7 @@ pub(super) async fn routes(
     Ok(accepted_routes(&routes, &config.hostnames)
         .into_iter()
         .map(|(hostname, route)| {
-            let targets = targets_for_route(route, slices.as_ref().ok(), &targets).to_vec();
+            let targets = targets_for_route(route, backends.as_ref().ok(), &targets).to_vec();
             HttpLoadBalancer {
                 validity: (!targets.is_empty()).then_some(RouteValidity { from, until }),
                 resource_id: None,
@@ -255,7 +256,11 @@ struct HostStatus {
     route: Option<String>,
     route_state: RouteState,
     node_port_ready: bool,
+    gateway_programmed: bool,
     ready_endpoints: Option<usize>,
+    backend_service: Option<String>,
+    backend_port: Option<u16>,
+    backend_supported: bool,
     worker_targets: usize,
     manual_override: bool,
     edge: crate::gateway_publication::EdgeStatus,
@@ -308,46 +313,124 @@ fn route_state<'a>(routes: &'a Value, host: &str) -> (Option<&'a Value>, RouteSt
     (Some(*route), state)
 }
 
-fn endpoint_count(route: &Value, slices: &Value) -> usize {
-    let services: BTreeSet<_> = items(&route["spec"]["rules"])
-        .flat_map(|rule| items(&rule["backendRefs"]))
-        .filter(|backend| {
-            backend["namespace"]
-                .as_str()
-                .is_none_or(|name| name == PROJECT_NAMESPACE)
-                && backend["group"].as_str().is_none_or(str::is_empty)
-                && backend["kind"]
-                    .as_str()
-                    .is_none_or(|kind| kind == "Service")
-                && backend["weight"].as_u64().unwrap_or(1) > 0
-        })
-        .filter_map(|backend| backend["name"].as_str())
-        .collect();
-    items(&slices["items"])
-        .filter(|slice| {
-            slice["metadata"]["namespace"] == PROJECT_NAMESPACE
-                && slice["metadata"]["deletionTimestamp"].is_null()
-                && slice["metadata"]["labels"]["kubernetes.io/service-name"]
-                    .as_str()
-                    .is_some_and(|service| services.contains(service))
-        })
-        .flat_map(|slice| items(&slice["endpoints"]))
-        .filter(|endpoint| {
-            endpoint["conditions"]["ready"] != false
-                && endpoint["conditions"]["terminating"] != true
-        })
-        .flat_map(|endpoint| items(&endpoint["addresses"]))
-        .filter_map(Value::as_str)
-        .collect::<BTreeSet<_>>()
-        .len()
+async fn backend_resources(settings: &Settings, kubectl: &FilePath) -> Result<(Value, Value)> {
+    tokio::try_join!(
+        settings.get(kubectl, &["-n", PROJECT_NAMESPACE, "services"]),
+        settings.get(kubectl, &["-n", PROJECT_NAMESPACE, "endpointslices"]),
+    )
+}
+
+fn backend_reference(route: &Value) -> Option<(&str, u16)> {
+    let spec = &route["spec"];
+    let [_] = spec["hostnames"].as_array()?.as_slice() else {
+        return None;
+    };
+    let [rule] = spec["rules"].as_array()?.as_slice() else {
+        return None;
+    };
+    let [backend] = rule["backendRefs"].as_array()?.as_slice() else {
+        return None;
+    };
+    if backend["namespace"]
+        .as_str()
+        .is_some_and(|name| name != PROJECT_NAMESPACE)
+        || backend["group"]
+            .as_str()
+            .is_some_and(|group| !group.is_empty())
+        || backend["kind"]
+            .as_str()
+            .is_some_and(|kind| kind != "Service")
+        || backend["weight"].as_u64() == Some(0)
+        || items(&rule["filters"]).next().is_some()
+        || items(&backend["filters"]).next().is_some()
+    {
+        return None;
+    }
+    let port = u16::try_from(backend["port"].as_u64()?)
+        .ok()
+        .filter(|port| *port > 0)?;
+    Some((backend["name"].as_str()?, port))
+}
+
+fn endpoint_count(route: &Value, resources: &(Value, Value)) -> Option<usize> {
+    let (name, port) = backend_reference(route)?;
+    let (services, slices) = resources;
+    let service = items(&services["items"]).find(|item| {
+        item["metadata"]["namespace"] == PROJECT_NAMESPACE
+            && item["metadata"]["name"] == name
+            && item["metadata"]["deletionTimestamp"].is_null()
+    })?;
+    let uid = service["metadata"]["uid"].as_str()?;
+    let spec = &service["spec"];
+    if spec["type"] != "ClusterIP"
+        || spec["publishNotReadyAddresses"] == true
+        || spec["clusterIP"]
+            .as_str()
+            .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+            .is_none()
+        || spec["selector"]
+            .as_object()
+            .is_none_or(|labels| labels.is_empty())
+    {
+        return None;
+    }
+    let service_port = items(&spec["ports"])
+        .find(|p| p["port"] == port && p["protocol"].as_str().unwrap_or("TCP") == "TCP")?;
+    let port_name = service_port["name"].as_str().unwrap_or("");
+    let numeric_target = match &service_port["targetPort"] {
+        Value::String(name) if !name.is_empty() => None,
+        Value::Null => Some(u64::from(port)),
+        value => Some(value.as_u64().filter(|port| (1..=65535).contains(port))?),
+    };
+    Some(
+        items(&slices["items"])
+            .filter(|slice| {
+                let metadata = &slice["metadata"];
+                metadata["namespace"] == PROJECT_NAMESPACE
+                    && metadata["deletionTimestamp"].is_null()
+                    && metadata["labels"]["kubernetes.io/service-name"] == name
+                    && metadata["labels"]["endpointslice.kubernetes.io/managed-by"]
+                        == "endpointslice-controller.k8s.io"
+                    && slice["addressType"] == "IPv4"
+                    && items(&metadata["ownerReferences"]).any(|owner| {
+                        owner["apiVersion"] == "v1"
+                            && owner["kind"] == "Service"
+                            && owner["name"] == name
+                            && owner["uid"] == uid
+                            && owner["controller"] == true
+                    })
+                    && items(&slice["ports"]).any(|p| {
+                        p["name"].as_str().unwrap_or("") == port_name
+                            && p["protocol"].as_str().unwrap_or("TCP") == "TCP"
+                            && p["port"].as_u64().is_some_and(|p| {
+                                (1..=65535).contains(&p)
+                                    && numeric_target.is_none_or(|target| p == target)
+                            })
+                    })
+            })
+            .flat_map(|slice| items(&slice["endpoints"]))
+            .filter(|endpoint| {
+                endpoint["conditions"]["ready"] == true
+                    && endpoint["conditions"]["terminating"] != true
+                    && endpoint["targetRef"]["kind"] == "Pod"
+                    && endpoint["targetRef"]["namespace"] == PROJECT_NAMESPACE
+            })
+            .flat_map(|endpoint| items(&endpoint["addresses"]))
+            .filter_map(|address| address.as_str()?.parse::<std::net::Ipv4Addr>().ok())
+            .collect::<BTreeSet<_>>()
+            .len(),
+    )
 }
 
 fn targets_for_route<'a>(
     route: &Value,
-    slices: Option<&Value>,
+    resources: Option<&(Value, Value)>,
     candidates: &'a [SocketAddrV4],
 ) -> &'a [SocketAddrV4] {
-    if slices.is_some_and(|slices| endpoint_count(route, slices) > 0) {
+    if resources
+        .and_then(|resources| endpoint_count(route, resources))
+        .is_some_and(|count| count > 0)
+    {
         candidates
     } else {
         &[]
@@ -363,7 +446,7 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
     let cluster = app.config.worker_cluster.as_ref().ok_or(unavailable)?;
     let kubectl = cluster.kubectl_path();
     let descriptions = gateway_resources(&app, config);
-    let slices = config.get(kubectl, &["-n", PROJECT_NAMESPACE, "endpointslices"]);
+    let backends = backend_resources(config, kubectl);
     let app_config = Arc::clone(&app.config);
     let cloudflare = app.cloudflare.clone();
     let inventory = task::spawn_blocking(move || -> Result<_> {
@@ -373,18 +456,29 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
             .as_ref()
             .context("guest DHCP unavailable")?
             .active_leases()?;
-        let linked = cloudflare.as_ref().map(|integration| integration.status().map(|status| status.linked)).transpose()?;
-        let confirmation = crate::gateway_publication::current(&mut crate::storage::connect()?, generation)?;
-        Ok((policy, leases, worker_group::provisioned()?, linked, confirmation))
+        let linked = cloudflare
+            .as_ref()
+            .map(|integration| integration.status().map(|status| status.linked))
+            .transpose()?;
+        let confirmation =
+            crate::gateway_publication::current(&mut crate::storage::connect()?, generation)?;
+        Ok((
+            policy,
+            leases,
+            worker_group::provisioned()?,
+            linked,
+            confirmation,
+        ))
     });
-    let (descriptions, slices, inventory) = tokio::join!(descriptions, slices, inventory);
+    let (descriptions, backends, inventory) = tokio::join!(descriptions, backends, inventory);
     let (gateway, service, routes, nodes) = descriptions.map_err(|_| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             "Gateway status is temporarily unavailable.",
         )
     })?;
-    let (policy, leases, jobs, linked, confirmation) = inventory.map_err(internal)?.map_err(internal)?;
+    let (policy, leases, jobs, linked, confirmation) =
+        inventory.map_err(internal)?.map_err(internal)?;
     let port = node_port(&gateway, &service);
     let observed_at = crate::clock::epoch_seconds().map_err(internal)?;
     let sockets: Vec<_> = port
@@ -404,8 +498,9 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
             let eligible_targets = route
                 .filter(|_| matches!(route_state, RouteState::Accepted) && !manual_override)
                 .map_or(&[][..], |route| {
-                    targets_for_route(route, slices.as_ref().ok(), &sockets)
+                    targets_for_route(route, backends.as_ref().ok(), &sockets)
                 });
+            let backend = route.and_then(backend_reference);
             HostStatus {
                 hostname: hostname.clone(),
                 route: route
@@ -413,9 +508,17 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
                     .map(str::to_owned),
                 route_state,
                 node_port_ready: port.is_some(),
+                gateway_programmed: current_condition(
+                    &gateway["status"]["conditions"],
+                    "Programmed",
+                    &gateway["metadata"]["generation"],
+                ),
                 ready_endpoints: route
-                    .zip(slices.as_ref().ok())
-                    .map(|(route, slices)| endpoint_count(route, slices)),
+                    .zip(backends.as_ref().ok())
+                    .and_then(|(route, backends)| endpoint_count(route, backends)),
+                backend_service: backend.map(|(service, _)| service.to_owned()),
+                backend_port: backend.map(|(_, port)| port),
+                backend_supported: backend.is_some(),
                 worker_targets: eligible_targets.len(),
                 manual_override,
                 edge: crate::gateway_publication::edge_status(
@@ -467,33 +570,53 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_count_deduplicates_and_ignores_unready_or_terminating_addresses() {
-        let route = json!({"spec": {"rules": [{"backendRefs": [
-            {"name": "web"}, {"name": "never", "weight": 0}, {"name": "outside", "namespace": "other"}
+    fn endpoints_must_match_live_service_identity_and_exact_port() {
+        let route = json!({"spec": {"hostnames": ["web.example.net"], "rules": [{"backendRefs": [
+            {"name": "web", "port": 80}
         ]}]}});
-        let slice = |service: &str, endpoints: Value| {
+        let mut services = json!({"items": [{
+            "metadata": {"namespace": PROJECT_NAMESPACE, "name": "web", "uid": "current"},
+            "spec": {"type": "ClusterIP", "clusterIP": "10.96.20.1", "selector": {"app": "web"},
+                "ports": [{"name": "http", "port": 80, "targetPort": 8080}]}
+        }]});
+        let slice = |owner: &str, port: u16, label: &str, endpoints: Value| {
             json!({
-                "metadata": {"namespace": PROJECT_NAMESPACE, "labels": {"kubernetes.io/service-name": service}},
+                "metadata": {"namespace": PROJECT_NAMESPACE,
+                    "labels": {"kubernetes.io/service-name": "web",
+                        "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io"},
+                    "ownerReferences": [{"kind":"Service","apiVersion":"v1","name":"web", "controller":true,"uid":owner}]},
+                "addressType":"IPv4", "ports":[{"name":label,"port":port,"protocol":"TCP"}],
                 "endpoints": endpoints,
             })
         };
+        let endpoint = |address: &str, ready: bool, terminating: bool| {
+            json!({
+                "addresses":[address], "conditions":{"ready":ready,"terminating":terminating},
+                "targetRef":{"kind":"Pod","namespace":PROJECT_NAMESPACE}
+            })
+        };
         let slices = json!({"items": [
-            slice("web", json!([
-                {"addresses":["10.72.0.2"], "conditions":{"ready":true}},
-                {"addresses":["10.72.0.2"], "conditions":{"ready":true}},
-                {"addresses":["10.72.0.3"], "conditions":{"ready":false}},
-                {"addresses":["10.72.0.4"], "conditions":{"ready":true,"terminating":true}}
-            ])),
-            slice("never", json!([{"addresses":["10.72.0.5"]}])),
-            slice("outside", json!([{"addresses":["10.72.0.6"]}]))
+            slice("current", 8080, "http", json!([endpoint("10.72.0.2", true, false),
+                endpoint("10.72.0.2", true, false), endpoint("10.72.0.3", false, false),
+                endpoint("10.72.0.4", true, true)])),
+            slice("deleted", 8080, "http", json!([endpoint("10.72.0.5", true, false)])),
+            slice("current", 9090, "http", json!([endpoint("10.72.0.6", true, false)])),
+            slice("current", 8080, "other", json!([endpoint("10.72.0.7", true, false)]))
         ]});
-        assert_eq!(endpoint_count(&route, &slices), 1);
         let candidates = ["172.29.40.94:32526".parse().unwrap()];
+        let resources = (services.clone(), slices.clone());
+        assert_eq!(endpoint_count(&route, &resources), Some(1));
         assert_eq!(
-            targets_for_route(&route, Some(&slices), &candidates),
+            targets_for_route(&route, Some(&resources), &candidates),
             candidates
         );
         assert!(targets_for_route(&route, None, &candidates).is_empty());
-        assert!(targets_for_route(&route, Some(&json!({"items": []})), &candidates).is_empty());
+        services["items"][0]["spec"]["ports"][0]["targetPort"] = json!("container-http");
+        assert_eq!(
+            endpoint_count(&route, &(services.clone(), slices.clone())),
+            Some(2)
+        );
+        services["items"][0]["metadata"]["uid"] = json!("newer");
+        assert_eq!(endpoint_count(&route, &(services, slices)), Some(0));
     }
 }

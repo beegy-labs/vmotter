@@ -1,4 +1,12 @@
 {
+  "Backend Service": "后端 Service",
+  "Unsupported HTTPRoute backend": "不支持的 HTTPRoute 后端",
+  "Application unconfirmed": "应用状态未确认",
+  "Waiting for Edge application": "等待边缘应用",
+  "Edge application confirmed": "已确认边缘应用",
+  "Direct SSH forwarding": "直接 SSH 转发",
+  "No forwarding rule": "没有转发规则",
+  "External connection not tested": "未测试外部连接",
   "No eligible VM instances are available.": "没有可连接的普通虚拟机实例。",
   "Replace {count} unavailable targets when saving.": "保存时替换 {count} 个不可用目标。",
   "{count} targets need replacement.": "需要替换 {count} 个目标。",

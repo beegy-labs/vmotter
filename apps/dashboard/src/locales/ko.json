@@ -1,4 +1,12 @@
 {
+  "Backend Service": "백엔드 서비스",
+  "Unsupported HTTPRoute backend": "지원하지 않는 HTTPRoute 백엔드",
+  "Application unconfirmed": "적용 미확인",
+  "Waiting for Edge application": "Edge 반영 대기 중",
+  "Edge application confirmed": "Edge 적용 확인",
+  "Direct SSH forwarding": "직접 SSH 전달",
+  "No forwarding rule": "전달 규칙 없음",
+  "External connection not tested": "외부 접속 미검사",
   "No eligible VM instances are available.": "연결할 수 있는 일반 인스턴스가 없습니다.",
   "Replace {count} unavailable targets when saving.": "저장하면 연결할 수 없는 대상 {count}개를 교체합니다.",
   "{count} targets need replacement.": "교체가 필요한 대상 {count}개",

@@ -3,10 +3,11 @@
   import { onMount } from 'svelte';
   import { installationRole } from '../../shared/observability/installation-roles.js';
   import { observationOptions, observationRefreshMs } from '../../shared/observability/observation.js';
+  import { routeStates } from '../../shared/observability/route-state.js';
 
   let { api, t, kind, scope, serverId = null } = $props();
   const endpointNames = { instance: 'Instance', guest_network: 'Guest network', gateway: 'Gateway', bridge: 'Bridge', external: 'External network' };
-  const states = { configured: 'Configured path', applied: 'Applied path', observed: 'Traffic observed', failed: 'Connection failed', stale: 'Collection delayed' };
+  const states = { ...routeStates, configured: 'Configured path', observed: 'Traffic observed', stale: 'Collection delayed' };
   let data = $state(null);
   let selected = $state(null);
   let error = $state('');

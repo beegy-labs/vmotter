@@ -3,7 +3,7 @@ pub use storage::initialize;
 mod vks;
 use vks::{worker_cluster, worker_group, worker_releases, worker_rollout};
 mod networking;
-use networking::{cloudflare, dns, edge, gateway_publication};
+use networking::{cloudflare, dns, edge, gateway_publication, route_evidence};
 mod identity;
 use identity::{auth, device_keys, ssh};
 mod compute;

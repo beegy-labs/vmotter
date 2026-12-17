@@ -182,6 +182,9 @@ pub(super) async fn edge_policy(
     let supports_gateway = headers
         .get("x-vmotter-gateway-validity")
         .is_some_and(|value| value == "1");
+    let supports_route_evidence = headers
+        .get("x-vmotter-route-evidence")
+        .is_some_and(|value| value == "1");
     let observed_at = crate::clock::epoch_seconds().map_err(internal)?;
     let config = Arc::clone(&app.config);
     let (generation, desired, identities, leases) = task::spawn_blocking(move || -> Result<_> {
@@ -207,6 +210,25 @@ pub(super) async fn edge_policy(
         .map(|(id, lease)| (*id, lease.address))
         .collect();
     let mut policy = desired.resolve(&addresses, private_balancer_suffix(&app.config));
+    let route_offer = if supports_route_evidence {
+        let targets: Vec<_> = desired
+            .public_targets()
+            .filter_map(|route| {
+                let address = *addresses.get(&route.vm)?;
+                Some(crate::route_evidence::ResolvedTarget { route, address })
+            })
+            .collect();
+        match task::spawn_blocking(move || crate::route_evidence::offer(generation, &targets)).await
+        {
+            Ok(Ok(offer)) => Some(offer),
+            failure => {
+                eprintln!("VMOtter could not record the Edge route offer: {failure:?}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     for pool in &mut policy.load_balancers {
         pool.resource_id = identities.get(&pool.hostname).copied();
     }
@@ -239,6 +261,7 @@ pub(super) async fn edge_policy(
         generation,
         policy,
         gateway_offer,
+        route_offer,
     };
     Ok(([("cache-control", "no-store")], Json(policy)))
 }
@@ -250,10 +273,25 @@ pub(super) async fn edge_report(
 ) -> Result<StatusCode, ApiError> {
     require_edge_token(&app, &headers)?;
     let generation = status.generation;
-    let archive = app.config.instance_history.as_ref().is_some_and(|settings| settings.load_balancers);
+    let route_offer = status.route_offer;
+    let applied = status.applied;
+    let archive = app
+        .config
+        .instance_history
+        .as_ref()
+        .is_some_and(|settings| settings.load_balancers);
     let suffix = private_balancer_suffix(&app.config).map(str::to_owned);
     let accepted = task::spawn_blocking(move || {
-        edge::report(status, archive, suffix.as_deref())
+        let accepted = edge::report(status, archive, suffix.as_deref())?;
+        if accepted && let Some(offer) = route_offer {
+            let outcome = crate::storage::connect().and_then(|mut db| {
+                crate::route_evidence::acknowledge(&mut db, offer, generation, applied)
+            });
+            if let Err(error) = outcome {
+                eprintln!("VMOtter could not record the Edge route report: {error:#}");
+            }
+        }
+        Ok::<_, anyhow::Error>(accepted)
     })
     .await
     .map_err(internal)?

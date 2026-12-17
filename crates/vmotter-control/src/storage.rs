@@ -33,6 +33,7 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/schema_after_dns_backfill.sql"))?;
     transaction.batch_execute(include_str!("../migrations/041_patch_notes.sql"))?;
     transaction.batch_execute(include_str!("../migrations/042_installation_evidence.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/043_edge_route_evidence.sql"))?;
     transaction.commit()?;
     Ok(())
 }

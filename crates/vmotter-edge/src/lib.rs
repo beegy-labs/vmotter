@@ -128,6 +128,8 @@ struct PrivateListener {
 pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_offer: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_offer: Option<Uuid>,
     pub generation: i64,
     pub policy: Policy,
 }
@@ -137,6 +139,8 @@ pub struct Snapshot {
 pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_offer: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_offer: Option<Uuid>,
     pub generation: i64,
     pub applied: bool,
     pub http_routes: usize,
@@ -357,6 +361,7 @@ fn controller_request(
     let mut input = format!("header = \"Authorization: Bearer {token}\"\n");
     input.push_str("header = \"X-VMOtter-Traffic-Windows: 1\"\n");
     input.push_str("header = \"X-VMOtter-Gateway-Validity: 1\"\n");
+    input.push_str("header = \"X-VMOtter-Route-Evidence: 1\"\n");
     if let Some(status) = status {
         input.push_str("header = \"Content-Type: application/json\"\n");
         let json = serde_json::to_string(status)?;
@@ -398,6 +403,7 @@ pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
     let outcome = apply(&config, &policy);
     let status = Status {
         gateway_offer: snapshot.gateway_offer,
+        route_offer: snapshot.route_offer,
         generation: snapshot.generation,
         applied: outcome.is_ok(),
         http_routes: policy.http.len() + policy.load_balancers.len(),

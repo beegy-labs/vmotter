@@ -140,8 +140,10 @@ fn read(app: &App, input: FlowQuery) -> anyhow::Result<Value> {
             }
         }
         "ingress" => {
-            let row = db.query_one("SELECT policy FROM vmotter.edge_policy WHERE id", &[])?;
-            let policy: Value = row.get(0);
+            let (generation, policy) = crate::edge::read_policy(&mut db)?;
+            let configured: Vec<_> = policy.public_targets().collect();
+            let addresses = crate::route_evidence::active_addresses(app.config.dns.as_ref());
+            let report = crate::route_evidence::latest(&mut db).ok().flatten();
             let edge_state = edge.and_then(|server| observation(server, "edge"));
             let current = edge_state.filter(|obs| obs.state(now, "edge") == "current");
             let status = match current.and_then(|obs| obs.policy_state.as_deref()) {
@@ -149,16 +151,7 @@ fn read(app: &App, input: FlowQuery) -> anyhow::Result<Value> {
                 Some("failed") => "failed",
                 _ => "configured",
             };
-            if policy["http"]
-                .as_array()
-                .is_some_and(|routes| !routes.is_empty())
-                || policy["tcp"]
-                    .as_array()
-                    .is_some_and(|routes| !routes.is_empty())
-                || policy["load_balancers"]
-                    .as_array()
-                    .is_some_and(|routes| routes.iter().any(|route| route["public"] != false))
-            {
+            if !configured.is_empty() {
                 push(
                     "external-edge".into(),
                     ("external", None),
@@ -175,46 +168,34 @@ fn read(app: &App, input: FlowQuery) -> anyhow::Result<Value> {
                     map.entry(row.get(0)).and_modify(|host| *host = None).or_insert_with(|| Some(row.get(1)));
                     map
                 });
-            for (group, protocol) in [("http", "HTTP"), ("tcp", "TCP"), ("load_balancers", "HTTP")]
-            {
-                for route in policy[group].as_array().into_iter().flatten() {
-                    if group == "load_balancers" && route["public"] == false {
-                        continue;
-                    }
-                    let routes: Vec<_> = if group == "load_balancers" {
-                        route["targets"].as_array().into_iter().flatten().collect()
-                    } else {
-                        vec![route]
-                    };
-                    for target in routes {
-                        let Some(vm) = target["vm"].as_str() else {
-                            continue;
-                        };
-                        let host = targets.get(vm).and_then(|name| name.as_deref());
-                        let server = host.and_then(|name| {
-                            servers.iter().find(|server| server["worker_name"] == name)
-                        });
-                        let id = route["hostname"].as_str().unwrap_or_default();
-                        let key = if group == "tcp" {
-                            route["public"].to_string()
-                        } else {
-                            id.to_owned()
-                        };
-                        // Use the public listener only as opaque identity, never as a displayed address.
-                        use std::hash::{Hash, Hasher};
-                        let mut hash = std::collections::hash_map::DefaultHasher::new();
-                        (group, key, vm).hash(&mut hash);
-                        push(
-                            format!("{group}:{:016x}", hash.finish()),
-                            ("edge", edge),
-                            ("instance", server),
-                            protocol,
-                            status,
-                            current.and_then(|obs| obs.success),
-                            None,
-                        );
-                    }
-                }
+            for route in configured {
+                let host = targets
+                    .get(&route.vm.to_string())
+                    .and_then(|name| name.as_deref());
+                let server = host
+                    .and_then(|name| servers.iter().find(|server| server["worker_name"] == name));
+                let status = crate::route_evidence::state(
+                    &route,
+                    addresses.as_ref(),
+                    generation,
+                    report.as_ref(),
+                );
+                // The public listener remains opaque to viewers.
+                use std::hash::{Hash, Hasher};
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                route.hash(&mut hash);
+                push(
+                    format!("{}:{:016x}", route.kind, hash.finish()),
+                    ("edge", edge),
+                    ("instance", server),
+                    if route.kind == "tcp" { "TCP" } else { "HTTP" },
+                    status,
+                    report
+                        .as_ref()
+                        .filter(|_| matches!(status, "applied" | "failed"))
+                        .map(|r| r.observed_at),
+                    None,
+                );
             }
             if scope.unscoped() && input.server_id.is_none() && scope.role.is_none() {
                 edge_bytes = super::super::edge::observed_edge_bytes(&mut db).ok().flatten()

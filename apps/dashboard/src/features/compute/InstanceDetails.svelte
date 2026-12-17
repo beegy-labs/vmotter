@@ -3,6 +3,7 @@
   import InstanceInternet from './InstanceInternet.svelte';
   import InstanceMetrics from '../../shared/observability/InstanceMetrics.svelte';
   import { instanceState } from './instance-state.js';
+  import { routeStates } from '../../shared/observability/route-state.js';
 </script>
 
 <header class="page-title">
@@ -41,6 +42,16 @@
       {/if}
       {#if networkInstance.public_http_port && networkInstance.public_hostname && networkInstance.public_hostname !== networkInstance.public_dns_name}
         <div><dt>{t('Existing HTTPS endpoint')}</dt><dd class="mono">{networkInstance.public_hostname}</dd></div>
+      {/if}
+      {#if networkInstance.result?.id && !networkInstance.internal_only}
+        <div><dt>{t('Direct SSH forwarding')}</dt>
+          {#each networkInstance.direct_ssh ?? [] as path}
+            <dd>TCP {path.port} · {t(routeStates[path.state] ?? routeStates.unconfirmed)}</dd>
+          {:else}
+            <dd>{t(networkInstance.direct_ssh ? 'No forwarding rule' : routeStates.unconfirmed)}</dd>
+          {/each}
+          {#if networkInstance.direct_ssh?.length}<small>{t('External connection not tested')}</small>{/if}
+        </div>
       {/if}
       {#if networkInstance.result?.id}<div><dt>{t('Instance ID')}</dt><dd class="mono">{networkInstance.result.id}</dd></div>{/if}
     </dl>

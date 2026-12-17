@@ -12,6 +12,14 @@ pub(super) struct JobView {
     can_edit_dns: bool,
     private_ip: Option<std::net::Ipv4Addr>,
     managed_ssh: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_ssh: Option<Vec<DirectSshPath>>,
+}
+
+#[derive(Serialize)]
+struct DirectSshPath {
+    port: u16,
+    state: &'static str,
 }
 
 pub(super) async fn list_jobs(State(app): State<App>) -> Result<Json<Vec<JobView>>, ApiError> {
@@ -28,6 +36,7 @@ pub(super) async fn list_instances(
     State(app): State<App>,
     Query(query): Query<InstanceQuery>,
 ) -> Result<Json<Vec<JobView>>, ApiError> {
+    let dns = Arc::clone(&app.config);
     let mut views = job_views(
         app,
         if query.include_launches {
@@ -40,7 +49,46 @@ pub(super) async fn list_instances(
     views
         .0
         .retain(|view| view.job.worker_release_id.is_none() && view.job.worker_group_id.is_none());
+    if let Ok(Ok(mut paths)) =
+        task::spawn_blocking(move || direct_ssh_paths(dns.dns.as_ref())).await
+    {
+        for view in &mut views.0 {
+            view.direct_ssh = Some(
+                instance_uuid(&view.job)
+                    .and_then(|vm| paths.remove(&vm))
+                    .unwrap_or_default(),
+            );
+        }
+    }
     Ok(views)
+}
+
+fn direct_ssh_paths(
+    dns: Option<&DnsConfig>,
+) -> Result<std::collections::HashMap<Uuid, Vec<DirectSshPath>>> {
+    let mut db = crate::storage::connect()?;
+    let (generation, desired) = edge::read_policy(&mut db)?;
+    let addresses = crate::route_evidence::active_addresses(dns);
+    let report = crate::route_evidence::latest(&mut db).ok().flatten();
+    let mut paths = std::collections::HashMap::<Uuid, Vec<DirectSshPath>>::new();
+    for route in desired
+        .public_targets()
+        .filter(|route| route.kind == "tcp" && route.port == 22)
+    {
+        let listener: std::net::SocketAddrV4 = route.listener.parse()?;
+        if edge::public_address(*listener.ip()) {
+            paths.entry(route.vm).or_default().push(DirectSshPath {
+                port: listener.port(),
+                state: crate::route_evidence::state(
+                    &route,
+                    addresses.as_ref(),
+                    generation,
+                    report.as_ref(),
+                ),
+            });
+        }
+    }
+    Ok(paths)
 }
 
 pub(super) async fn network_targets(
@@ -171,6 +219,7 @@ async fn job_views(
                         .is_some_and(|result| result["ssh_host_key"].is_string());
                 JobView {
                     managed_ssh,
+                    direct_ssh: None,
                     can_edit_dns,
                     dns_alias_name,
                     dns_name,

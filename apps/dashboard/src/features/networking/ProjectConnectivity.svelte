@@ -97,6 +97,14 @@
       <dl class="detail-list vm-properties">
         <div><dt>HTTPRoute</dt><dd>{t(routeLabels[route.route_state])}</dd>{#if route.route}<small>{route.route}</small>{/if}</div>
         <div><dt>{t('Ready endpoints')}</dt><dd>{route.ready_endpoints ?? t('Unverified')}</dd></div>
+        {#if route.backend_service}
+          <div><dt>{t('Backend Service')}</dt><dd>{route.backend_service} · TCP {route.backend_port}</dd></div>
+        {:else if route.route && route.backend_supported === false}
+          <div><dt>{t('Backend Service')}</dt><dd>{t('Unsupported HTTPRoute backend')}</dd></div>
+        {/if}
+        {#if route.gateway_programmed !== undefined}
+          <div><dt>Gateway Programmed</dt><dd>{t(route.gateway_programmed ? 'Verified' : 'Not ready')}</dd></div>
+        {/if}
         <div><dt>{t('Gateway NodePort')}</dt><dd>{t(route.node_port_ready ? 'Verified' : 'Not ready')}</dd></div>
         <div><dt>{t('Eligible worker targets')}</dt><dd>{route.worker_targets}</dd></div>
         <div><dt>Edge</dt><dd>{t(route.manual_override ? 'Manual rule takes precedence' : edgeLabels[route.edge])}</dd></div>

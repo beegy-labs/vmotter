@@ -114,6 +114,40 @@ struct TcpRule {
 }
 
 impl Desired {
+    pub(crate) fn public_targets(
+        &self,
+    ) -> impl Iterator<Item = super::route_evidence::Target> + '_ {
+        use super::route_evidence::Target;
+
+        self.http
+            .iter()
+            .map(|http| Target {
+                kind: "http".into(),
+                listener: http.hostname.clone(),
+                vm: http.vm,
+                port: http.port,
+            })
+            .chain(self.tcp.iter().map(|tcp| Target {
+                kind: "tcp".into(),
+                listener: tcp.public.to_string(),
+                vm: tcp.vm,
+                port: tcp.port,
+            }))
+            .chain(
+                self.load_balancers
+                    .iter()
+                    .filter(|pool| pool.public)
+                    .flat_map(|pool| {
+                        pool.targets.iter().map(|target| Target {
+                            kind: "load_balancers".into(),
+                            listener: pool.hostname.clone(),
+                            vm: target.vm,
+                            port: target.port,
+                        })
+                    }),
+            )
+    }
+
     pub(crate) fn has_http_hostname(&self, hostname: &str) -> bool {
         self.http.iter().any(|rule| rule.hostname == hostname)
             || self
@@ -328,7 +362,11 @@ pub(crate) fn state() -> Result<Value> {
 }
 
 pub(crate) fn policy() -> Result<(i64, Desired)> {
-    let row = crate::storage::connect()?.query_one(
+    read_policy(&mut crate::storage::connect()?)
+}
+
+pub(crate) fn read_policy(db: &mut postgres::Client) -> Result<(i64, Desired)> {
+    let row = db.query_one(
         "SELECT generation, policy FROM vmotter.edge_policy WHERE id",
         &[],
     )?;
