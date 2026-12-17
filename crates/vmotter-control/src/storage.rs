@@ -36,6 +36,7 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/043_edge_route_evidence.sql"))?;
     transaction.batch_execute(include_str!("../migrations/044_managed_vm_network.sql"))?;
     transaction.batch_execute(include_str!("../migrations/045_overlay_identity.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/046_ssh_tls.sql"))?;
     transaction.commit()?;
     Ok(())
 }

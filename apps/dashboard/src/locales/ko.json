@@ -1,4 +1,8 @@
 {
+  "Public SSH over TLS": "공개 SSH over TLS",
+  "Disable public SSH": "공개 SSH 끄기",
+  "Enable public SSH": "공개 SSH 사용",
+  "Add this entry to your OpenSSH configuration.": "이 항목을 OpenSSH 설정에 추가하세요.",
   "Reserve VNI": "VNI 예약",
   "Default guest network": "기본 게스트 네트워크",
   "Backend Service": "백엔드 서비스",

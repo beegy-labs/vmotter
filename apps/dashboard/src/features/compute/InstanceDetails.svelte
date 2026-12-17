@@ -4,6 +4,24 @@
   import InstanceMetrics from '../../shared/observability/InstanceMetrics.svelte';
   import { instanceState } from './instance-state.js';
   import { routeStates } from '../../shared/observability/route-state.js';
+  let changingSsh = $state(false);
+  let sshError = $state('');
+
+  async function changeSshTls() {
+    changingSsh = true;
+    sshError = '';
+    try {
+      await api(`/api/instances/${encodeURIComponent(networkInstance.id)}/ssh-over-tls`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !networkInstance.ssh_tls_enabled })
+      });
+      await refresh();
+    } catch (failure) {
+      sshError = failure.message;
+    } finally {
+      changingSsh = false;
+    }
+  }
 </script>
 
 <header class="page-title">
@@ -55,6 +73,22 @@
       {/if}
       {#if networkInstance.result?.id}<div><dt>{t('Instance ID')}</dt><dd class="mono">{networkInstance.result.id}</dd></div>{/if}
     </dl>
+    {#if networkInstance.ssh_tls_port || networkInstance.ssh_tls_enabled}
+      <div class="panel-body">
+        <div class="inline-form">
+          <strong>{t('Public SSH over TLS')}</strong>
+          <button class="secondary" type="button" disabled={changingSsh || busy} onclick={changeSshTls}>
+            {t(networkInstance.ssh_tls_enabled ? 'Disable public SSH' : 'Enable public SSH')}
+          </button>
+        </div>
+        {#if sshError}<p class="error" role="alert">{t(sshError)}</p>{/if}
+        {#if networkInstance.ssh_tls_enabled && networkInstance.ssh_tls_port && networkInstance.public_hostname}
+          <p class="muted">{t('Add this entry to your OpenSSH configuration.')}</p>
+          <pre class="ssh-command">{`Host ${networkInstance.public_hostname}\n  User ubuntu\n  ProxyCommand openssl s_client -quiet -verify_return_error -verify_hostname %h -servername %h -connect %h:${networkInstance.ssh_tls_port}`}</pre>
+          <code>ssh ubuntu@{networkInstance.public_hostname}</code>
+        {/if}
+      </div>
+    {/if}
     {#if networkInstance.result?.id && !networkInstance.deletion_state}
       {#key networkInstanceId}
         <InstanceInternet instance={networkInstance} {api} {t} />
@@ -63,3 +97,12 @@
     {/if}
   </section>
 {/if}
+
+<style>
+  .ssh-command {
+    padding: 0.75rem;
+    max-width: 100%;
+    overflow-x: auto;
+    white-space: pre;
+  }
+</style>

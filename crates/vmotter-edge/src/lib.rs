@@ -31,6 +31,16 @@ pub struct Policy {
     pub target_subnets: BTreeMap<SocketAddrV4, Uuid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub managed_dhcp: BTreeMap<Uuid, DhcpSubnet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_tls: Vec<SshTlsRoute>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshTlsRoute {
+    pub hostname: String,
+    pub target: SocketAddrV4,
+    pub validity: RouteValidity,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -115,6 +125,7 @@ pub struct Config {
     public_addresses: BTreeSet<Ipv4Addr>,
     kubernetes: Option<KubernetesProxy>,
     ssh_ports: Option<[u16; 2]>,
+    ssh_tls: Option<SshTlsListener>,
     hostname_suffix: String,
     nginx_config: PathBuf,
 }
@@ -153,6 +164,14 @@ impl ManagedSubnet {
 struct KubernetesProxy {
     listen: SocketAddrV4,
     upstream: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshTlsListener {
+    listen: SocketAddrV4,
+    certificate: PathBuf,
+    key: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -240,6 +259,31 @@ impl Config {
             ensure!(
                 proxy.listen.port() > 1023 && valid_hostname(&proxy.upstream),
                 "invalid Kubernetes proxy"
+            );
+        }
+        if let Some(ssh) = &self.ssh_tls {
+            ensure!(
+                ssh.listen.port() > 1023
+                    && ssh.listen.port() != self.listen.port()
+                    && self
+                        .kubernetes
+                        .as_ref()
+                        .is_none_or(|proxy| proxy.listen.port() != ssh.listen.port())
+                    && self
+                        .private_listener
+                        .as_ref()
+                        .is_none_or(|private| private.listen.port() != ssh.listen.port())
+                    && [ssh.certificate.as_path(), ssh.key.as_path()]
+                        .into_iter()
+                        .all(|path| {
+                            path.is_absolute()
+                                && path.to_str().is_some_and(|value| {
+                                    value
+                                        .bytes()
+                                        .all(|b| b.is_ascii_alphanumeric() || b"_-/.".contains(&b))
+                                })
+                        }),
+                "SSH over TLS requires a dedicated port and trusted certificate files"
             );
         }
         if let Some(listener) = &self.private_listener {
@@ -489,6 +533,12 @@ fn controller_request(
     if config.managed_dnsmasq {
         input.push_str("header = \"X-VMOtter-Managed-DHCP: 1\"\n");
     }
+    if let Some(ssh) = &config.ssh_tls {
+        input.push_str(&format!(
+            "header = \"X-VMOtter-SSH-TLS-Port: {}\"\n",
+            ssh.listen.port()
+        ));
+    }
     if let Some(status) = status {
         input.push_str("header = \"Content-Type: application/json\"\n");
         let json = serde_json::to_string(status)?;
@@ -534,7 +584,7 @@ pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
         generation: snapshot.generation,
         applied: outcome.is_ok(),
         http_routes: policy.http.len() + policy.load_balancers.len(),
-        tcp_routes: policy.tcp.len(),
+        tcp_routes: policy.tcp.len() + policy.ssh_tls.len(),
         edge_bytes,
         traffic_window: if outcome.is_ok()
             && policy
@@ -581,6 +631,7 @@ mod tests {
             private_listener: None,
             kubernetes: None,
             ssh_ports: None,
+            ssh_tls: None,
             guest_subnet: "10.72.0.0".parse().unwrap(),
             guest_prefix: 24,
             managed_subnets: BTreeMap::new(),
@@ -591,6 +642,43 @@ mod tests {
             hostname_suffix: "example.net".into(),
             nginx_config: "/etc/vmotter/nginx.conf".into(),
         }
+    }
+
+    #[test]
+    fn ssh_tls_requires_an_exact_live_sni_route_and_keeps_kubernetes_listener() {
+        let mut config = config();
+        config.kubernetes = Some(KubernetesProxy {
+            listen: "127.0.0.1:6443".parse().unwrap(),
+            upstream: "api.cluster.example.net".into(),
+        });
+        let mut policy = Policy {
+            ssh_tls: vec![SshTlsRoute {
+                hostname: "a.seoul.public.example.net".into(),
+                target: "10.72.0.14:22".parse().unwrap(),
+                validity: RouteValidity {
+                    from: 100,
+                    until: 103,
+                },
+            }],
+            ..Policy::default()
+        };
+        assert!(policy.validate(&config).is_err());
+        config.ssh_tls = Some(SshTlsListener {
+            listen: "192.0.2.21:2443".parse().unwrap(),
+            certificate: "/etc/vmotter/ssh/fullchain.pem".into(),
+            key: "/etc/vmotter/ssh/privkey.pem".into(),
+        });
+        config.validate().unwrap();
+        policy.validate(&config).unwrap();
+        let nginx = policy.nginx(&config);
+        assert!(nginx.contains("default \"\";"));
+        assert!(nginx.contains(
+            "~^a[.]seoul[.]public[.]example[.]net:(100|101|102)[.][0-9][0-9][0-9]$ 10.72.0.14:22;"
+        ));
+        assert!(nginx.contains("proxy_pass api.cluster.example.net:6443;"));
+        assert_eq!(nginx.matches("stream {").count(), 1);
+        policy.ssh_tls[0].target = "10.72.0.14:2222".parse().unwrap();
+        assert!(policy.validate(&config).is_err());
     }
 
     #[test]

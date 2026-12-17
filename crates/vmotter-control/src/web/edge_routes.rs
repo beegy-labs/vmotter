@@ -188,6 +188,10 @@ pub(super) async fn edge_policy(
     let supports_managed_dhcp = headers
         .get("x-vmotter-managed-dhcp")
         .is_some_and(|value| value == "1");
+    let ssh_tls_port = headers
+        .get("x-vmotter-ssh-tls-port")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u16>().ok());
     let observed_at = crate::clock::epoch_seconds().map_err(internal)?;
     let config = Arc::clone(&app.config);
     let (generation, desired, identities, leases) = task::spawn_blocking(move || -> Result<_> {
@@ -267,6 +271,17 @@ pub(super) async fn edge_policy(
                 }
             }
             Err(error) => eprintln!("VMOtter project Gateway: {error:#}"),
+        }
+    }
+    if ssh_tls_port.is_some() && ssh_tls_port == app.config.ssh_tls_port {
+        let limit = vmotter_edge::MAX_ROUTES
+            .saturating_sub(policy.http.len() + policy.tcp.len() + policy.load_balancers.len());
+        match task::spawn_blocking(move || super::public_ssh::routes(&leases, observed_at)).await {
+            Ok(Ok(mut routes)) => {
+                routes.truncate(limit);
+                policy.ssh_tls = routes;
+            }
+            failure => eprintln!("VMOtter SSH TLS routes are unavailable: {failure:?}"),
         }
     }
     let policy = vmotter_edge::Snapshot {

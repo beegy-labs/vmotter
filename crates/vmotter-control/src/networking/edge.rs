@@ -224,6 +224,7 @@ impl Desired {
         Policy {
             target_subnets: BTreeMap::new(),
             managed_dhcp: BTreeMap::new(),
+            ssh_tls: Vec::new(),
             http: self
                 .http
                 .iter()

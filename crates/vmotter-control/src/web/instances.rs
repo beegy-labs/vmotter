@@ -14,6 +14,8 @@ pub(super) struct JobView {
     managed_ssh: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     direct_ssh: Option<Vec<DirectSshPath>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssh_tls_port: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -237,6 +239,17 @@ async fn job_views(
                 JobView {
                     managed_ssh,
                     direct_ssh: None,
+                    ssh_tls_port: app.config.ssh_tls_port.filter(|_| {
+                        job.worker_group_id.is_none()
+                            && job.worker_release_id.is_none()
+                            && job.monitoring_slot.is_none()
+                            && job.network_port_id.is_none()
+                            && !job.internal_only
+                            && job.public_hostname.is_some()
+                            && job.dns_region.is_some()
+                            && job.status == "succeeded"
+                            && job.deletion_state.is_none()
+                    }),
                     can_edit_dns,
                     dns_alias_name,
                     dns_name,

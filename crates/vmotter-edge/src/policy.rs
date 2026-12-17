@@ -22,7 +22,8 @@ impl Policy {
     pub(super) fn validate(&self, config: &Config) -> Result<()> {
         super::gateway::validate(config, self)?;
         ensure!(
-            self.http.len() + self.tcp.len() + self.load_balancers.len() <= MAX_ROUTES,
+            self.http.len() + self.tcp.len() + self.load_balancers.len() + self.ssh_tls.len()
+                <= MAX_ROUTES,
             "too many edge routes"
         );
         let sockets: BTreeSet<_> = self
@@ -30,6 +31,7 @@ impl Policy {
             .iter()
             .map(|route| route.target)
             .chain(self.tcp.iter().map(|route| route.target))
+            .chain(self.ssh_tls.iter().map(|route| route.target))
             .chain(
                 self.load_balancers
                     .iter()
@@ -98,6 +100,19 @@ impl Policy {
                     && self.allows_target(config, tcp.target),
                 "invalid or duplicate TCP route for {}",
                 tcp.public
+            );
+        }
+        let mut ssh_hosts = BTreeSet::new();
+        for route in &self.ssh_tls {
+            ensure!(
+                config.ssh_tls.is_some()
+                    && config.allows_hostname(&route.hostname)
+                    && route.hostname == route.hostname.to_ascii_lowercase()
+                    && route.validity.valid()
+                    && route.target.port() == 22
+                    && self.allows_target(config, route.target)
+                    && ssh_hosts.insert(&route.hostname),
+                "invalid SSH over TLS forwarding route"
             );
         }
         Ok(())
@@ -202,15 +217,37 @@ impl Policy {
             }
         }
         result.push_str("}\n");
-        if let Some(proxy) = &config.kubernetes {
+        if config.kubernetes.is_some() || config.ssh_tls.is_some() {
             result.insert_str(
                 0,
                 "load_module /usr/lib/nginx/modules/ngx_stream_module.so;\n",
             );
-            result.push_str(&format!(
-                "stream {{ server {{ listen {}; proxy_connect_timeout 6s; proxy_timeout 1h; proxy_pass {}:6443; }} }}\n",
-                proxy.listen, proxy.upstream
-            ));
+            result.push_str("stream {\n");
+            if let Some(proxy) = &config.kubernetes {
+                result.push_str(&format!(
+                    "  server {{ listen {}; proxy_connect_timeout 6s; proxy_timeout 1h; proxy_pass {}:6443; }}\n",
+                    proxy.listen, proxy.upstream
+                ));
+            }
+            if let Some(ssh) = &config.ssh_tls {
+                result.push_str(
+                    "  map \"$ssl_server_name:$msec\" $vmotter_ssh_target { default \"\";\n",
+                );
+                for route in &self.ssh_tls {
+                    let host = route.hostname.replace('.', "[.]");
+                    let seconds = (route.validity.from..route.validity.until)
+                        .map(|second| second.to_string())
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    result.push_str(&format!(
+                        "    ~^{host}:({seconds})[.][0-9][0-9][0-9]$ {};\n",
+                        route.target
+                    ));
+                }
+                result.push_str(&format!("  }}\n  server {{ listen {} ssl; ssl_certificate {}; ssl_certificate_key {}; ssl_protocols TLSv1.2 TLSv1.3; proxy_connect_timeout 6s; proxy_timeout 1h; proxy_pass $vmotter_ssh_target; }}\n",
+                    ssh.listen, ssh.certificate.display(), ssh.key.display()));
+            }
+            result.push_str("}\n");
         }
         result
     }

@@ -239,3 +239,39 @@ listener to the agent's private endpoint.
 Deleting a VM removes it from the load balancer. If none of its targets has
 a private DHCP address, the load balancer returns HTTP 503. The edge ingress
 still runs at a single point in the deployment.
+
+## Domain-based SSH on a shared Edge address
+
+For guests that share a single public IPv4 address, an optional TLS listener
+routes SSH using the client's TLS server name. Configure a dedicated port,
+such as TCP 2443, on the Edge. Its certificate must cover the VM hostnames,
+including the full wildcard level used for a region, and be trusted by the
+client. Use DNS-only records for the listener. Configure the same port as
+`ssh_tls_port` on the Controller.
+
+```json
+{
+  "ssh_tls": {
+    "listen": "0.0.0.0:2443",
+    "certificate": "/etc/vmotter/ssh/fullchain.pem",
+    "key": "/etc/vmotter/ssh/privkey.pem"
+  }
+}
+```
+
+In Console, enable public SSH for the individual VM and use the shown
+OpenSSH configuration. The Edge terminates TLS and forwards the SSH stream.
+OpenSSH still verifies the guest's SSH host key and the guest authenticates
+the user. This example uses a recent OpenSSL client.
+
+```sshconfig
+Host a1b2c3d4e5f6g7h8.seoul.public.example.com
+  User ubuntu
+  ProxyCommand openssl s_client -quiet -verify_return_error -verify_hostname %h -servername %h -connect %h:2443
+```
+
+After that one-time setup, connect with
+`ssh ubuntu@a1b2c3d4e5f6g7h8.seoul.public.example.com`. The Edge accepts only
+an enabled exact hostname with a current guest lease. Disabling the route
+blocks new connections after reconciliation or expiry. Open SSH sessions
+can continue until closed or idle timeout.

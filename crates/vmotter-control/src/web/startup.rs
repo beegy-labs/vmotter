@@ -86,6 +86,7 @@ pub(super) fn load_startup(config: &FilePath, dashboard: &FilePath) -> Result<St
         dns.validate()?;
     }
     managed_network::validate(&config)?;
+    ensure!(config.ssh_tls_port.is_none_or(|port| port > 1023), "choose a dedicated public SSH TLS port above 1023");
     if let Some(network) = &config.guest_network {
         network.validate()?;
     }

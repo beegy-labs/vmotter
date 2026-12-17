@@ -55,6 +55,7 @@ mod guest_network;
 mod instance_history;
 mod internal_network;
 mod managed_network;
+mod public_ssh;
 mod load_balancer_history;
 mod log_storage;
 mod monitoring;
@@ -167,6 +168,7 @@ struct Config {
     admin_clusters: BTreeMap<String, worker_cluster::Cluster>,
     kubernetes_edge: Option<String>,
     ssh_ingress: Option<std::net::Ipv4Addr>,
+    ssh_tls_port: Option<u16>,
     #[serde(default)]
     ssh_ports: Vec<u16>,
     #[serde(default)]
@@ -526,6 +528,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/kubernetes/project/internet", get(project_internet::status).put(project_internet::change))
                 .route("/instances/{id}/ssh/authentication", axum::routing::put(set_guest_authentication))
                 .route("/instances/{id}/ssh/one-time-password", post(issue_guest_password))
+                .route("/instances/{id}/ssh-over-tls", axum::routing::put(public_ssh::change))
                 .route("/worker-groups", get(list_groups))
                 .route("/worker-group", get(get_worker_group).put(set_worker_group))
                 .route("/worker-group/upgrade-plan", get(worker_upgrade_plan))

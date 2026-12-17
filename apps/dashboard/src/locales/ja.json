@@ -1,4 +1,8 @@
 {
+  "Public SSH over TLS": "公開 SSH over TLS",
+  "Disable public SSH": "公開 SSH を無効にする",
+  "Enable public SSH": "公開 SSH を有効にする",
+  "Add this entry to your OpenSSH configuration.": "この項目を OpenSSH の設定に追加してください。",
   "Reserve VNI": "VNI を予約",
   "Default guest network": "既定のゲストネットワーク",
   "Backend Service": "バックエンド Service",

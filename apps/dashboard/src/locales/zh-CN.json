@@ -1,4 +1,8 @@
 {
+  "Public SSH over TLS": "公开 SSH over TLS",
+  "Disable public SSH": "关闭公开 SSH",
+  "Enable public SSH": "启用公开 SSH",
+  "Add this entry to your OpenSSH configuration.": "将此条目添加到 OpenSSH 配置。",
   "Reserve VNI": "预留 VNI",
   "Default guest network": "默认虚拟机网络",
   "Backend Service": "后端 Service",
