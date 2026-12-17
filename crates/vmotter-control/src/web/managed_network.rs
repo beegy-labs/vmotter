@@ -601,6 +601,7 @@ mod tests {
                     private_hostname: None,
                 }],
                 draining_ports,
+                false,
             )
         };
         let report_gateway = |generation, gateway_offer, applied, drained_gateway_ports: &[Uuid]| -> Result<bool> {

@@ -154,12 +154,15 @@ pub(super) async fn list_vpcs(
         return Ok(Json(serde_json::json!({"vpcs":[]})));
     };
     let vpcs = vks_project_policy::eligible_vpcs(&app.config, Some(project), None).await?;
-    let ready = if vpcs.iter().any(|vpc| super::project_gateway::vpc_hostname(&app.config, vpc.id).is_some()) {
-        task::spawn_blocking(|| -> Result<_> {
+    let (ready, published) = if vpcs.iter().any(|vpc| super::project_gateway::vpc_hostname(&app.config, vpc.id).is_some()) {
+        let integration = app.cloudflare.clone().filter(|_| app.gateway_dns().is_some());
+        task::spawn_blocking(move || -> Result<_> {
             let (generation, _) = edge::policy()?;
             let confirmation = crate::gateway_publication::current(&mut crate::storage::connect()?, generation)?;
             let now = crate::clock::epoch_seconds()?;
-            Ok(confirmation.map(|snapshot| snapshot.ready_hosts(now)).unwrap_or_default())
+            let ready = confirmation.map(|snapshot| snapshot.ready_hosts(now)).unwrap_or_default();
+            let published = integration.map(|cloudflare| cloudflare.status().map(|status| status.linked)).transpose()?;
+            Ok((ready, published))
         }).await.map_err(internal)?.map_err(internal)?
     } else {
         Default::default()
@@ -168,6 +171,7 @@ pub(super) async fn list_vpcs(
             let gateway = super::project_gateway::vpc_hostname(&app.config, vpc.id).map(|hostname| serde_json::json!({
                 "url":format!("https://{hostname}"),
                 "edge_ready":ready.contains(hostname),
+                "dns_published":published.as_ref().map(|names| names.contains(hostname)),
                 "name":super::project_gateway::vpc_gateway_name(vpc.id),
                 "namespace":super::project_gateway::GATEWAY_NAMESPACE,
                 "listener":super::project_gateway::LISTENER,

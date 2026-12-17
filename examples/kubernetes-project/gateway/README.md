@@ -4,10 +4,16 @@ The platform operator creates one shared Gateway. The project deployer creates H
 
 The original pilot used Kubernetes 1.34, [Gateway API 1.4.1 standard CRDs](https://github.com/kubernetes-sigs/gateway-api/releases/tag/v1.4.1), and Cilium 1.19.4 with kube-proxy replacement, L7 proxy, and Gateway API enabled. Verify that `ciliumgatewayclassconfigs.cilium.io` is registered. If the cluster does not include it, use the [CRD shipped with Cilium 1.19.4](https://github.com/cilium/cilium/blob/v1.19.4/pkg/k8s/apis/cilium.io/client/crds/v2alpha1/ciliumgatewayclassconfigs.yaml). Use the cluster's established provisioning workflow for an existing installation.
 
-Kubernetes 1.34 has reached end of life. For a new installation, run the pilot
-on a supported Kubernetes release using versions of Cilium and Gateway API
-verified against that release. Test Gateway admission, the assigned NodePort
-and the response through Edge before publishing a hostname.
+The current VMOtter pilot has been exercised with Kubernetes 1.38.0,
+Cilium 1.19.4 and Gateway API 1.4.1 in a disposable libvirt installation.
+Kubernetes 1.34 has reached end of life. Check both the
+[Kubernetes release lifecycle](https://kubernetes.io/releases/) and
+[Cilium's Kubernetes compatibility matrix](https://docs.cilium.io/en/stable/network/kubernetes/compatibility/)
+before choosing versions for a deployment. Kubernetes 1.38 is outside the
+published Cilium matrix checked for this pilot. The lab verifies VMOtter's
+paths for this combination. Verify Gateway admission, the assigned NodePort,
+internal Pod traffic and a response through Edge before publishing a
+hostname in a new installation.
 
 In an isolated cluster, apply the project access manifest, platform gateway, and route permissions.
 
@@ -73,6 +79,28 @@ Published records are proxied CNAMEs to the configured tunnel. Client TLS uses t
 
 See [Cloudflare Tunnel DNS](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/dns/) and the [Universal SSL coverage rules](https://developers.cloudflare.com/ssl/edge-certificates/universal-ssl/limitations/).
 
+## Publish approved routes directly through Edge
+
+With Edge terminating public HTTPS, set `project_gateway.public_dns_region`
+to the DNS region configured in **Admin → Domains**. Choose one publication
+mode per installation and omit `tunnel_id` for direct HTTPS. For example,
+use `"public_dns_region": "seoul"` and set the Seoul public IPv4 address in
+Admin. The Controller uses that address for the Gateway's exact DNS-only A
+records. The rest of the region's wildcard DNS stays shared with other
+VMOtter services.
+
+Edge must accept traffic from public TCP 443 and have a publicly trusted
+certificate covering every published Gateway hostname. For
+`app.seoul.public.example.net`, use that exact DNS name or a certificate
+covering `*.seoul.public.example.net`. For each successful HTTPS policy
+application, Edge confirms the Gateway routes to Controller. Controller
+waits for that confirmation before syncing DNS. Removing the region's public
+IPv4 address withdraws VMOtter-owned direct Gateway records when Edge has
+confirmed its policy. Existing records owned by other users or tools are
+preserved.
+
+[Cloudflare proxy status and certificate coverage](https://developers.cloudflare.com/dns/manage-dns-records/how-to/create-subdomain/)
+
 ## Diagnose a hostname
 
 Open **Connectivity** in Console or Admin and select a hostname. The page shows Route acceptance, the number of ready backend addresses reported by EndpointSlices, the availability of a Gateway-owned NodePort, and eligible worker targets. It compares the current target sockets with the most recent matching Edge acknowledgment. A missing EndpointSlice observation is shown as unknown. The page timestamps the observation and retains the last result if a refresh fails.
@@ -88,6 +116,18 @@ overlay using the measured profile. Record the smallest effective MTU on the
 actual Cilium transport path. VMOtter passes the observed VXLAN MTU into
 the guest's data NIC configuration. Apply the Cilium MTU appropriate for the
 interface used by its tunnel and verify it from inside a Pod.
+
+Apply the IPv4 VXLAN overhead for each encapsulation traversed by the same
+packet. An inner Cilium tunnel over a 1450-byte VMOtter VXLAN path has a
+1400-byte budget. With the Cilium tunnel on a separate 1500-byte management
+path, the same Cilium encapsulation has a 1450-byte budget. In the verified
+libvirt pilot the latter topology yielded a 1450-byte Cilium endpoint MTU.
+Check the route to each Kubernetes Node InternalIP inside the guest and
+compare its effective MTU with the endpoint MTU from a Pod. Use two Pods on
+different nodes and a non-fragmenting probe in a test environment when
+qualifying a new encapsulation or underlay. If either path MTU changes,
+recheck both Pod traffic and the Edge-to-Gateway path.
+
 
 Configure the Worker setting `management_network` with an isolated libvirt
 network reachable by Controller SSH and the VKS control plane. The management

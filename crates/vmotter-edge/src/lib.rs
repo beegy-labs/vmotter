@@ -572,6 +572,9 @@ fn controller_request(
     input.push_str("header = \"X-VMOtter-Gateway-Validity: 1\"\n");
     input.push_str("header = \"X-VMOtter-Gateway-Drain: 1\"\n");
     input.push_str("header = \"X-VMOtter-Route-Evidence: 1\"\n");
+    if config.https.is_some() {
+        input.push_str("header = \"X-VMOtter-Direct-HTTPS: 1\"\n");
+    }
     if !config.managed_subnets.is_empty() {
         input.push_str("header = \"X-VMOtter-Managed-Subnets: 1\"\n");
     }

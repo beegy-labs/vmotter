@@ -37,12 +37,23 @@ pub(super) struct Settings {
     reader_kubeconfig: PathBuf,
     pub(super) hostnames: BTreeSet<String>,
     pub(super) tunnel_id: Option<Uuid>,
+    public_dns_region: Option<String>,
     #[serde(default)]
     pub(super) vpcs: BTreeMap<Uuid, String>,
 }
 
 impl Settings {
+    pub(super) fn dns_publication(&self) -> Option<crate::cloudflare::GatewayDns<'_>> {
+        self.public_dns_region.as_deref().map(crate::cloudflare::GatewayDns::Region)
+            .or_else(|| self.tunnel_id.map(crate::cloudflare::GatewayDns::Tunnel))
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.public_dns_region.as_deref().is_none_or(crate::dns::valid_region)
+                && !(self.tunnel_id.is_some() && self.public_dns_region.is_some()),
+            "configure either a Gateway tunnel or a valid public DNS region"
+        );
         ensure!(
             !self.tunnel_id.is_some_and(|id| id.is_nil()),
             "use a real Gateway tunnel ID"
@@ -923,7 +934,7 @@ pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectiv
                 ),
                 dns: linked
                     .as_ref()
-                    .filter(|_| config.tunnel_id.is_some())
+                    .filter(|_| config.dns_publication().is_some())
                     .map(|names| names.contains(hostname)),
             }
         })

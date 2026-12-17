@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::Write,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     process::{Command, Stdio},
 };
 use uuid::Uuid;
@@ -84,6 +84,18 @@ struct Record {
     content: String,
     proxied: Option<bool>,
     comment: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GatewayDns<'a> {
+    Tunnel(Uuid),
+    Region(&'a str),
+}
+
+#[derive(Clone, Copy)]
+enum GatewayTarget {
+    Tunnel(Uuid),
+    Direct(Ipv4Addr),
 }
 
 struct DesiredRecord {
@@ -225,7 +237,7 @@ impl Integration {
     pub(crate) fn sync(
         &self,
         dns_config: Option<&dns::DnsConfig>,
-        gateway: Option<Uuid>,
+        gateway: Option<GatewayDns<'_>>,
         periodic: bool,
     ) -> Result<()> {
         let Some(mut db) = lock_sync()? else {
@@ -258,7 +270,7 @@ impl Integration {
         &self,
         db: &mut postgres::Client,
         dns_config: Option<&dns::DnsConfig>,
-        gateway: Option<Uuid>,
+        gateway: Option<GatewayDns<'_>>,
     ) -> Result<SyncStatus> {
         let Some(profile) = profile(db)? else {
             return Ok(SyncStatus::default());
@@ -266,10 +278,11 @@ impl Integration {
         let token = self.decrypt(&profile)?;
         let routes = edge::public_ssh_routes()?;
         let mut wanted = BTreeMap::new();
-        for (region, address) in crate::networking::settings::regional_ingress()? {
+        let regional_addresses = crate::networking::settings::regional_ingress()?;
+        for (region, address) in &regional_addresses {
             let kind = if address.is_ipv4() { "A" } else { "AAAA" };
             wanted.insert(
-                dns::public_name("*", Some(&region), &profile.zone.name),
+                dns::public_name("*", Some(region), &profile.zone.name),
                 DesiredRecord {
                     kind,
                     content: address.to_string(),
@@ -323,45 +336,8 @@ impl Integration {
                 }
             }
         }
-        if let Some(tunnel_id) = gateway {
-            let (generation, _) = edge::policy()?;
-            if let Some(hosts) = gateway_publication::confirmed(db, generation)? {
-                let resource_marker = gateway_marker(profile.owner);
-                let (desired, rejected) = gateway_dns_records(&profile.zone.name, tunnel_id, hosts);
-                if rejected {
-                    active.problem = Some(
-                        "Gateway hostnames need first-level names in the selected TLS zone.".into(),
-                    );
-                }
-                for record in records_with_marker(&token, &profile.zone, &resource_marker)? {
-                    if !desired.contains_key(&record.name) {
-                        delete(&token, &profile.zone, &record)?;
-                    }
-                }
-                for (name, wanted) in desired {
-                    match ensure_record_with_marker(
-                        &token,
-                        &profile,
-                        &name,
-                        &wanted,
-                        &resource_marker,
-                    ) {
-                        Ok(true) => {
-                            active.linked.insert(name);
-                        }
-                        Ok(false) => active.problem = Some("A DNS name is already in use.".into()),
-                        Err(error) => {
-                            eprintln!(
-                                "VMOtter could not sync Gateway DNS record {name}: {error:#}"
-                            );
-                            active.problem = Some("Cloudflare Gateway DNS sync failed.".into());
-                        }
-                    }
-                }
-            } else {
-                active.problem =
-                    Some("Waiting for a current Gateway policy confirmation from Edge.".into());
-            }
+        if let Some(gateway) = gateway {
+            sync_gateway_dns(db, &token, &profile, gateway, &regional_addresses, &mut active)?;
         }
         Ok(active)
     }
@@ -422,9 +398,71 @@ fn gateway_marker(owner: Uuid) -> String {
     format!("VMOtter managed Gateway DNS {owner}")
 }
 
+fn sync_gateway_dns(
+    db: &mut postgres::Client,
+    token: &str,
+    profile: &Profile,
+    gateway: GatewayDns<'_>,
+    regional_addresses: &BTreeMap<String, IpAddr>,
+    active: &mut SyncStatus,
+) -> Result<()> {
+    let (generation, _) = edge::policy()?;
+    let direct = matches!(gateway, GatewayDns::Region(_));
+    let Some(hosts) = gateway_publication::confirmed(db, generation, direct)? else {
+        active.problem = Some(if direct {
+            "Waiting for Edge to confirm direct Gateway HTTPS."
+        } else {
+            "Waiting for a current Gateway policy confirmation from Edge."
+        }.into());
+        return Ok(());
+    };
+    let marker = gateway_marker(profile.owner);
+    let target = match gateway {
+        GatewayDns::Tunnel(tunnel) => Some(GatewayTarget::Tunnel(tunnel)),
+        GatewayDns::Region(region) => regional_addresses.get(region).and_then(|address| {
+            match address {
+                IpAddr::V4(address) if edge::public_address(*address) => Some(GatewayTarget::Direct(*address)),
+                _ => None,
+            }
+        }),
+    };
+    let records = records_with_marker(token, &profile.zone, &marker)?;
+    let Some(target) = target else {
+        active.problem = Some("Configure a public IPv4 address for the Gateway DNS region.".into());
+        for record in records.iter().filter(|record| record.kind == "A") {
+            delete(token, &profile.zone, record)?;
+        }
+        return Ok(());
+    };
+    let (desired, rejected) = gateway_dns_records(&profile.zone.name, target, hosts);
+    if rejected {
+        active.problem = Some(if direct {
+            "Gateway hostnames must belong to the selected DNS zone."
+        } else {
+            "Gateway hostnames need first-level names in the selected TLS zone."
+        }.into());
+    }
+    for record in &records {
+        if !desired.contains_key(&record.name) {
+            delete(token, &profile.zone, record)?;
+        }
+    }
+    for (name, wanted) in desired {
+        match ensure_record_with_marker(token, profile, &name, &wanted, &marker) {
+            Ok(true) => { active.linked.insert(name); }
+            Ok(false) => active.problem = Some("A DNS name is already in use.".into()),
+            Err(error) => {
+                eprintln!("VMOtter could not sync Gateway DNS record {name}: {error:#}");
+                active.problem = Some("Cloudflare Gateway DNS sync failed.".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn gateway_dns_records(
     zone: &str,
-    tunnel_id: Uuid,
+    target: GatewayTarget,
     hosts: BTreeSet<String>,
 ) -> (BTreeMap<String, DesiredRecord>, bool) {
     let suffix = format!(".{zone}");
@@ -432,21 +470,26 @@ fn gateway_dns_records(
     let records = hosts
         .into_iter()
         .filter_map(|host| {
-            if !host
-                .strip_suffix(&suffix)
-                .is_some_and(|label| !label.contains('.') && vmotter_edge::valid_hostname(label))
-            {
+            if !host.strip_suffix(&suffix).is_some_and(|label| {
+                vmotter_edge::valid_hostname(label)
+                    && (matches!(target, GatewayTarget::Direct(_)) || !label.contains('.'))
+            }) {
                 rejected = true;
                 return None;
             }
-            Some((
-                host,
-                DesiredRecord {
+            let desired = match target {
+                GatewayTarget::Tunnel(tunnel) => DesiredRecord {
                     kind: "CNAME",
-                    content: format!("{tunnel_id}.cfargotunnel.com"),
+                    content: format!("{tunnel}.cfargotunnel.com"),
                     proxied: true,
                 },
-            ))
+                GatewayTarget::Direct(address) => DesiredRecord {
+                    kind: "A",
+                    content: address.to_string(),
+                    proxied: false,
+                },
+            };
+            Some((host, desired))
         })
         .collect();
     (records, rejected)
@@ -501,7 +544,7 @@ fn ensure_record_with_marker(
     let at_name = records(token, &profile.zone, &[("name.exact", name)])?;
     let mut ours = None;
     for record in &at_name {
-        if record.kind == desired.kind
+        if matches!(record.kind.as_str(), "A" | "AAAA" | "CNAME")
             && record.comment.as_deref() == Some(marker)
             && ours.is_none()
         {
@@ -511,7 +554,9 @@ fn ensure_record_with_marker(
         }
     }
     if ours.is_some_and(|record| {
-        record.content == desired.content && record.proxied == Some(desired.proxied)
+        record.kind == desired.kind
+            && record.content == desired.content
+            && record.proxied == Some(desired.proxied)
     }) {
         return Ok(true);
     }
@@ -656,7 +701,7 @@ mod gateway_tests {
         .map(str::to_owned)
         .into_iter()
         .collect();
-        let (records, rejected) = gateway_dns_records("example.net", id, hosts);
+        let (records, rejected) = gateway_dns_records("example.net", GatewayTarget::Tunnel(id), hosts);
         assert!(rejected);
         assert_eq!(records.len(), 1);
         let record = &records["web.example.net"];
@@ -665,4 +710,19 @@ mod gateway_tests {
         assert!(record.proxied);
         assert_ne!(marker(id), gateway_marker(id));
     }
+
+    #[test]
+    fn direct_https_publishes_exact_nested_dns_only_a_records() {
+        let address = "203.0.113.4".parse().unwrap();
+        let hosts = ["web.seoul.public.example.net", "*.example.net", "example.net", "example.net.other"]
+            .map(str::to_owned).into_iter().collect();
+        let (records, rejected) = gateway_dns_records("example.net", GatewayTarget::Direct(address), hosts);
+        assert!(rejected);
+        assert_eq!(records.len(), 1);
+        let record = &records["web.seoul.public.example.net"];
+        assert_eq!(record.kind, "A");
+        assert_eq!(record.content, "203.0.113.4");
+        assert!(!record.proxied);
+    }
+
 }

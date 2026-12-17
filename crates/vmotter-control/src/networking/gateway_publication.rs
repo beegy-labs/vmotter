@@ -16,6 +16,8 @@ pub(crate) struct Confirmation {
 
 #[derive(Deserialize, Serialize)]
 struct AppliedRoute {
+    #[serde(default)]
+    direct_https: bool,
     until: u64,
     targets: Vec<SocketAddrV4>,
 }
@@ -53,6 +55,7 @@ pub(crate) fn offer(
     observed_at: u64,
     routes: &[HttpLoadBalancer],
     draining_ports: &[Uuid],
+    direct_https: bool,
 ) -> Result<Uuid> {
     let token = Uuid::new_v4();
     let complete_until = observed_at.saturating_add(REPORT_WINDOW_SECONDS);
@@ -68,6 +71,7 @@ pub(crate) fn offer(
             Some((
                 &route.hostname,
                 AppliedRoute {
+                    direct_https: direct_https && route.public,
                     until,
                     targets: route.targets.clone(),
                 },
@@ -198,11 +202,15 @@ pub(crate) fn edge_status(
 pub(crate) fn confirmed(
     db: &mut postgres::Client,
     generation: i64,
+    require_direct_https: bool,
 ) -> Result<Option<BTreeSet<String>>> {
     let now = crate::clock::epoch_seconds()?;
     Ok(current(db, generation)?.and_then(|snapshot| {
-        (now < snapshot.complete_until && snapshot.hosts.values().all(|route| now < route.until))
-            .then(|| snapshot.hosts.into_keys().collect())
+        (now < snapshot.complete_until
+            && snapshot.hosts.values().all(|route| {
+                now < route.until && (!require_direct_https || route.direct_https)
+            }))
+        .then(|| snapshot.hosts.into_keys().collect())
     }))
 }
 
@@ -218,6 +226,7 @@ mod tests {
             hosts: BTreeMap::from([(
                 host.to_owned(),
                 AppliedRoute {
+                    direct_https: false,
                     until: 115,
                     targets: vec![],
                 },
@@ -263,10 +272,10 @@ mod tests {
             public: true,
             private_hostname: None,
         }];
-        let older = offer(generation, now, &routes, &[])?;
-        let newer = offer(generation, now, &[], &[])?;
-        let rejected = offer(generation, now, &routes, &[])?;
-        let expired = offer(generation, now, &routes, &[])?;
+        let older = offer(generation, now, &routes, &[], false)?;
+        let newer = offer(generation, now, &[], &[], false)?;
+        let rejected = offer(generation, now, &routes, &[], false)?;
+        let expired = offer(generation, now, &routes, &[], false)?;
         writer.execute(
             "UPDATE vmotter.gateway_offers SET expires_at = clock_timestamp() WHERE token = $1",
             &[&expired],
@@ -275,22 +284,36 @@ mod tests {
         acknowledge(&mut transaction, Uuid::new_v4(), generation, true, &[])?;
         acknowledge(&mut transaction, newer, generation, true, &[])?;
         transaction.commit()?;
-        assert_eq!(confirmed(&mut reader, generation)?, Some(BTreeSet::new()));
+        assert_eq!(confirmed(&mut reader, generation, false)?, Some(BTreeSet::new()));
 
         let mut transaction = writer.transaction()?;
         acknowledge(&mut transaction, older, generation, true, &[])?;
         acknowledge(&mut transaction, rejected, generation, false, &[])?;
         acknowledge(&mut transaction, expired, generation, true, &[])?;
         transaction.commit()?;
-        assert_eq!(confirmed(&mut reader, generation)?, Some(BTreeSet::new()));
-        assert_eq!(confirmed(&mut reader, generation + 1)?, None);
+        assert_eq!(confirmed(&mut reader, generation, false)?, Some(BTreeSet::new()));
+        assert_eq!(confirmed(&mut reader, generation + 1, false)?, None);
 
-        let live = offer(generation, now, &routes, &[])?;
+        let live = offer(generation, now, &routes, &[], false)?;
         let mut transaction = writer.transaction()?;
         acknowledge(&mut transaction, live, generation, true, &[])?;
         transaction.commit()?;
         assert_eq!(
-            confirmed(&mut reader, generation)?,
+            confirmed(&mut reader, generation, false)?,
+            Some(BTreeSet::from([host.to_owned()]))
+        );
+        assert_eq!(confirmed(&mut reader, generation, true)?, None);
+        let https = offer(generation, now, &routes, &[], true)?;
+        let mut transaction = writer.transaction()?;
+        acknowledge(&mut transaction, https, generation, false, &[])?;
+        transaction.commit()?;
+        assert_eq!(confirmed(&mut reader, generation, true)?, None);
+        let https = offer(generation, now, &routes, &[], true)?;
+        let mut transaction = writer.transaction()?;
+        acknowledge(&mut transaction, https, generation, true, &[])?;
+        transaction.commit()?;
+        assert_eq!(
+            confirmed(&mut reader, generation, true)?,
             Some(BTreeSet::from([host.to_owned()]))
         );
         Ok(())

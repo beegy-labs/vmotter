@@ -207,6 +207,7 @@ pub(super) async fn edge_policy(
     let supports_gateway = headers
         .get("x-vmotter-gateway-validity")
         .is_some_and(|value| value == "1");
+    let direct_https = headers.get("x-vmotter-direct-https").is_some_and(|value| value == "1");
     let supports_gateway_drain = headers.get("x-vmotter-gateway-drain").is_some_and(|value| value == "1");
     let supports_route_evidence = headers
         .get("x-vmotter-route-evidence")
@@ -324,6 +325,7 @@ pub(super) async fn edge_policy(
                             observed_at,
                             &policy.load_balancers[manual_count..],
                             &ports,
+                            direct_https,
                         )?;
                         Ok::<_, anyhow::Error>((offer, policy))
                     })

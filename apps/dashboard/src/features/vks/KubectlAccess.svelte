@@ -80,13 +80,16 @@
         {#if selection}<div>{t('Namespace')} <code>{selection.namespace}</code></div>{/if}
         {#if selection?.gateway}
           <div>{t('Assigned public URL')}
-            {#if selection.gateway.edge_ready}
+            {#if selection.gateway.edge_ready && selection.gateway.dns_published !== false}
               <a href={selection.gateway.url} target="_blank" rel="noopener noreferrer">{selection.gateway.url}</a>
             {:else}
               <code>{selection.gateway.url}</code>
             {/if}
           </div>
           <span class="muted">{t(selection.gateway.edge_ready ? 'Route active on Edge' : 'Waiting for an active Edge route')}</span>
+          {#if selection.gateway.dns_published != null}
+            <span class="muted">{t(selection.gateway.dns_published ? 'DNS published' : 'Pending DNS sync')}</span>
+          {/if}
           <p class="muted">{t('Apply an HTTPRoute to a Service in this namespace to publish the URL.')}</p>
           <div><button onclick={downloadRoute}>{t('Download HTTPRoute example')}</button></div>
         {/if}

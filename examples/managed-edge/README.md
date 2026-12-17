@@ -80,5 +80,8 @@ restricted to the account that starts Nginx. An updated certificate chain is
 loaded during the next successful Edge reconciliation.
 [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html)
 
+To publish VKS Gateway DNS-only records using the regional public IPv4
+defined in Admin, see [direct Gateway DNS publication](../kubernetes-project/gateway/README.md#publish-approved-routes-directly-through-edge).
+
 An Edge that already receives HTTP from Cloudflare Tunnel can keep its
 existing HTTP listener and omit `https`.

@@ -249,8 +249,8 @@ impl App {
         Ok(())
     }
 
-    fn gateway_dns(&self) -> Option<Uuid> {
-        self.config.project_gateway.as_ref()?.tunnel_id
+    fn gateway_dns(&self) -> Option<cloudflare::GatewayDns<'_>> {
+        self.config.project_gateway.as_ref()?.dns_publication()
     }
 }
 
@@ -444,7 +444,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                         let cloudflare = cloudflare.clone();
                         let config = config.clone();
                         match task::spawn_blocking(move || {
-                            let gateway = config.project_gateway.as_ref().and_then(|settings| settings.tunnel_id);
+                            let gateway = config.project_gateway.as_ref().and_then(project_gateway::Settings::dns_publication);
                             cloudflare.sync(config.dns.as_ref(), gateway, true)
                         }).await {
                             Ok(Ok(())) => {}
