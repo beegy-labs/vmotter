@@ -636,7 +636,8 @@ pub fn apply_bridge_policy(path: &Path, check: bool) -> Result<()> {
     apply_rules(&render_bridge_policy(path)?, check)
 }
 
-pub(crate) fn restore_attachment(bridge: &str, interface: &str, mac: &str) -> Result<()> {
+pub(crate) fn restore_attachment(expected: &Attachment) -> Result<()> {
+    let bridge = &expected.bridge;
     ensure!(bridge.starts_with("vmo_") && safe_interface(bridge), "invalid managed bridge");
     let root = Path::new("/var/lib/vmotter/isolated-network").join(bridge);
     ensure!(!root.is_symlink(), "managed bridge directory cannot be a symlink");
@@ -644,18 +645,20 @@ pub(crate) fn restore_attachment(bridge: &str, interface: &str, mac: &str) -> Re
     lock.lock()?;
     let path = root.join("policy.json");
     ensure!(!path.is_symlink(), "managed bridge policy cannot be a symlink");
-    let policy: BridgePolicy = serde_json::from_reader(std::fs::File::open(path)?)?;
+    let (current, rules) = prepare_attachment(&path, &expected.interface)?;
     ensure!(
-        policy.bridge == bridge && policy.ports.iter().any(|port| {
-            !port.remote && port.interface == interface && port.mac.eq_ignore_ascii_case(mac)
-        }),
+        current.bridge == expected.bridge && current.mac.eq_ignore_ascii_case(&expected.mac),
         "the active network policy lacks the reserved VM NIC"
     );
-    if !policy.gateway_via_overlay {
+    ensure!(
+        expected.mtu.is_none_or(|mtu| current.mtu == Some(mtu)),
+        "the active VXLAN MTU differs from the guest's recorded MTU"
+    );
+    if current.mtu.is_none() {
         let unit = format!("vmotter-isolated-{bridge}.service");
         crate::inventory::run("10s", "systemctl", &["is-active", "--quiet", &unit])?;
     }
-    apply_rules(&policy.render()?, false)
+    apply_rules(&rules, false)
 }
 
 pub fn sync_overlay_bridge(bridge: &str, input: impl Read) -> Result<()> {

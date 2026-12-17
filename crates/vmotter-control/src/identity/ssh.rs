@@ -305,11 +305,17 @@ impl Access {
         Ok(address)
     }
 
-    pub(crate) async fn check_worker_management_route(
+    pub(crate) async fn check_worker_management_routes(
         &self,
         target: &Target,
         api_host: &str,
+        peers: &std::collections::BTreeSet<Ipv4Addr>,
     ) -> Result<()> {
+        let input = std::iter::once(api_host.to_owned())
+            .chain(std::iter::once(target.ip.to_string()))
+            .chain(peers.iter().map(ToString::to_string))
+            .collect::<Vec<_>>()
+            .join("\n");
         self.worker_bootstrap(
             target,
             r#"set -eu
@@ -324,7 +330,8 @@ impl Access {
                 resolved=$(getent ahostsv4 "$host")
                 addresses=$(printf '%s\n' "$resolved" | awk '{print $1}' | sort -u)
                 test -n "$addresses"
-                for address in $addresses; do
+                peers=$(cat)
+                for address in $addresses $peers; do
                     route=$(ip -o -4 route get "$address")
                     printf '%s\n' "$route" | awk -v management_ip="$management_ip" '
                         {
@@ -335,11 +342,11 @@ impl Access {
                         }
                         END { exit !(device && source) }'
                 done"#,
-            format!("{api_host}\n{}\n", target.ip).as_bytes(),
+            input.as_bytes(),
             15,
         )
         .await
-        .context("the VKS API must use management0 and the default route must use data0")
+        .context("VKS API and Node addresses must use management0. Configure management routes for remote addresses.")
     }
 
     pub(crate) async fn worker_tailnet_ip(&self, target: &Target) -> Result<Option<Ipv4Addr>> {
@@ -407,11 +414,12 @@ impl Access {
         target: &Target,
         registered: bool,
     ) -> Result<()> {
-        self.worker_bootstrap(
+        match self.worker_bootstrap(
             target,
             r#"sudo -n flock -w 5 /run/vmotter-worker-boot.lock /bin/sh -c '
                 set -eu
                 read -r registered
+                command -v crictl >/dev/null 2>&1 || exit 79
                 # OpenYurt parses crictl output as JSON. An explicit endpoint
                 # suppresses the default endpoint discovery warnings.
                 if ! test -e /etc/crictl.yaml && ! test -L /etc/crictl.yaml; then
@@ -422,6 +430,13 @@ impl Access {
                         chmod 0644 "$f"
                         ln -- "$f" /etc/crictl.yaml
                     )
+                fi
+                if test "$registered" = no; then
+                    containers=$(crictl --runtime-endpoint unix:///run/containerd/containerd.sock ps --state Running -o json 2>&1) || exit 80
+                    case "$containers" in
+                        "{"*) ;;
+                        *) exit 80 ;;
+                    esac
                 fi
                 dir=/etc/systemd/system/kubelet.service.d
                 file=$dir/90-vmotter-yurthub.conf
@@ -445,7 +460,21 @@ impl Access {
             25,
         )
         .await
-        .context("configure Kubernetes worker services for restart")
+        {
+            Err(error)
+                if error.downcast_ref::<GuestBootstrapExit>()
+                    .is_some_and(|status| status.0.code() == Some(79)) =>
+            {
+                anyhow::bail!("The VKS worker image is missing crictl. Install cri-tools in the worker image.")
+            }
+            Err(error)
+                if error.downcast_ref::<GuestBootstrapExit>()
+                    .is_some_and(|status| status.0.code() == Some(80)) =>
+            {
+                anyhow::bail!("crictl could not provide clean container JSON. Check the worker runtime and cri-tools compatibility with OpenYurt.")
+            }
+            result => result.context("configure Kubernetes worker services for restart"),
+        }
     }
 
     pub(crate) async fn join_worker(

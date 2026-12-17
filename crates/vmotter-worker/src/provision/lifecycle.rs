@@ -59,7 +59,7 @@ fn power_checked(
     let id = reserved.id.to_string();
     let running = |instance: Instance| {
         if let Some(port) = &reserved.bridge_attachment {
-            crate::bridge_policy::restore_attachment(&port.bridge, &port.interface, &port.mac)?;
+            crate::bridge_policy::restore_attachment(port)?;
             return provisioned(instance, &reserved, &directory);
         }
         Ok(instance)

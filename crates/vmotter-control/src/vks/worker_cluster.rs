@@ -144,6 +144,7 @@ pub(crate) struct Version {
 pub(crate) struct Member {
     pub(crate) uid: String,
     pub(crate) ready: bool,
+    pub(crate) conversion_error: Option<&'static str>,
     pub(crate) internal_ipv4: Option<Ipv4Addr>,
 }
 
@@ -434,6 +435,15 @@ impl Cluster {
         Ok(())
     }
 
+    pub(crate) async fn management_peer_addresses(&self) -> Result<std::collections::BTreeSet<Ipv4Addr>> {
+        let output = self.kubectl(&["get", "nodes", "-o", "json"]).await?;
+        let nodes: Value = serde_json::from_slice(&output).context("read Kubernetes Node addresses")?;
+        Ok(nodes["items"].as_array().context("missing Kubernetes Nodes")?.iter()
+            .filter(|node| node["metadata"]["deletionTimestamp"].is_null())
+            .flat_map(node_internal_ipv4s)
+            .collect())
+    }
+
     pub(crate) async fn member(
         &self,
         name: &str,
@@ -507,19 +517,25 @@ impl Cluster {
             }
             self.kubectl(&args).await?;
         }
+        let conditions = node["status"]["conditions"].as_array();
+        let conversion_error = conditions.is_some_and(|conditions| {
+            conditions.iter().any(|condition| {
+                condition["type"] == "YurtNodeConversionFailed" && condition["status"] == "True"
+            })
+        }).then_some("OpenYurt node conversion failed. Check the node-servant job and YurtHub permissions.");
         let ready = in_pool
             && labels["openyurt.io/is-edge-worker"] == "true"
             && node["spec"]["unschedulable"] != true
-            && node["status"]["conditions"]
-                .as_array()
-                .is_some_and(|conditions| {
-                    conditions.iter().any(|condition| {
-                        condition["type"] == "Ready" && condition["status"] == "True"
-                    })
-                });
+            && conversion_error.is_none()
+            && conditions.is_some_and(|conditions| {
+                conditions.iter().any(|condition| {
+                    condition["type"] == "Ready" && condition["status"] == "True"
+                })
+            });
         Ok(Some(Member {
             uid: uid.to_owned(),
             ready,
+            conversion_error,
             internal_ipv4: node_internal_ipv4(&node),
         }))
     }
@@ -733,10 +749,14 @@ impl Cluster {
     }
 }
 
-fn node_internal_ipv4(node: &Value) -> Option<Ipv4Addr> {
-    let mut addresses = node["status"]["addresses"].as_array().into_iter().flatten()
+fn node_internal_ipv4s(node: &Value) -> impl Iterator<Item = Ipv4Addr> + '_ {
+    node["status"]["addresses"].as_array().into_iter().flatten()
         .filter(|entry| entry["type"] == "InternalIP")
-        .filter_map(|entry| entry["address"].as_str()?.parse::<Ipv4Addr>().ok());
+        .filter_map(|entry| entry["address"].as_str()?.parse::<Ipv4Addr>().ok())
+}
+
+fn node_internal_ipv4(node: &Value) -> Option<Ipv4Addr> {
+    let mut addresses = node_internal_ipv4s(node);
     let first = addresses.next()?;
     addresses.next().is_none().then_some(first)
 }
@@ -810,7 +830,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vm = Uuid::new_v4();
         let subnet = Uuid::new_v4();
-        let member = Member { uid: Uuid::new_v4().to_string(), ready: true, internal_ipv4: Some("192.0.2.10".parse().unwrap()) };
+        let member = Member { uid: Uuid::new_v4().to_string(), ready: true, conversion_error: None, internal_ipv4: Some("192.0.2.10".parse().unwrap()) };
         let placement = Placement { project: "project-a", group: "group-a", vpc: Uuid::new_v4(), subnet };
         let mut node = json!({
             "metadata": {"uid": member.uid, "resourceVersion": "41", "labels": {
@@ -1029,6 +1049,20 @@ mod tests {
                 .unwrap()
                 .ready
         );
+        let conditions = node["status"]["conditions"].clone();
+        node["status"]["conditions"].as_array_mut().unwrap().push(json!({
+            "type": "YurtNodeConversionFailed", "status": "True", "reason": "ConvertFailed",
+            "message": "backend detail should not appear in Console"
+        }));
+        fs::write(&cluster.kubeconfig, node.to_string()).unwrap();
+        let failed = cluster.member("worker-example", vm, Some("original")).await.unwrap().unwrap();
+        assert!(!failed.ready);
+        assert_eq!(failed.uid, "original");
+        assert_eq!(
+            failed.conversion_error,
+            Some("OpenYurt node conversion failed. Check the node-servant job and YurtHub permissions.")
+        );
+        node["status"]["conditions"] = conditions;
         node["status"]["addresses"] = json!([
             {"type": "ExternalIP", "address": "192.0.2.5"},
             {"type": "InternalIP", "address": "fd00::20"},

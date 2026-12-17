@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -20,8 +20,29 @@ pub(crate) struct ActiveLease {
 pub(crate) fn reserved_address(path: &Path, vm: Uuid, mac: &str) -> Result<Option<Ipv4Addr>> {
     let lease_data = fs::read_to_string(path)?;
     let instance = serde_json::json!({"id":vm,"private_mac":mac});
-    Ok(active_leases(&lease_data, &[instance], crate::clock::epoch_seconds()?)
+    Ok(management_leases(&lease_data, &[instance], crate::clock::epoch_seconds()?)?
         .get(&vm).map(|lease| lease.address))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct LibvirtLease {
+    ip_address: IpAddr,
+    mac_address: Option<String>,
+    expiry_time: u64,
+}
+
+fn management_leases(data: &str, instances: &[Value], now: u64) -> Result<HashMap<Uuid, ActiveLease>> {
+    if !data.trim_start().starts_with('[') {
+        return Ok(active_leases(data, instances, now));
+    }
+    let records: Vec<LibvirtLease> = serde_json::from_str(data).context("read the libvirt DHCP lease status")?;
+    let leases = records.iter().filter_map(|lease| {
+        let IpAddr::V4(address) = lease.ip_address else { return None };
+        let mac = lease.mac_address.as_deref()?;
+        (lease.expiry_time == 0 || lease.expiry_time > now).then_some((mac, address, lease.expiry_time))
+    });
+    Ok(resolve_leases(leases, instances))
 }
 
 #[derive(Deserialize)]
@@ -180,9 +201,16 @@ fn active_addresses(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid
 }
 
 fn active_leases(leases: &str, instances: &[Value], now: u64) -> HashMap<Uuid, ActiveLease> {
+    resolve_leases(unexpired_leases(leases, now), instances)
+}
+
+fn resolve_leases<'a>(
+    leases: impl Iterator<Item = (&'a str, Ipv4Addr, u64)>,
+    instances: &[Value],
+) -> HashMap<Uuid, ActiveLease> {
     let mut active = HashMap::new();
     let mut owners = HashMap::new();
-    for (mac, address, expiry) in unexpired_leases(leases, now) {
+    for (mac, address, expiry) in leases {
         // dnsmasq may retain an older client ID for the same interface MAC.
         // This deployment offers a uniform lease duration. The latest
         // expiry corresponds to the most recently acquired dynamic lease.
@@ -318,6 +346,28 @@ fn records(suffix: &str, leases: &str, instances: &[Value], now: u64) -> String 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reads_libvirt_ipv4_management_leases_without_inheriting_expired_or_ambiguous_addresses() -> Result<()> {
+        let vm = Uuid::new_v4();
+        let instances = [json!({"id": vm, "private_mac": "52:54:00:AA:BB:CC"})];
+        let mut records = json!([
+            {"ip-address": "192.168.171.28", "mac-address": "52:54:00:aa:bb:cc", "expiry-time": 100},
+            {"ip-address": "192.168.171.29", "mac-address": "52:54:00:aa:bb:cc", "expiry-time": 120,
+             "hostname": "worker", "client-id": "01:52:54:00:aa:bb:cc"},
+            {"ip-address": "fd00::29", "expiry-time": 130, "iaid": "5"}
+        ]);
+        let leases = management_leases(&records.to_string(), &instances, 100)?;
+        assert_eq!(leases[&vm].address, Ipv4Addr::new(192, 168, 171, 29));
+        assert_eq!(leases[&vm].expires_at, 120);
+        assert!(management_leases(&records.to_string(), &instances, 120)?.is_empty());
+        records.as_array_mut().unwrap().push(json!({
+            "ip-address": "192.168.171.29", "mac-address": "52:54:00:aa:bb:dd", "expiry-time": 130
+        }));
+        assert!(management_leases(&records.to_string(), &instances, 100)?.is_empty());
+        assert!(management_leases("[", &instances, 100).is_err());
+        Ok(())
+    }
 
     #[test]
     fn tracks_a_changed_lease_and_removes_expired_addresses() {

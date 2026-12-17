@@ -46,7 +46,7 @@ pub(super) async fn reconcile_worker_cluster(
                     job.id,
                     Some(&member.uid),
                     member.ready,
-                    None,
+                    member.conversion_error,
                 ),
                 Ok(None) => worker_group::record_membership(&mut db, job.id, None, false, None),
                 Err(error) => worker_group::record_membership(
@@ -261,7 +261,8 @@ async fn reconcile_worker_membership(
         let ip = access.worker_node_ip(&target, "management0").await?;
         ensure!(ip == target.ip, "the kubelet address differs from the reserved management lease");
         let api_host = cluster.api_host().context("the VKS API endpoint is not configured")?;
-        access.check_worker_management_route(&target, api_host).await?;
+        let peers = cluster.management_peer_addresses().await?;
+        access.check_worker_management_routes(&target, api_host, &peers).await?;
         Some(ip)
     } else if let Some(tailnet) = cluster.tailnet() {
         let ip = match access.worker_tailnet_ip(&target).await? {

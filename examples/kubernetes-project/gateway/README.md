@@ -94,14 +94,19 @@ network reachable by Controller SSH and the VKS control plane. The management
 NIC accepts a DHCP address and DNS, with static routes for off-subnet management
 destinations. For a remote API, set the Worker's `management_routes`, for
 example `[{"to":"198.51.100.14/32","via":"192.168.20.1"}]`, and include the
-destination in `reserved_networks`. The join preflight checks that every
-resolved Kubernetes API IPv4 address routes through `management0` with the
-management DHCP address as its source. The data NIC receives the default
+destination in `reserved_networks`. Include routes for off-subnet Kubernetes
+Node InternalIPs as well as the API endpoint. Cilium uses the Node addresses
+for its tunnel peers, which can differ from the API address. The join
+preflight checks that both use `management0` with the management DHCP address
+as the source. The data NIC receives the default
 route only when that subnet's Edge advertises Internet access. Boot can
 proceed if data DHCP is unavailable. Before joining, the Controller requires
 a current Edge lease and checks that the guest's `data0` address matches its
 IPAM reservation. Set the Controller's `vks_management_leases` to the
-authoritative dnsmasq lease file for the management network. The Controller
+authoritative DHCP lease file for the management network. For libvirt-managed
+DHCP on the Controller host, use its bridge status file, such as
+`/var/lib/libvirt/dnsmasq/virbr-vks.status`. A standalone dnsmasq lease file
+is also supported. The Controller
 marks the managed worker ready only while Kubernetes reports a single IPv4
 `InternalIP` that matches the current management lease. Use
 `managed_subnets` with an `overlay_interface` and list
@@ -122,6 +127,19 @@ with the same managed VM and cluster CA. It checks the CA before reusing it
 and preserves an existing kubelet identity when starting the service again.
 Files from a different VM or cluster require operator investigation.
 [Kubeadm join preflight checks](https://github.com/kubernetes/kubernetes/blob/v1.38.0/cmd/kubeadm/app/preflight/checks.go#L1021-L1047)
+
+Include `cri-tools` in the worker image so `node-servant` can restart containers
+after conversion. With containerd 2.2.1 and OpenYurt 1.7.0, the tested worker
+image uses cri-tools 1.37.0. cri-tools 1.38.0 can emit a CRI fallback message
+alongside its JSON output, which can break node-servant's parser. The worker
+preflight checks this command before joining. Kubernetes stays at 1.38.0.
+On OpenYurt 1.7.0, check that the installation includes the YurtHub
+configuration and its Kubernetes read permissions. A worker can be Ready
+in Kubernetes while the OpenYurt conversion still fails with an authorization
+error. VMOtter waits for OpenYurt before enabling project placement. Check
+the worker's node-servant job and YurtHub authorization if Console reports
+a conversion failure.
+[OpenYurt chart packaging issue](https://github.com/openyurtio/openyurt/issues/2716)
 
 From the internal network screen in Admin, download the Cilium profile for
 the registered subnet. The download includes the per-node profile and the
