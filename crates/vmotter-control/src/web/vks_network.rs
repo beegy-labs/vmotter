@@ -143,7 +143,7 @@ fn verified_profile(list: &Value, subnet: Uuid, prefix: &str) -> bool {
     })
 }
 
-async fn prefix(app: &App, subnet: Uuid, project: Option<&str>) -> Result<(Uuid, String, String)> {
+pub(super) async fn prefix(app: &App, subnet: Uuid, project: Option<&str>) -> Result<(Uuid, String, String)> {
     ensure!(
         super::managed_network::vks_worker(&app.config, subnet).is_some(),
         "the subnet is not configured for VKS data traffic"
@@ -308,7 +308,7 @@ pub(super) async fn bundle(
     Path(subnet): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let (vpc, project, prefix) = profile_scope(&app, subnet).await?;
-    let namespace = if project == jobs::DEFAULT_PROJECT { PROJECT_NAMESPACE.to_owned() }
+    let namespace = if project == jobs::DEFAULT_PROJECT && super::project_gateway::vpc_hostname(&app.config, vpc).is_none() { PROJECT_NAMESPACE.to_owned() }
         else { super::vks_project_policy::namespace(vpc) };
     Ok(Json(json!({
         "apiVersion": "v1", "kind": "List",

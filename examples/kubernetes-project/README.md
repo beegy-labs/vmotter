@@ -33,7 +33,8 @@ Edge-managed data interface. Console checks the installed profile and policies
 before accepting create, scale, or rollout requests. Each group uses the
 project quota and reserves its worker addresses in its selected subnet.
 The shared default Gateway only publishes the default project's workers in
-one VPC.
+one VPC. For an independently assigned public URL, follow the
+[VPC Gateway setup](gateway/README.md#dedicated-vpc-gateways).
 
 For a new Kubernetes v1.38.0 cluster, provision an explicit v1.38.0 worker release and select its template before creating workers. The VMOtter pilot verified Cilium 1.19.4, OpenYurt 1.7.0 and Gateway API 1.4.1 together on amd64 KVM. This is a tested deployment combination. Check upstream support and repeat the integration checks for other combinations.
 

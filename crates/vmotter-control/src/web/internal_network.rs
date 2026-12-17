@@ -592,9 +592,11 @@ pub(super) fn compile_bridge_policy(
                         'until', CASE WHEN j.deletion_state IS NULL
                             THEN floor(extract(epoch from statement_timestamp()))::bigint + 60 ELSE 0 END)), '[]')
                         FROM selected p JOIN vmotter.jobs j ON j.result->>'id'=p.vm_id::text
+                        JOIN subnet s ON true JOIN vmotter.vpcs v ON v.id=s.vpc_id AND v.project_id=j.project_id
+                        JOIN vmotter.worker_group g ON g.id=j.worker_group_id AND g.project_id=j.project_id
+                          AND g.subnet_id=s.id AND g.subnet_worker=j.host
                         WHERE $8::int IS NOT NULL AND NOT p.remote AND j.status='succeeded'
                           AND ((j.deletion_state IS NULL AND j.worker_node_ready) OR j.deletion_state IN ('queued','running','failed'))
-                          AND j.project_id='default' AND j.worker_group_id IS NOT NULL
                           AND j.network_port_id=p.id AND j.worker_node_uid=p.node_uid::text),
                     'flows', (SELECT COALESCE(jsonb_agg(flows ORDER BY source, destination, protocol, port), '[]')
                               FROM flows)

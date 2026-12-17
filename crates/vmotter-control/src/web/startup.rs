@@ -48,9 +48,23 @@ pub(super) fn load_startup(config: &FilePath, dashboard: &FilePath) -> Result<St
     }
     if let Some(gateway) = &config.project_gateway {
         gateway.validate()?;
+        ensure!(gateway.hostnames.iter().chain(gateway.vpcs.values()).all(|hostname| {
+            config.dashboard_hosts.as_ref().is_none_or(|hosts| hostname != &hosts.admin && hostname != &hosts.console)
+                && config.kubernetes_edge.as_deref().and_then(|endpoint| endpoint.split_once(':'))
+                    .is_none_or(|(host, _)| hostname != host)
+        }), "Gateway hostnames must be distinct from dashboard and Kubernetes API hosts");
         ensure!(
-            config.worker_cluster.is_some() && config.dns.is_some() && edge_token.is_some(),
-            "project Gateway requires the cluster, guest leases, and an edge credential"
+            gateway.vpcs.is_empty() || config.project_access.as_ref().is_some_and(|access| {
+                gateway.vpcs.keys().all(|vpc| access.worker_vpcs.contains(vpc))
+            }),
+            "VPC Gateways require approved project worker VPCs"
+        );
+        ensure!(
+            config.worker_cluster.is_some()
+                && edge_token.is_some()
+                && (gateway.hostnames.is_empty() || config.dns.is_some())
+                && (gateway.vpcs.is_empty() || !config.edge_dhcp_subnets.is_empty()),
+            "Gateway publication requires a cluster, an Edge credential, and the corresponding guest or VPC DHCP configuration"
         );
     }
     ensure!(!config.workers.is_empty(), "configure at least one worker");

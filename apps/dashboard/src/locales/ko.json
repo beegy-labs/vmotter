@@ -877,5 +877,10 @@
   "Policy application failed": "정책 적용 실패",
   "Node collection status": "Node 수집 상태",
   "VKS worker VMs": "VKS 워커 VM",
-  "Desired workers": "목표 워커 수"
+  "Desired workers": "목표 워커 수",
+  "Assigned public URL": "할당된 공개 URL",
+  "Apply an HTTPRoute to a Service in this namespace to publish the URL.": "이 네임스페이스의 서비스에 HTTPRoute를 연결하면 URL로 접속할 수 있어요.",
+  "Download HTTPRoute example": "HTTPRoute 예제 받기",
+  "Route active on Edge": "Edge 경로 활성",
+  "Waiting for an active Edge route": "Edge 경로 활성화 대기 중"
 }

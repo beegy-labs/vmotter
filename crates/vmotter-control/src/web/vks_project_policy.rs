@@ -88,13 +88,17 @@ fn admission(
     ]
 }
 
-pub(super) fn manifests(project: &str, vpc: Uuid, reserved: &[String]) -> Value {
+pub(super) fn manifests(project: &str, vpc: Uuid, reserved: &[String], hostname: Option<&str>) -> Value {
     let ns = namespace(vpc);
-    let policies = [
+    let mut policies = vec![
         format!("{ns}-pods"),
         format!("{ns}-deploy"),
         format!("{ns}-services"),
     ];
+    let route_policy = format!("{ns}-routes");
+    if hostname.is_some() {
+        policies.push(route_policy.clone());
+    }
     let observer = format!("{ns}-verify");
     let object = |api, kind, name| json!({"apiVersion":api,"kind":kind,"metadata":{"namespace":ns,"name":name}});
     let mut items = vec![json!({"apiVersion":"v1","kind":"Namespace","metadata":{
@@ -118,6 +122,11 @@ pub(super) fn manifests(project: &str, vpc: Uuid, reserved: &[String]) -> Value 
         {"apiGroups":[""],"resources":["pods","pods/log","events"],"verbs":read},
         {"apiGroups":["discovery.k8s.io"],"resources":["endpointslices"],"verbs":read}
     ]);
+    if hostname.is_some() {
+        role["rules"].as_array_mut().expect("deployer rules are an array").push(
+            json!({"apiGroups":["gateway.networking.k8s.io"],"resources":["httproutes"],"verbs":write})
+        );
+    }
     items.push(role);
     let mut issuer = object("rbac.authorization.k8s.io/v1", "Role", ISSUER);
     issuer["rules"] = json!([
@@ -129,6 +138,12 @@ pub(super) fn manifests(project: &str, vpc: Uuid, reserved: &[String]) -> Value 
         {"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],"resourceNames":["project-network"],"verbs":["get"]},
         {"apiGroups":["cilium.io"],"resources":["ciliumnetworkpolicies"],"resourceNames":[super::vks_network::GUARD],"verbs":["get"]}
     ]);
+    if hostname.is_some() {
+        issuer["rules"].as_array_mut().expect("issuer rules are an array").push(
+            json!({"apiGroups":["cilium.io"],"resources":["ciliumnetworkpolicies"],
+                "resourceNames":["gateway-ingress"],"verbs":["get"]})
+        );
+    }
     items.push(issuer);
     for (name, subject) in [
         (
@@ -203,6 +218,14 @@ pub(super) fn manifests(project: &str, vpc: Uuid, reserved: &[String]) -> Value 
                 "podSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}],
              "ports":[{"port":53,"protocol":"UDP"},{"port":53,"protocol":"TCP"}]}]});
     items.extend([network, super::vks_network::workload_guard(&ns, reserved)]);
+    if let Some(hostname) = hostname {
+        items.extend(admission(&route_policy, &ns, &[("gateway.networking.k8s.io", "httproutes")],
+            super::project_gateway::vpc_route_constraints(vpc, hostname)));
+        let mut ingress = object("cilium.io/v2", "CiliumNetworkPolicy", "gateway-ingress");
+        ingress["spec"] = json!({"endpointSelector":{"matchLabels":{"vmotter.io/gateway-backend":"true"}},
+            "ingress":[{"fromEntities":["ingress"],"toPorts":[{"ports":[{"port":"8080","protocol":"TCP"}]}]}]});
+        items.push(ingress);
+    }
     json!({"apiVersion":"v1","kind":"List","items":items})
 }
 
@@ -291,11 +314,12 @@ pub(super) async fn bundle(
             StatusCode::CONFLICT,
             "Configure an eligible VKS data subnet in this VPC.",
         ))?;
-    Ok(Json(manifests(
-        &vpc.project,
-        vpc.id,
-        &app.config.reserved_networks,
-    )))
+    let hostname = super::project_gateway::vpc_hostname(&app.config, vpc.id);
+    let mut bundle = manifests(&vpc.project, vpc.id, &app.config.reserved_networks, hostname);
+    if let Some(hostname) = hostname {
+        super::project_gateway::extend_vpc_bundle(&mut bundle, vpc.id, hostname);
+    }
+    Ok(Json(bundle))
 }
 
 #[cfg(test)]
@@ -304,7 +328,7 @@ mod tests {
 
     #[test]
     fn credential_verification_rejects_weakened_or_missing_policy() -> Result<()> {
-        let expected = manifests("project-a", Uuid::new_v4(), &[]);
+        let expected = manifests("project-a", Uuid::new_v4(), &[], None);
         let mut live = expected.clone();
         let items = live["items"].as_array_mut().unwrap();
         let mut deployer = String::new();

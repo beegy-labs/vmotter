@@ -8,10 +8,26 @@
   const selection = $derived(access?.vpcs.find(item => item.id === vpc));
   onMount(() => {
     if (!vpcAccess) return;
-    void api('/api/kubernetes/project/vpcs').then(result => {
-      access = result;
-      if (result.vpcs.length === 1) vpc = result.vpcs[0].id;
-    }).catch(failure => { error = failure.message; });
+    let active = true;
+    let loading = false;
+    async function refresh() {
+      if (loading) return;
+      loading = true;
+      try {
+        const result = await api('/api/kubernetes/project/vpcs');
+        if (!active) return;
+        access = result;
+        if (vpc && !result.vpcs.some(item => item.id === vpc)) vpc = '';
+        if (result.vpcs.length === 1) vpc = result.vpcs[0].id;
+      } catch (failure) {
+        if (active && !access) error = failure.message;
+      } finally {
+        loading = false;
+      }
+    }
+    void refresh();
+    const timer = setInterval(refresh, 15000);
+    return () => { active = false; clearInterval(timer); };
   });
   async function download(project = false) {
     busy = true;
@@ -20,16 +36,33 @@
       const path = vpcAccess ? `/api/kubernetes/project/vpcs/${encodeURIComponent(vpc)}/kubeconfig`
         : project ? '/api/kubernetes/project/kubeconfig' : '/api/kubernetes/kubeconfig';
       const config = await api(path, {method:'POST', cache:'no-store'});
-      const link = document.createElement('a');
-      link.href = URL.createObjectURL(new Blob([JSON.stringify(config, null, 2)], {type:'application/json'}));
-      link.download = project || vpcAccess ? 'vmotter-project.kubeconfig' : 'vmotter.kubeconfig';
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+      downloadJson(config, project || vpcAccess ? 'vmotter-project.kubeconfig' : 'vmotter.kubeconfig');
     } catch (failure) {
       error = failure.message;
     } finally {
       busy = false;
     }
+  }
+  function downloadJson(resource, name) {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(resource, null, 2)], {type:'application/json'}));
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  }
+
+  function downloadRoute() {
+    const { gateway, namespace } = selection;
+    downloadJson({
+      apiVersion: 'gateway.networking.k8s.io/v1',
+      kind: 'HTTPRoute',
+      metadata: { namespace, name: 'web' },
+      spec: {
+        hostnames: [new URL(gateway.url).hostname],
+        parentRefs: [{ namespace: gateway.namespace, name: gateway.name, sectionName: gateway.listener }],
+        rules: [{ backendRefs: [{ name: 'web', port: 80 }] }],
+      },
+    }, 'vmotter-httproute.json');
   }
 </script>
 <section class="panel">
@@ -45,6 +78,18 @@
           </select>
         </label>
         {#if selection}<div>{t('Namespace')} <code>{selection.namespace}</code></div>{/if}
+        {#if selection?.gateway}
+          <div>{t('Assigned public URL')}
+            {#if selection.gateway.edge_ready}
+              <a href={selection.gateway.url} target="_blank" rel="noopener noreferrer">{selection.gateway.url}</a>
+            {:else}
+              <code>{selection.gateway.url}</code>
+            {/if}
+          </div>
+          <span class="muted">{t(selection.gateway.edge_ready ? 'Route active on Edge' : 'Waiting for an active Edge route')}</span>
+          <p class="muted">{t('Apply an HTTPRoute to a Service in this namespace to publish the URL.')}</p>
+          <div><button onclick={downloadRoute}>{t('Download HTTPRoute example')}</button></div>
+        {/if}
         <p>{t('This credential grants deployment access in the project namespace for 15 minutes.')}</p>
         <div><button class="primary" disabled={busy || !selection} onclick={() => download(true)}>{t('Download project kubeconfig')}</button></div>
         <code>kubectl --kubeconfig ./vmotter-project.kubeconfig get deployments</code>

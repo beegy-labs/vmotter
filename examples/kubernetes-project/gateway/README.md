@@ -145,3 +145,52 @@ management reachability, peer Cilium traffic, Gateway traffic, and Pod egress
 isolation in the disposable cluster before wider use. Keep retired addresses
 held until the Edge confirms DHCP withdrawal and connection cleanup. See
 [managed Edge gateway](../../managed-edge/README.md) for the Edge prerequisites.
+
+
+## Dedicated VPC Gateways
+
+To publish a service in a project VPC, first approve that VPC in
+`project_access.worker_vpcs` and install its managed subnet profile. Add the
+VPC UUID and an exact public hostname to `project_gateway.vpcs` in the existing
+Controller configuration. Keep distinct names for the shared Gateway and each
+VPC. The existing shared `hostnames` array can be empty when using dedicated
+Gateways only.
+
+```json
+{
+  "project_gateway": {
+    "reader_kubeconfig": "/etc/vmotter/vks-gateway-reader.conf",
+    "hostnames": [],
+    "vpcs": {
+      "a6000000-0000-4000-8000-000000000001": "web.apps.example.net"
+    }
+  }
+}
+```
+
+Install the shared GatewayClass and reader prerequisites above. Download the
+VPC policy bundle again from **Admin → Network → VPC** and install it through
+the cluster's configuration workflow. It includes the VPC Gateway, the
+scoped reader roles, and the admission and ingress policies for its workload
+namespace. Keep the reader credential bound to `vmotter-edge-gateway-reader`.
+If the installation uses a Cloudflare tunnel, use the existing
+`project_gateway.tunnel_id` configuration. Otherwise point the exact name at
+Edge and provision a certificate that covers it.
+
+In Console, select the VPC under **VKS → kubectl** to copy the assigned URL
+and download a matching HTTPRoute example. Change its backend name and
+Service port to match the namespace's ClusterIP service. Label the serving
+Pods `vmotter.io/gateway-backend: "true"` and set the Service target port to
+TCP 8080. Apply the route with the project kubeconfig. To verify a service,
+check the current Gateway and HTTPRoute conditions, a ready EndpointSlice,
+the Edge acknowledgement in Console, and an HTTPS request from outside the
+cluster. Cilium releases that require a load-balancer address for the Gateway
+can report `AddressNotAssigned` for this NodePort design. The Controller
+accepts that specific condition only for a current, accepted dedicated Gateway
+with its verified NodePort. [Cilium 1.19 Gateway reconciliation](https://github.com/cilium/cilium/blob/v1.19.4/operator/pkg/gateway-api/gateway_reconcile.go)
+
+The Controller only offers the route while the installed Gateway matches the
+assigned namespace and hostname and the Cilium-owned NodePort is current.
+Eligible targets have a verified data lease, the matching project and VPC
+labels, and a ready worker. The Edge acknowledgement indicates that the
+current route has targets. Check public DNS and TLS separately.

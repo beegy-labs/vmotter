@@ -153,8 +153,27 @@ pub(super) async fn list_vpcs(
     let Some(access) = configured(&app) else {
         return Ok(Json(serde_json::json!({"vpcs":[]})));
     };
-    let vpcs: Vec<_> = vks_project_policy::eligible_vpcs(&app.config, Some(project), None).await?.into_iter()
-        .map(|vpc| serde_json::json!({"id":vpc.id,"name":vpc.name,"namespace":vks_project_policy::namespace(vpc.id)})).collect();
+    let vpcs = vks_project_policy::eligible_vpcs(&app.config, Some(project), None).await?;
+    let ready = if vpcs.iter().any(|vpc| super::project_gateway::vpc_hostname(&app.config, vpc.id).is_some()) {
+        task::spawn_blocking(|| -> Result<_> {
+            let (generation, _) = edge::policy()?;
+            let confirmation = crate::gateway_publication::current(&mut crate::storage::connect()?, generation)?;
+            let now = crate::clock::epoch_seconds()?;
+            Ok(confirmation.map(|snapshot| snapshot.ready_hosts(now)).unwrap_or_default())
+        }).await.map_err(internal)?.map_err(internal)?
+    } else {
+        Default::default()
+    };
+    let vpcs: Vec<_> = vpcs.into_iter().map(|vpc| {
+            let gateway = super::project_gateway::vpc_hostname(&app.config, vpc.id).map(|hostname| serde_json::json!({
+                "url":format!("https://{hostname}"),
+                "edge_ready":ready.contains(hostname),
+                "name":super::project_gateway::vpc_gateway_name(vpc.id),
+                "namespace":super::project_gateway::GATEWAY_NAMESPACE,
+                "listener":super::project_gateway::LISTENER,
+            }));
+            serde_json::json!({"id":vpc.id,"name":vpc.name,"namespace":vks_project_policy::namespace(vpc.id),"gateway":gateway})
+        }).collect();
     Ok(Json(
         serde_json::json!({"endpoint":access.edge,"vpcs":vpcs}),
     ))
@@ -216,7 +235,8 @@ pub(super) async fn download_vpc(
 
 pub(super) async fn verify_vpc_policies(app: &App, project: &str, vpc: Uuid) -> Result<String> {
     let access = configured(app).context("VKS project access is not configured")?;
-    let expected = vks_project_policy::manifests(project, vpc, &app.config.reserved_networks);
+    let expected = vks_project_policy::manifests(project, vpc, &app.config.reserved_networks,
+        super::project_gateway::vpc_hostname(&app.config, vpc));
     let observed = read_policy_set(&access, &expected).await?;
     vks_project_policy::verified_account(&expected, &observed)
 }

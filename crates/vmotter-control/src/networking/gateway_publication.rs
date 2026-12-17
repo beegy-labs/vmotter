@@ -141,6 +141,16 @@ pub(crate) fn current(db: &mut postgres::Client, generation: i64) -> Result<Opti
     .transpose()
 }
 
+impl Confirmation {
+    pub(crate) fn ready_hosts(&self, now: u64) -> BTreeSet<String> {
+        if now >= self.complete_until {
+            return BTreeSet::new();
+        }
+        self.hosts.iter().filter(|(_, route)| now < route.until && !route.targets.is_empty())
+            .map(|(hostname, _)| hostname.clone()).collect()
+    }
+}
+
 pub(crate) fn edge_status(
     confirmation: Option<&Confirmation>,
     host: &str,

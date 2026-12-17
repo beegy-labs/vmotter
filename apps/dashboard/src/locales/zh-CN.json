@@ -877,5 +877,10 @@
   "Policy application failed": "策略应用失败",
   "Node collection status": "Node 采集状态",
   "VKS worker VMs": "VKS 工作节点 VM",
-  "Desired workers": "目标工作节点数"
+  "Desired workers": "目标工作节点数",
+  "Assigned public URL": "已分配的公开 URL",
+  "Apply an HTTPRoute to a Service in this namespace to publish the URL.": "在此命名空间中为服务配置 HTTPRoute 即可发布该 URL。",
+  "Download HTTPRoute example": "下载 HTTPRoute 示例",
+  "Route active on Edge": "Edge 路由已启用",
+  "Waiting for an active Edge route": "等待 Edge 路由生效"
 }
