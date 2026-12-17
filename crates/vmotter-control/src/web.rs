@@ -492,6 +492,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/fleet-sites", get(fleet_registry::locations).post(fleet_registry::register_site))
                 .route("/settings/fleet-hosts/{id}", axum::routing::put(fleet_registry::update_host))
                 .route("/settings/internal-network", get(internal_network::list).post(internal_network::register))
+                .route("/settings/project-quota/{project}", get(managed_network::project_quota).put(managed_network::update_project_quota))
                 .route("/settings/internal-network/bridge-policy", post(internal_network::bridge_policy))
                 .route("/settings/internal-network/security-group-rules", axum::routing::put(internal_network::change_rule))
                 .route("/settings/internal-network/ports", get(internal_network::list_ports).post(internal_network::reserve_port))

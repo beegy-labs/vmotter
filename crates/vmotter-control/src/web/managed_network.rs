@@ -2,6 +2,44 @@ use super::*;
 use postgres::{Client, Transaction};
 use std::collections::BTreeSet;
 
+pub(super) async fn project_quota(Path(project): Path<String>) -> Result<Json<Value>, ApiError> {
+    task::spawn_blocking(move || -> Result<_, ApiError> {
+        let mut db = crate::storage::connect().map_err(internal)?;
+        if db
+            .query_opt("SELECT id FROM vmotter.projects WHERE id=$1", &[&project])
+            .map_err(internal)?
+            .is_none()
+        {
+            return Err((StatusCode::NOT_FOUND, "Project not found."));
+        }
+        let limit = crate::compute::quota::limits(&mut db, &project).map_err(internal)?;
+        let usage = crate::compute::quota::usage(&mut db, &project).map_err(internal)?;
+        Ok(Json(serde_json::json!({"limits":limit,"allocated":usage})))
+    })
+    .await
+    .map_err(internal)?
+}
+
+pub(super) async fn update_project_quota(
+    Path(project): Path<String>,
+    Json(limits): Json<crate::compute::quota::Limits>,
+) -> Result<StatusCode, ApiError> {
+    task::spawn_blocking(move || -> Result<_, ApiError> {
+        let mut db = crate::storage::connect().map_err(internal)?;
+        let mut tx = db.transaction().map_err(internal)?;
+        crate::compute::quota::set(&mut tx, &project, limits).map_err(|_| {
+            (
+                StatusCode::CONFLICT,
+                "Check the project and nonnegative compute limits.",
+            )
+        })?;
+        tx.commit().map_err(internal)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+    .map_err(internal)?
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Subnet {

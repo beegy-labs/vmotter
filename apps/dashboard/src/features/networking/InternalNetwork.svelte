@@ -17,6 +17,13 @@
   let busy = $state(false);
   let error = $state('');
   let notice = $state('');
+  let quota = $state(null);
+  let quotaError = $state('');
+  let quotaBusy = $state(false);
+  const quotaFields = [
+    ['vm_limit', 'instances', 'Virtual machines'], ['vcpu_limit', 'vcpus', 'vCPU'],
+    ['memory_mib_limit', 'memory_mib', 'Memory (MiB)'], ['storage_gib_limit', 'storage_gib', 'Storage (GiB)']
+  ];
   let registrationOpen = $state(false);
   let kind = $state('region');
   let name = $state('');
@@ -118,6 +125,30 @@
     }
   }
 
+  async function loadQuota() {
+    try {
+      quota = await api('/api/settings/project-quota/default');
+    } catch (failure) {
+      quotaError = failure.message;
+    }
+  }
+
+  async function saveQuota(event) {
+    event.preventDefault();
+    quotaBusy = true;
+    quotaError = '';
+    try {
+      await api('/api/settings/project-quota/default', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(quota.limits)
+      });
+      await loadQuota();
+    } catch (failure) {
+      quotaError = failure.message;
+    } finally {
+      quotaBusy = false;
+    }
+  }
+
   onMount(() => {
     void refresh().then(async () => {
       if (observedVpc) {
@@ -141,6 +172,23 @@
     {#if notice}<p class="notice" role="status">{t(notice)}</p>{/if}
     {#if inventory}
       {#if !inventory.placement_enabled}<p class="muted">{t('Registered subnets are available for planning. VM placement is disabled.')}</p>{/if}
+      <details class="network-editor" ontoggle={(event) => { if (event.currentTarget.open && !quota) void loadQuota(); }}>
+        <summary>{t('Project compute quota')} · default</summary>
+        {#if quotaError}<p class="error" role="alert">{t(quotaError)}</p>{/if}
+        {#if quota}
+          <form onsubmit={saveQuota}>
+            <fieldset class="resource-fields" disabled={quotaBusy}>
+              {#each quotaFields as [field, allocated, label]}
+                <label>{t(label)}
+                  <input type="number" min="0" step="1" placeholder={t('Unlimited')} bind:value={quota.limits[field]} />
+                  <small>{t('Allocated')} · {quota.allocated[allocated]}</small>
+                </label>
+              {/each}
+              <button class="primary" type="submit">{t('Save')}</button>
+            </fieldset>
+          </form>
+        {/if}
+      </details>
       <div class="network-regions">
         {#each shownRegions as region (region.id)}
           {@const regionZones = inventory.zones.filter(row => row.region_id === region.id)}

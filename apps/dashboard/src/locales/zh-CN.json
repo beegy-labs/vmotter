@@ -1,4 +1,6 @@
 {
+  "Project compute quota": "项目计算配额",
+  "Unlimited": "无限制",
   "Public SSH over TLS": "公开 SSH over TLS",
   "Disable public SSH": "关闭公开 SSH",
   "Enable public SSH": "启用公开 SSH",

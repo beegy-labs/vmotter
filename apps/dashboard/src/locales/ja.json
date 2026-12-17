@@ -1,4 +1,6 @@
 {
+  "Project compute quota": "プロジェクトのコンピュート上限",
+  "Unlimited": "無制限",
   "Public SSH over TLS": "公開 SSH over TLS",
   "Disable public SSH": "公開 SSH を無効にする",
   "Enable public SSH": "公開 SSH を有効にする",

@@ -131,6 +131,7 @@ pub fn queue_create(request_id: Uuid, host: &str, name: &str, image: &str) -> Re
 
 #[derive(Default)]
 pub(crate) struct LaunchOptions {
+    pub(crate) project_id: Option<String>,
     pub(crate) lan: bool,
     pub(crate) internal_only: bool,
     pub(crate) template_id: Option<Uuid>,
@@ -174,6 +175,10 @@ pub(crate) fn queue_sized_in(
     options: LaunchOptions,
 ) -> Result<Job> {
     size.validate()?;
+    let project = options.project_id.as_deref().unwrap_or("default");
+    if options.monitoring_slot.is_none() {
+        super::quota::reserve(transaction, project, request_id, size)?;
+    }
     let automatic = worker.is_none();
     let host = worker.unwrap_or(UNASSIGNED_WORKER);
     ensure!(
@@ -192,8 +197,8 @@ pub(crate) fn queue_sized_in(
     let public_http_port = options.public_http_port.map(i32::from);
     let inserted = transaction.execute(
         "INSERT INTO vmotter.jobs (id, request_id, host, name, image, vcpus, memory_mib, automatic, lan,
-         private_dns_label, public_dns_label, public_hostname, public_http_port, dns_region, template_id, worker_release_id, root_disk_gib, data_disk_gib, worker_group_id, monitoring_slot, internal_only)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+         private_dns_label, public_dns_label, public_hostname, public_http_port, dns_region, template_id, worker_release_id, root_disk_gib, data_disk_gib, worker_group_id, monitoring_slot, internal_only, project_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
          ON CONFLICT (request_id) DO NOTHING",
         &[
             &id,
@@ -217,6 +222,7 @@ pub(crate) fn queue_sized_in(
             &options.worker_group_id,
             &options.monitoring_slot,
             &options.internal_only,
+            &project,
         ],
     )?;
     if inserted != 0
@@ -234,7 +240,7 @@ pub(crate) fn queue_sized_in(
         &[&request_id],
     )?);
     ensure!(
-        job.automatic == automatic
+        job.project_id == project && job.automatic == automatic
             && (automatic || job.host == host)
             && job.name == name
             && job.image == image

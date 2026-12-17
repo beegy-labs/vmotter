@@ -1,4 +1,6 @@
 {
+  "Project compute quota": "프로젝트 컴퓨팅 한도",
+  "Unlimited": "제한 없음",
   "Public SSH over TLS": "공개 SSH over TLS",
   "Disable public SSH": "공개 SSH 끄기",
   "Enable public SSH": "공개 SSH 사용",

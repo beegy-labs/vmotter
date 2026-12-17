@@ -149,6 +149,7 @@ pub(super) async fn create_job(
         ));
     }
     let options = jobs::LaunchOptions {
+        project_id: None,
         lan: false,
         internal_only,
         template_id: Some(template.id),
@@ -174,6 +175,12 @@ pub(super) async fn create_job(
             options,
         )
         .map_err(|error| {
+            if error.is::<crate::compute::quota::Exceeded>() {
+                return (
+                    StatusCode::CONFLICT,
+                    "The project compute quota was exceeded.",
+                );
+            }
             unique_conflict(
                 error,
                 "The instance's private or public DNS name is already assigned.",
