@@ -129,7 +129,7 @@ pub(super) async fn available(
         let settings = serde_json::to_value(app.config.managed_subnets.iter()
             .map(|(id, subnet)| (id.to_string(), subnet.worker.as_str())).collect::<BTreeMap<_, _>>())?;
         Ok(db.query(
-            "SELECT s.id, v.name || ' / ' || s.name, s.prefix::text, s.vni IS NOT NULL
+            "SELECT s.id, v.name || ' / ' || s.name, s.prefix::text, s.vni IS NOT NULL, v.id
              FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id=s.vpc_id
              JOIN jsonb_each_text($1) configured ON configured.key=s.id::text
              WHERE v.project_id=$3 AND NOT s.external_dhcp AND EXISTS (
@@ -140,7 +140,10 @@ pub(super) async fn available(
             &[&settings,&app.config.reserved_networks,&project],
         )?.into_iter().map(|row| {
             let id = row.get(0);
-            Choice { id, name: row.get(1), prefix: row.get(2), vks_eligible: project == jobs::DEFAULT_PROJECT && row.get::<_, bool>(3) && vks_worker(&app.config, id).is_some() }
+            let vpc: Uuid = row.get(4);
+            let approved = project == jobs::DEFAULT_PROJECT || app.config.project_access.as_ref()
+                .is_some_and(|settings| settings.worker_vpcs.contains(&vpc));
+            Choice { id, name: row.get(1), prefix: row.get(2), vks_eligible: approved && row.get::<_, bool>(3) && vks_worker(&app.config, id).is_some() }
         }).collect())
     }).await.map_err(internal)?.map_err(internal).map(Json)
 }
@@ -639,7 +642,7 @@ mod tests {
         )?;
         assert_eq!(crate::gateway_publication::drains(generation)?, drains);
         assert!(jobs::claim_next()?.is_none());
-        assert!(worker_rollout::resume(rollout)?);
+        assert!(worker_rollout::resume(rollout, jobs::DEFAULT_PROJECT)?);
         let current_job = jobs::get(original_job)?.context("old worker vanished after retry")?;
         assert_eq!(current_job.deletion_state.as_deref(), Some("queued"));
         assert_eq!(crate::edge::policy()?.0, generation);

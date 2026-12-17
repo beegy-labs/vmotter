@@ -48,8 +48,8 @@ test('scoped admin routes restore the filters encoded by navigation', async () =
   assert.equal(managementPage('vks'), null);
 });
 
-test('project account navigation exposes VM, SSH and load balancer pages', () => {
+test('project account navigation exposes scoped VM, VKS, SSH and load balancer pages', () => {
   const menu = workspaceMenus('console', false, true);
-  assert.deepEqual(menu.manage.map(group => group[1]), ['instances', 'ssh-keys', 'load-balancers']);
+  assert.deepEqual(menu.manage.map(group => group[1]), ['instances', 'vks-access', 'ssh-keys', 'load-balancers']);
   assert.deepEqual(menu.monitor.map(group => group[1]), ['instance-metrics', 'balancer-traffic']);
 });

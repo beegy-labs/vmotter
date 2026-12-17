@@ -1,5 +1,4 @@
 use super::*;
-use std::net::Ipv4Addr;
 
 pub(super) async fn reconcile_worker_cluster(
     app: &App,
@@ -117,10 +116,11 @@ pub(super) async fn reconcile_worker_cluster(
     .await??;
     let config = app.config.clone();
     task::spawn_blocking(move || {
-        worker_rollout::advance(&config.worker_releases, &version.git_version)?;
+        let approved = config.project_access.as_ref().map(|access| access.worker_vpcs.clone()).unwrap_or_default();
+        worker_rollout::advance(&config.worker_releases, &version.git_version, &approved)?;
         worker_group::reconcile(&config.worker_releases, |release| {
             release.supports_server(&version.git_version)
-        })
+        }, &approved)
     })
     .await??;
     Ok(())
@@ -138,8 +138,13 @@ pub(super) async fn check_replacement(
         .await?
         .filter(|member| member.ready)
         .context("replacement worker is no longer ready")?;
-    if job.network_port_id.is_some() {
-        super::vks_network::verify_management_address(app, job, vm, &member).await?;
+    if let Some(port) = job.network_port_id {
+        if job.project_id != jobs::DEFAULT_PROJECT {
+            let (_, subnet, _) = super::vks_network::reserved_data_address(job, port).await?;
+            super::vks_network::verify_project_subnet(app, &job.project_id, subnet).await?;
+        }
+        ensure!(super::vks_network::confirm_placement(app, cluster, job, vm, &member, port, false).await?,
+            "replacement worker has no verified placement labels");
         let subnets = app.config.edge_dhcp_subnets.clone();
         let data_ready = task::spawn_blocking(move || {
             edge::observed_vks_leases(&subnets).map(|leases| leases.contains_key(&vm))
@@ -205,7 +210,7 @@ async fn reconcile_worker_membership(
     if job.worker_node_uid.is_none() {
         cluster.prepare_worker(&job.name, vm).await?;
     }
-    let member = cluster
+    let mut member = cluster
         .group_member(
             &job.name,
             vm,
@@ -235,16 +240,17 @@ async fn reconcile_worker_membership(
         .get(&job.host)
         .context("worker host is unavailable")?;
     ensure_worker_running(&app.config, worker, &job.name, vm).await?;
-    if let Some(ready) = member.as_ref().filter(|member| member.ready) {
-        super::vks_network::verify_management_address(app, job, vm, ready).await?;
+    if let Some(ready) = member.as_mut().filter(|member| member.ready) {
+        let port = job.network_port_id.context("missing managed VKS network port")?;
+        ready.ready = super::vks_network::confirm_placement(app, cluster, job, vm, ready, port, true).await?;
         return Ok(member);
     }
     if member.is_some() {
-        let (target, access, _permit) = worker_ssh_session(app, job.id, vm).await?;
+        let (target, access, _permit) = worker_ssh_session(app, job, vm).await?;
         access.configure_worker_boot(&target).await?;
         return Ok(member);
     }
-    let (target, access, _permit) = worker_ssh_session(app, job.id, vm).await?;
+    let (target, access, _permit) = worker_ssh_session(app, job, vm).await?;
     let node_ip = if managed_network {
         ensure!(
             job.result.as_ref().is_some_and(|result| result["management_mac"].is_string()),
@@ -277,17 +283,7 @@ async fn reconcile_worker_membership(
     };
     access.configure_worker_boot(&target).await?;
     let subnet = if let Some(port) = job.network_port_id {
-        let job_id = job.id;
-        let (subnet, data_ip) = task::spawn_blocking(move || -> Result<(Uuid, Ipv4Addr)> {
-            let row = crate::storage::connect()?.query_opt(
-                "SELECT p.subnet_id, host(p.address) FROM vmotter.network_ports p
-                 JOIN vmotter.jobs j ON j.network_port_id=p.id
-                 JOIN vmotter.worker_group g ON g.id=j.worker_group_id AND g.subnet_id=p.subnet_id
-                 WHERE p.id=$1 AND j.id=$2 AND p.released_at IS NULL AND p.withdrawn_at IS NULL",
-                &[&port, &job_id],
-            )?.context("the managed VKS worker has no reserved data subnet")?;
-            Ok((row.get(0), row.get::<_, String>(1).parse()?))
-        }).await??;
+        let (_, subnet, data_ip) = super::vks_network::reserved_data_address(job, port).await?;
         ensure!(
             task::spawn_blocking(move || edge::managed_lease_confirmed(port)).await??,
             "waiting for the Edge to confirm the VKS data DHCP lease"
@@ -296,7 +292,11 @@ async fn reconcile_worker_membership(
             access.worker_node_ip(&target, "data0").await? == data_ip,
             "worker data NIC address differs from its IPAM reservation"
         );
-        super::vks_network::verify(app, subnet).await?;
+        if job.project_id == jobs::DEFAULT_PROJECT {
+            super::vks_network::verify(app, subnet).await?;
+        } else {
+            super::vks_network::verify_project_subnet(app, &job.project_id, subnet).await?;
+        }
         Some(subnet)
     } else {
         None

@@ -234,7 +234,7 @@ pub(crate) fn hash_password(password: &str) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("could not hash password"))?.to_string())
 }
 
-async fn project_session(headers: &HeaderMap) -> Result<Option<ProjectScope>> {
+pub(crate) async fn project_session(headers: &HeaderMap) -> Result<Option<ProjectScope>> {
     let Some(session) = session_cookie(headers) else { return Ok(None); };
     let key = session_hash(session);
     tokio::task::spawn_blocking(move || -> Result<Option<ProjectScope>> {

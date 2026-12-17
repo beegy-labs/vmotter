@@ -53,7 +53,7 @@ pub struct Job {
 
 impl Job {
     pub(crate) fn worker_vm_name(&self) -> std::borrow::Cow<'_, str> {
-        if self.project_id == DEFAULT_PROJECT {
+        if self.project_id == DEFAULT_PROJECT || self.worker_group_id.is_some() {
             (&self.name).into()
         } else {
             format!("p-{}", self.id.simple()).into()

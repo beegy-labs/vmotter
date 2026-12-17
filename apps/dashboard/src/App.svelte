@@ -132,7 +132,7 @@
     'instance-metrics': 'Instance metrics', 'balancer-traffic': 'Load balancer traffic',
     instances: 'Instances', launch: 'Launch instance', jobs: 'Tasks', 'ssh-keys': 'SSH access', overview: 'Kubernetes diagnostics', fleet: installationTitle, metal: 'Physical servers', vks: 'VKS capacity', 'fleet-hosts': 'Nodes', 'fleet-events': 'Events', 'fleet-networks': 'VPCs and network ports', 'log-storage-status': 'Log storage status', 'fleet-registration': 'Host registration', 'network-settings': 'Network settings', 'port-verification': 'Port verification',
     access: 'Access rules', 'load-balancers': 'Load balancers', nodes: 'vCPU allocation', monitoring: 'Log storage & gateways', templates: 'VM templates',
-    domains: 'Domains', 'patch-notes': 'Patch notes', account: 'Account', 'worker-group': 'VKS', connectivity: 'Connectivity'
+    domains: 'Domains', 'patch-notes': 'Patch notes', account: 'Account', 'worker-group': 'Worker groups', 'vks-access': 'Project deployment access', connectivity: 'Connectivity'
   };
   let taskStatuses = $derived([...new Set(jobs.map(instanceState))].sort());
   let filteredTasks = $derived(jobs.filter(job => {
@@ -401,7 +401,7 @@
   function consolePageFromUrl() {
     const params = new URLSearchParams(window.location.search);
     const view = params.get('view');
-    if (projectUser && !['instances', 'instance-metrics', 'ssh-keys', 'load-balancers', 'balancer-traffic'].includes(view)) return null;
+    if (projectUser && !['instances', 'instance-metrics', 'ssh-keys', 'load-balancers', 'balancer-traffic', 'vks-access'].includes(view)) return null;
     return consoleArea(view) === params.get('area') ? view : null;
   }
 
@@ -727,6 +727,8 @@
         <LaunchInstance managedOnly={projectUser} {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} subnets={launch.subnets} bind:subnetId={launch.subnetId} {dnsNamespace} bind:page bind:requestId={launch.requestId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
       {:else if page === 'worker-group'}
         <WorkerGroup {api} {t} historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
+      {:else if page === 'vks-access'}
+        <WorkerGroup {api} {t} scoped historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
       {:else if page === 'log-storage-status' && observing}
         <header class="page-title"><h1>{t('Log storage status')}</h1></header>
         <LogStorageStatus {api} {t} />

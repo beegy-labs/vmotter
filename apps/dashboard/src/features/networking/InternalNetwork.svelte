@@ -128,14 +128,18 @@
   }
 
   async function downloadCiliumProfile(subnet) {
+    return downloadVpcArtifact('/api/settings/vks-network/' + encodeURIComponent(subnet.id) + '/bundle', 'vmotter-vks-' + subnet.id);
+  }
+
+  async function downloadVpcArtifact(path, filename) {
     busy = true;
     error = '';
     try {
-      const profile = await api('/api/settings/vks-network/' + encodeURIComponent(subnet.id) + '/bundle');
+      const profile = await api(path);
       const url = URL.createObjectURL(new Blob([JSON.stringify(profile, null, 2) + '\n'], { type: 'application/json' }));
       const link = document.createElement('a');
       link.href = url;
-      link.download = 'vmotter-vks-' + subnet.id + '.json';
+      link.download = filename + '.json';
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (failure) {
@@ -185,7 +189,12 @@
 <section class="panel" aria-busy={busy}>
   <div class="panel-heading">
     <h2 tabindex="-1" bind:this={panelTitle}>{observedVpc ? t('Internal network') + ' · ' + observedVpc.name : t('Internal network')}</h2>
-    <button class="secondary" type="button" onclick={refresh} disabled={busy}>{t('Refresh')}</button>
+    <div class="action-list">
+      {#if observedVpc?.vks_policy_available}
+        <button class="secondary" type="button" disabled={busy} onclick={() => downloadVpcArtifact(`/api/settings/vks-vpcs/${encodeURIComponent(observedVpc.id)}/bundle`, `vmotter-vks-policy-${observedVpc.id}`)}>{t('Download VKS project policies')}</button>
+      {/if}
+      <button class="secondary" type="button" onclick={refresh} disabled={busy}>{t('Refresh')}</button>
+    </div>
   </div>
   <div class="panel-body">
     {#if error}<p class="error" role="alert">{t(error)}</p>{/if}

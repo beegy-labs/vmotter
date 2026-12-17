@@ -24,7 +24,7 @@ const admin = {
 const client = {
   manage: [
     ['Instances', 'instances'],
-    ['VKS', 'worker-group'],
+    ['VKS', 'worker-group', 'vks-access'],
     ['SSH access', 'ssh-keys'],
     ['Load balancers', 'load-balancers'],
     ['Connectivity', 'connectivity']
@@ -42,7 +42,7 @@ export const parentPage = {
 
 export function workspaceMenus(surface, readOnly, projectUser = false) {
   if (projectUser) return {
-    manage: [['Instances', 'instances'], ['SSH access', 'ssh-keys'], ['Load balancers', 'load-balancers']],
+    manage: [['Instances', 'instances'], ['VKS', 'vks-access'], ['SSH access', 'ssh-keys'], ['Load balancers', 'load-balancers']],
     monitor: [['Instance metrics', 'instance-metrics'], ['Load balancer traffic', 'balancer-traffic']]
   };
   if (readOnly) return { monitor: admin.monitor };

@@ -40,6 +40,8 @@ pub(super) fn load_startup(config: &FilePath, dashboard: &FilePath) -> Result<St
             config.worker_cluster.is_some() && config.kubernetes_edge.is_some(),
             "project access requires a cluster and edge endpoint"
         );
+        ensure!(access.worker_vpcs.is_empty() || config.project_gateway.is_some(),
+            "project VKS worker provisioning requires Edge and Cilium observation");
     }
     if let Some(internet) = &config.project_internet {
         internet.validate()?;

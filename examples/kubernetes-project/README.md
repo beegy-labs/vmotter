@@ -4,6 +4,37 @@ This example prepares the default personal project. The controller downloads a s
 
 Install [access.yaml](access.yaml) through the cluster's configuration workflow. Use server-side apply for an isolated test cluster because the namespace controller also creates the default ServiceAccount. A managed worker must already carry the label `vmotter.io/worker-group=default`.
 
+Use the Node authorizer with NodeRestriction enabled for managed data networks.
+The Controller verifies the management DHCP address, VM and Node identities,
+and data subnet reservation before assigning protected project, worker group,
+VPC, and subnet labels under `vmotter.io.node-restriction.kubernetes.io`. Managed
+Gateway backends and rollout replacements require the protected labels. The
+current shared project Gateway can use several managed subnets in one VPC.
+
+For a managed VPC, the Admin VPC detail page can export a workload policy
+bundle. The VPC's namespace, deployer permissions, and Kubernetes placement
+rules come from the registered VPC and project. The namespace restricts traffic
+to its workloads and cluster DNS, and its service policy allows ClusterIP
+services. Install the bundle through the cluster's configuration workflow.
+After installation, the project's Console VKS page can issue a 15-minute
+kubeconfig for that VPC namespace using the existing project token issuer.
+The issuer can read the bundle's named resources and request a token only for
+the bundle's deployer account. VMOtter checks that the live permissions,
+admission and network policies, and quota match the bundle before issuing.
+Use the VPC and project node selectors shown in the downloaded policy for
+workloads. The existing default project kubeconfig and Gateway remain
+available.
+
+To provision worker groups in project VPCs, add the approved VPC UUIDs to
+`project_access.worker_vpcs` in the Controller configuration. For each approved
+VPC, apply its workload policy bundle and the Cilium profile for the selected
+subnet. The profile requires a separate Worker management interface and an
+Edge-managed data interface. Console checks the installed profile and policies
+before accepting create, scale, or rollout requests. Each group uses the
+project quota and reserves its worker addresses in its selected subnet.
+The shared default Gateway only publishes the default project's workers in
+one VPC.
+
 For a new Kubernetes v1.38.0 cluster, provision an explicit v1.38.0 worker release and select its template before creating workers. The VMOtter pilot verified Cilium 1.19.4, OpenYurt 1.7.0 and Gateway API 1.4.1 together on amd64 KVM. This is a tested deployment combination. Check upstream support and repeat the integration checks for other combinations.
 
 Keep the API server's advertised address and certificate name aligned with the API entry point. For Cilium VXLAN, configure each kubelet's node IP to an address that the other nodes can reach. A control plane can advertise the API on a local address while using a reachable private address as its node IP. From a worker pod, check cluster DNS and connect to a Service on the Service port before opening public routes.

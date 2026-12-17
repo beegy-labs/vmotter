@@ -8,14 +8,15 @@ pub(super) struct TerminalSize {
 
 pub(super) async fn worker_ssh_session(
     app: &App,
-    job: Uuid,
+    job: &Job,
     vm: Uuid,
 ) -> Result<(
     ssh::Target,
     Arc<ssh::Access>,
     tokio::sync::OwnedSemaphorePermit,
 )> {
-    let target = ssh_target(app, job)
+    ensure!(job.worker_group_id.is_some() && job.worker_release_id.is_some(), "not a managed VKS worker");
+    let target = owned_ssh_target(app, job.id, job.project_id.clone())
         .await
         .map_err(|(_, message)| anyhow::anyhow!(message))?;
     ensure!(target.id == vm, "managed worker VM identity changed");
@@ -28,13 +29,17 @@ pub(super) async fn worker_ssh_session(
 }
 
 pub(super) async fn ssh_target(app: &App, id: Uuid) -> Result<ssh::Target, ApiError> {
+    owned_ssh_target(app, id, jobs::DEFAULT_PROJECT.to_owned()).await
+}
+
+async fn owned_ssh_target(app: &App, id: Uuid, project: String) -> Result<ssh::Target, ApiError> {
     let config = app.config.clone();
     task::spawn_blocking(move || {
         let not_ready = (
             StatusCode::CONFLICT,
             "Managed SSH is not ready for this instance.",
         );
-        let job = jobs::get_in_project(id, jobs::DEFAULT_PROJECT)
+        let job = jobs::get_in_project(id, &project)
             .map_err(internal)?
             .filter(|job| job.monitoring_slot.is_none())
             .ok_or((StatusCode::NOT_FOUND, "Instance not found."))?;
@@ -54,9 +59,11 @@ pub(super) async fn ssh_target(app: &App, id: Uuid) -> Result<ssh::Target, ApiEr
         let ip = if let Some(mac) = result["management_mac"].as_str() {
             let leases = config.vks_management_leases.as_ref().ok_or(not_ready)?;
             crate::dns::reserved_address(leases, id, mac).map_err(internal)?.ok_or(not_ready)?
-        } else {
+        } else if project == jobs::DEFAULT_PROJECT {
             let dns = config.dns.as_ref().ok_or(not_ready)?;
             dns.active_addresses().map_err(internal)?.remove(&id).ok_or(not_ready)?
+        } else {
+            return Err(not_ready);
         };
         Ok(ssh::Target { id, ip, host_key })
     })

@@ -157,6 +157,9 @@ fn targets(
         let vm_label = vm.to_string();
         let lease = managed.get(&vm);
         let expected_subnet = lease.map(|lease| lease.subnet.to_string());
+        let placement = lease.map(|lease| worker_cluster::Placement {
+            project: &job.project_id, group, vpc: lease.vpc, subnet: lease.subnet,
+        });
         let live = items(&nodes["items"]).any(|node| {
             let labels = &node["metadata"]["labels"];
             node["metadata"]["name"] == job.name
@@ -164,6 +167,7 @@ fn targets(
                 && node["metadata"]["deletionTimestamp"].is_null()
                 && labels["vmotter.io/worker"] == vm_label
                 && labels["vmotter.io/worker-group"] == group
+                && placement.as_ref().is_none_or(|placement| placement.matches(labels))
                 && match expected_subnet.as_deref() {
                     Some(subnet) => labels[worker_cluster::DATA_SUBNET_LABEL].as_str() == Some(subnet),
                     None => job.network_port_id.is_none() && labels.get(worker_cluster::DATA_SUBNET_LABEL).is_none(),

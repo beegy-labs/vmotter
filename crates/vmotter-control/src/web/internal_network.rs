@@ -68,18 +68,18 @@ pub(super) fn valid_prefix(value: &str) -> bool {
 
 pub(super) async fn list(State(app): State<App>) -> Result<Json<Value>, ApiError> {
     let enabled = !app.config.managed_subnets.is_empty();
-    let vks_subnets: Vec<_> = app.config.managed_subnets.keys().copied()
-        .filter(|id| super::managed_network::vks_worker(&app.config, *id).is_some()).collect();
+    let vks_subnets = super::vks_project_policy::eligible_subnets(&app.config);
+    let eligible_vpc = super::vks_project_policy::ELIGIBLE_VPC;
     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let row = crate::storage::connect()?.query_one(
-            "SELECT jsonb_build_object(
+            &format!("SELECT jsonb_build_object(
                 'placement_enabled', $1::boolean,
                 'regions', (SELECT COALESCE(jsonb_agg(r ORDER BY r.name), '[]') FROM vmotter.network_regions r),
                 'zones', (SELECT COALESCE(jsonb_agg(z ORDER BY z.name, z.id), '[]') FROM vmotter.network_zones z),
                 'projects', (SELECT COALESCE(jsonb_agg(id ORDER BY id), '[]') FROM vmotter.projects),
-                'vpcs', (SELECT COALESCE(jsonb_agg(v ORDER BY v.project_id, v.name, v.id), '[]') FROM vmotter.vpcs v),
+                'vpcs', (SELECT COALESCE(jsonb_agg(to_jsonb(v) || jsonb_build_object('vks_policy_available', {eligible_vpc}) ORDER BY v.project_id, v.name, v.id), '[]') FROM vmotter.vpcs v),
                 'subnets', (SELECT COALESCE(jsonb_agg(to_jsonb(s) || jsonb_build_object(
-                                'vks_profile_available', v.project_id='default' AND s.id=ANY($2) AND s.vni IS NOT NULL,
+                                'vks_profile_available', s.id=ANY($2) AND s.vni IS NOT NULL,
                                 'pending_address_releases', (SELECT count(*) FROM vmotter.network_ports p
                                     WHERE p.subnet_id=s.id AND p.released_at IS NULL AND p.withdrawn_at IS NOT NULL)
                             ) ORDER BY s.name, s.id), '[]')
@@ -89,8 +89,8 @@ pub(super) async fn list(State(app): State<App>) -> Result<Json<Value>, ApiError
                     FROM vmotter.security_groups g),
                 'security_group_rules', (SELECT COALESCE(jsonb_agg(r ORDER BY r.group_id, r.peer_id, r.direction, r.protocol, r.port), '[]')
                     FROM vmotter.security_group_rules r)
-            )",
-            &[&enabled, &vks_subnets],
+            )"),
+            &[&enabled, &vks_subnets, &app.config.reserved_networks],
         )?;
         Ok(Json(row.get(0)))
     })

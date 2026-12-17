@@ -24,6 +24,7 @@ use instances::{
 };
 mod vks;
 mod vks_network;
+mod vks_project_policy;
 mod project_accounts;
 use vks::{
     get_worker_group, get_worker_rollout, kubeconfig, list_groups, list_worker_releases,
@@ -291,10 +292,10 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
     crate::storage::initialize()?;
     fleet_registry::sync_configured(&config)?;
     worker_releases::register(&config.worker_releases, |image| {
-        config
-            .workers
-            .values()
-            .any(|worker| worker.network.is_some() && worker.images.contains_key(image))
+        config.workers.iter().any(|(name, worker)| {
+            worker.images.contains_key(image) && (worker.network.is_some()
+                || config.managed_subnets.keys().any(|subnet| managed_network::vks_worker(&config, *subnet) == Some(name.as_str())))
+        })
     })?;
     if let Some(image) = config
         .workers
@@ -468,7 +469,6 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             let shared = Router::new()
                 .route("/workers", get(workers))
                 .route("/workers/capacity", get(worker_capacities))
-                .route("/worker-cluster", get(worker_cluster_status))
                 .route("/kubernetes/connectivity", get(project_gateway::diagnostics))
                 .route("/settings/domains", get(domain_settings));
             let project_inventory = Router::new()
@@ -476,7 +476,16 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/instances/{id}/metrics", get(instance_metrics))
                 .route("/instances/{id}/history", get(instance_history::history));
             let project_compute = Router::new()
+                .route("/worker-cluster", get(worker_cluster_status))
+                .route("/worker-templates",get(list_worker_templates))
+                .route("/worker-groups", get(list_groups))
+                .route("/worker-group", get(get_worker_group).put(set_worker_group))
+                .route("/worker-group/upgrade-plan", get(worker_upgrade_plan))
+                .route("/worker-group/rollout", get(get_worker_rollout).post(start_worker_rollout))
+                .route("/worker-group/rollout/{id}/resume", post(resume_worker_rollout))
                 .route("/instance-subnets", get(managed_network::available))
+                .route("/kubernetes/project/vpcs", get(project_access::list_vpcs))
+                .route("/kubernetes/project/vpcs/{vpc}/kubeconfig", post(project_access::download_vpc))
                 .route("/account/ssh-keys", get(list_device_keys).post(register_device_key))
                 .route("/account/ssh-keys/{id}", axum::routing::delete(delete_device_key))
                 .route("/instances/{id}/ssh/device-certificate", post(access::ssh_device_certificate))
@@ -520,6 +529,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/project-quota/{project}", get(managed_network::project_quota).put(managed_network::update_project_quota))
                 .route("/settings/vks-network/{subnet}", get(vks_network::manifest))
                 .route("/settings/vks-network/{subnet}/bundle", get(vks_network::bundle))
+                .route("/settings/vks-vpcs/{vpc}/bundle", get(vks_project_policy::bundle))
                 .route("/settings/internal-network/bridge-policy", post(internal_network::bridge_policy))
                 .route("/settings/internal-network/security-group-rules", axum::routing::put(internal_network::change_rule))
                 .route("/settings/internal-network/ports", get(internal_network::list_ports).post(internal_network::reserve_port))
@@ -550,17 +560,11 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/domains/regions/{region}", axum::routing::put(save_regional_ingress));
             let workloads = Router::new()
                 .route("/kubernetes/worker-token",post(worker_view::issue))
-                .route("/worker-templates",get(list_worker_templates))
                 .route("/kubernetes/kubeconfig", post(kubeconfig))
                 .route("/kubernetes/project/kubeconfig", post(project_access::download))
                 .route("/kubernetes/project/internet", get(project_internet::status).put(project_internet::change))
                 .route("/instances/{id}/ssh/authentication", axum::routing::put(set_guest_authentication))
                 .route("/instances/{id}/ssh/one-time-password", post(issue_guest_password))
-                .route("/worker-groups", get(list_groups))
-                .route("/worker-group", get(get_worker_group).put(set_worker_group))
-                .route("/worker-group/upgrade-plan", get(worker_upgrade_plan))
-                .route("/worker-group/rollout", get(get_worker_rollout).post(start_worker_rollout))
-                .route("/worker-group/rollout/{id}/resume", post(resume_worker_rollout))
                 .route("/instances/{id}/ssh", get(instance_ssh))
                 .route("/instances/{id}/internet-check", post(guest_network::check_instance))
                 .route("/instances/{id}/ssh/certificate", post(ssh_certificate))

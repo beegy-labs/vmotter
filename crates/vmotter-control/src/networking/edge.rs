@@ -1019,7 +1019,7 @@ pub(crate) fn managed_lease_confirmed(port: Uuid) -> Result<bool> {
     Ok(crate::storage::connect()?.query_one(
         "SELECT EXISTS (
              SELECT 1 FROM vmotter.edge_policy edge
-             CROSS JOIN LATERAL jsonb_to_recordset(coalesce(edge.status->'managed_leases','[]'::jsonb))
+             CROSS JOIN LATERAL jsonb_to_recordset(coalesce(nullif(edge.status->'managed_leases','null'::jsonb),'[]'::jsonb))
                   AS lease(subnet uuid,address text,mac text,expires_at bigint)
              JOIN vmotter.network_ports p ON p.subnet_id=lease.subnet AND p.mac::text=lease.mac
                   AND host(p.address)=lease.address
@@ -1038,7 +1038,7 @@ pub(crate) fn observed_vks_leases(
     let rows = crate::storage::connect()?.query(
         "SELECT b.vm_id, p.subnet_id, host(p.address), MIN(lease.expires_at),v.id
          FROM vmotter.edge_policy edge
-         CROSS JOIN LATERAL jsonb_to_recordset(coalesce(edge.status->'managed_leases','[]'::jsonb))
+         CROSS JOIN LATERAL jsonb_to_recordset(coalesce(nullif(edge.status->'managed_leases','null'::jsonb),'[]'::jsonb))
            AS lease(subnet uuid,address text,mac text,expires_at bigint)
          JOIN vmotter.network_ports p ON p.subnet_id=lease.subnet
             AND host(p.address)=lease.address AND p.mac::text=lease.mac
@@ -1053,7 +1053,7 @@ pub(crate) fn observed_vks_leases(
            AND edge.reported_at>now()-interval '90 seconds'
            AND nic.state='connected' AND nic.observed_at>now()-interval '90 seconds'
            AND p.subnet_id=ANY($1) AND p.released_at IS NULL AND p.withdrawn_at IS NULL
-           AND j.project_id=v.project_id AND j.project_id='default' AND j.status='succeeded'
+           AND j.project_id=v.project_id AND j.status='succeeded'
            AND j.deletion_state IS NULL AND j.network_port_id=p.id AND j.worker_node_ready
            AND b.cluster_id='default' AND j.worker_node_uid=b.node_uid::text AND lease.expires_at>extract(epoch from now())
          GROUP BY b.vm_id,p.subnet_id,p.address,v.id",

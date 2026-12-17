@@ -18,7 +18,7 @@
   }
   let title = $state(null);
 
-  let { api, t, historyWindows, maxDesired = 2147483647 } = $props();
+  let { api, t, scoped = false, historyWindows, maxDesired = 2147483647 } = $props();
   let state = $state(null);
   let update = $state(null);
   let upgradeTarget = $state('');
@@ -38,7 +38,7 @@
   let refreshError = $state('');
   let busy = $state(false);
   let refreshing = $state(false);
-  let canConfigure = $derived(configured && Object.keys(releases).length > 0);
+  let canConfigure = $derived(configured && Object.keys(releases).length > 0 && (!scoped || subnets.length > 0));
   let canScale = $derived(group?.template_id && configured && !activeUpdate);
   let availableReleases = $derived(Object.entries(releases).filter(([, release]) =>
     templates.some((template) => template.image === release.image)));
@@ -119,7 +119,7 @@
     event.preventDefault();
     const scaling = view === 'scale';
     if (busy || refreshing || !canConfigure || activeUpdate ||
-        (scaling ? (!canScale || desired <= group.desired_count) : (group?.template_id || !selected))) return;
+        (scaling ? (!canScale || desired <= group.desired_count) : (group?.template_id || !selected || (scoped && !subnetId)))) return;
     error = '';
     busy = true;
     try {
@@ -228,11 +228,13 @@
     <p class="muted" role="status">{t('Loading workers…')}</p>
   {/if}
 {:else if view === 'access'}
-  <KubectlAccess {api} {t} endpoint={cluster?.endpoint} projectAccess={cluster?.project_access} />
+  <KubectlAccess {api} {t} endpoint={cluster?.endpoint} projectAccess={cluster?.project_access} vpcAccess={scoped} />
 {:else if view === 'groups'}
   <dl class="worker-overview">
-    <div><dt>NodePool</dt><dd>{cluster?.node_pool ?? '—'}</dd></div>
-    <div><dt>{t('VKS master')}</dt><dd>{cluster?.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
+    {#if !scoped}
+      <div><dt>NodePool</dt><dd>{cluster?.node_pool ?? '—'}</dd></div>
+      <div><dt>{t('VKS master')}</dt><dd>{cluster?.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
+    {/if}
     <div><dt>{t('Worker groups')}</dt><dd>{groups.length}</dd></div>
     <div><dt>{t('Workers ready')}</dt><dd>{cluster?.reachable ? groups.reduce((n,g) => n+g.ready,0) : '—'} / {groups.reduce((n,g) => n+g.desired,0)}</dd></div>
   </dl>
@@ -260,8 +262,8 @@
           {#if groups.some(item => item.name === newName)}<p role="alert">{t('Group name already exists.')}</p>{/if}
           {#if subnets.length}
             <label>{t('Worker data network')}
-              <select bind:value={subnetId} disabled={busy}>
-                <option value="">{t('Default VKS network')}</option>
+              <select bind:value={subnetId} required={scoped} disabled={busy}>
+                <option value="">{t(scoped ? 'Select' : 'Default VKS network')}</option>
                 {#each subnets as subnet (subnet.id)}
                   <option value={subnet.id}>{subnet.name} · {subnet.prefix}</option>
                 {/each}
@@ -296,8 +298,10 @@
     <section class="panel launch-summary">
       <div class="panel-heading"><h2>{t('Worker group')}</h2></div>
       <dl class="detail-list">
-        <div><dt>NodePool</dt><dd>{cluster?.node_pool ?? '—'}</dd></div>
-        <div><dt>{t('Placement')}</dt><dd>{t('Spread across hosts')}</dd></div>
+        {#if !scoped}
+          <div><dt>NodePool</dt><dd>{cluster?.node_pool ?? '—'}</dd></div>
+          <div><dt>{t('Placement')}</dt><dd>{t('Spread across hosts')}</dd></div>
+        {/if}
         {#if selectedSize}
           <div><dt>{t('Size per worker')}</dt><dd>{selectedSize.vcpus} vCPU · {selectedSize.memory_mib / 1024} GiB</dd></div>
           <div><dt>{t('Storage')}</dt><dd>{t('Root disk')} {selectedSize.root_disk_gib} GiB · {t('Data disk')} {selectedSize.data_disk_gib} GiB</dd></div>
@@ -305,7 +309,7 @@
       </dl>
       <div class="summary-footer">
         <button class="primary" type="submit" disabled={busy || refreshing || !canConfigure || activeUpdate ||
-          (view === 'scale' ? !canScale || !(desired > group.desired_count) : groups.some(item => item.name === newName) || !selected)}>
+          (view === 'scale' ? !canScale || !(desired > group.desired_count) : groups.some(item => item.name === newName) || !selected || (scoped && !subnetId))}>
           {t(busy ? 'Saving…' : view === 'scale' ? 'Add workers' : 'Create worker group')}
         </button>
       </div>
@@ -361,8 +365,10 @@
   <h2 class="group-title">{groupName}</h2>
   {#if cluster?.configured}
     <dl class="worker-overview">
-      <div><dt>NodePool</dt><dd>{cluster.node_pool}</dd></div>
-      <div><dt>{t('VKS master')}</dt><dd>{cluster.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
+      {#if !scoped}
+        <div><dt>NodePool</dt><dd>{cluster.node_pool}</dd></div>
+        <div><dt>{t('VKS master')}</dt><dd>{cluster.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
+      {/if}
       {#if group}
         <div><dt>{t('Worker release')}</dt><dd>{releases[group.release_id]?.kubernetes ?? group.release_id}</dd></div>
         <div><dt>{t('Workers ready')}</dt><dd>{cluster.reachable ? ready : '—'} / {group.desired_count}</dd></div>
@@ -387,7 +393,7 @@
         <!-- svelte-ignore a11y_no_redundant_roles (Keep table semantics in the mobile layout.) -->
         <table class="worker-table" role="table">
           <thead><tr>
-            <th scope="col" role="columnheader">{t('Virtual machine')}</th><th scope="col" role="columnheader">{t('Node')}</th><th scope="col" role="columnheader">{t('Worker release')}</th>
+            <th scope="col" role="columnheader">{t('Virtual machine')}</th>{#if !scoped}<th scope="col" role="columnheader">{t('Node')}</th>{/if}<th scope="col" role="columnheader">{t('Worker release')}</th>
             <th scope="col" role="columnheader">{t('Size')}</th><th scope="col" role="columnheader">{t('Status')}</th><th scope="col" role="columnheader">{t('Actions')}</th>
           </tr></thead>
           <!-- svelte-ignore a11y_no_redundant_roles -->
@@ -397,7 +403,7 @@
               <!-- svelte-ignore a11y_no_redundant_roles -->
               <tr class="worker-row" role="row">
                 <td class="worker-name" role="cell"><strong>{node.name}</strong></td>
-                <td class="worker-host" role="cell"><span class="mobile-label">{t('Node')} </span>{node.host === 'auto' ? t('Automatic placement') : node.host}</td>
+                {#if !scoped}<td class="worker-host" role="cell"><span class="mobile-label">{t('Node')} </span>{node.host === 'auto' ? t('Automatic placement') : node.host}</td>{/if}
                 <td class="worker-release" role="cell"><span class="mobile-label">{t('Worker release')} </span>{releases[node.worker_release_id]?.kubernetes ?? node.worker_release_id}</td>
                 <td class="worker-size" role="cell">{node.vcpus} vCPU · {node.memory_mib / 1024} GiB<small>{t('Root disk')} {node.root_disk_gib} GiB · {t('Data disk')} {node.data_disk_gib} GiB</small></td>
                 <td class="worker-status" role="cell">

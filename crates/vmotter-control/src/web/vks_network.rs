@@ -1,8 +1,9 @@
 use super::*;
 use serde_json::json;
+use std::net::Ipv4Addr;
 
 pub(super) const CILIUM_NAMESPACE: &str = "kube-system";
-const GUARD: &str = "vmotter-infrastructure-guard";
+pub(super) const GUARD: &str = "vmotter-infrastructure-guard";
 
 fn profile_name(subnet: Uuid) -> String {
     format!("vmotter-vks-{subnet}")
@@ -30,7 +31,7 @@ fn profile(subnet: Uuid, prefix: &str) -> Value {
     })
 }
 
-fn workload_guard(reserved: &[String]) -> Value {
+pub(super) fn workload_guard(namespace: &str, reserved: &[String]) -> Value {
     let private: std::collections::BTreeSet<_> = vmotter_edge::NON_INTERNET_IPV4
         .iter()
         .copied()
@@ -40,7 +41,7 @@ fn workload_guard(reserved: &[String]) -> Value {
     json!({
         "apiVersion": "cilium.io/v2",
         "kind": "CiliumNetworkPolicy",
-        "metadata": {"namespace": PROJECT_NAMESPACE, "name": GUARD},
+        "metadata": {"namespace": namespace, "name": GUARD},
         "spec": {
             "endpointSelector": {},
             "enableDefaultDeny": {"ingress": false, "egress": false},
@@ -50,7 +51,7 @@ fn workload_guard(reserved: &[String]) -> Value {
                 {"toEndpoints": [{"matchExpressions": [
                     {"key": "k8s:io.kubernetes.pod.namespace", "operator": "Exists"},
                     {"key": "k8s:io.kubernetes.pod.namespace", "operator": "NotIn",
-                     "values": [PROJECT_NAMESPACE, "kube-system"]}
+                     "values": [namespace, "kube-system"]}
                 ]}]}
             ]
         }
@@ -58,7 +59,7 @@ fn workload_guard(reserved: &[String]) -> Value {
 }
 
 fn matches_workload_guard(observed: &Value, reserved: &[String]) -> bool {
-    let expected = workload_guard(reserved);
+    let expected = workload_guard(PROJECT_NAMESPACE, reserved);
     observed["apiVersion"] == expected["apiVersion"]
         && observed["kind"] == expected["kind"]
         && observed["metadata"]["name"] == expected["metadata"]["name"]
@@ -142,24 +143,25 @@ fn verified_profile(list: &Value, subnet: Uuid, prefix: &str) -> bool {
     })
 }
 
-async fn prefix(app: &App, subnet: Uuid) -> Result<String> {
+async fn prefix(app: &App, subnet: Uuid, project: Option<&str>) -> Result<(Uuid, String, String)> {
     ensure!(
         super::managed_network::vks_worker(&app.config, subnet).is_some(),
         "the subnet is not configured for VKS data traffic"
     );
     let config = Arc::clone(&app.config);
-    task::spawn_blocking(move || -> Result<String> {
+    let project = project.map(str::to_owned);
+    task::spawn_blocking(move || -> Result<_> {
         let row = crate::storage::connect()?
             .query_opt(
-                "SELECT s.prefix::text FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id=s.vpc_id
-             WHERE s.id=$1 AND v.project_id='default' AND s.vni IS NOT NULL AND NOT s.external_dhcp
+                "SELECT v.id,v.project_id,s.prefix::text FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id=s.vpc_id
+             WHERE s.id=$1 AND ($3::text IS NULL OR v.project_id=$3) AND s.vni IS NOT NULL AND NOT s.external_dhcp
                AND NOT EXISTS (
                  SELECT 1 FROM unnest($2::text[]) AS r(prefix) WHERE r.prefix::cidr && s.prefix
                )",
-                &[&subnet, &config.reserved_networks],
+                &[&subnet, &config.reserved_networks, &project],
             )?
             .context("the VKS subnet has no eligible IPv4 prefix")?;
-        Ok(row.get(0))
+        Ok((row.get(0),row.get(1),row.get(2)))
     })
     .await?
 }
@@ -184,6 +186,41 @@ pub(super) async fn verify_management_address(
         "Kubernetes InternalIP differs from the worker management DHCP lease"
     );
     Ok(())
+}
+
+pub(super) async fn reserved_data_address(job: &Job, port: Uuid) -> Result<(Uuid, Uuid, Ipv4Addr)> {
+    let job_id = job.id;
+    task::spawn_blocking(move || -> Result<_> {
+        let row = crate::storage::connect()?.query_opt(
+            "SELECT v.id,p.subnet_id,host(p.address) FROM vmotter.network_ports p
+             JOIN vmotter.jobs j ON j.network_port_id=p.id
+             JOIN vmotter.worker_group g ON g.id=j.worker_group_id AND g.subnet_id=p.subnet_id
+                  AND g.project_id=j.project_id AND g.subnet_worker=j.host
+             JOIN vmotter.subnets s ON s.id=p.subnet_id JOIN vmotter.vpcs v ON v.id=s.vpc_id AND v.project_id=j.project_id
+             JOIN vmotter.network_port_bindings b ON b.port_id=p.id AND b.vm_id::text=j.result->>'id'
+             JOIN vmotter.fleet_hosts h ON h.id=b.host_id AND h.worker_name=j.host
+             WHERE p.id=$1 AND j.id=$2 AND j.deletion_state IS NULL
+               AND NOT s.external_dhcp AND s.vni IS NOT NULL AND p.released_at IS NULL AND p.withdrawn_at IS NULL",
+            &[&port,&job_id],
+        )?.context("the managed VKS worker has no matching data NIC reservation")?;
+        Ok((row.get(0), row.get(1), row.get::<_, String>(2).parse()?))
+    }).await?
+}
+
+pub(super) async fn confirm_placement(
+    app: &App, cluster: &worker_cluster::Cluster, job: &Job, vm: Uuid,
+    member: &worker_cluster::Member, port: Uuid, allow_update: bool,
+) -> Result<bool> {
+    verify_management_address(app, job, vm, member).await?;
+    let (vpc, subnet, _) = reserved_data_address(job, port).await?;
+    let data_confirmed = allow_update && task::spawn_blocking(move || edge::managed_lease_confirmed(port)).await??;
+    let placement = worker_cluster::Placement {
+        project: &job.project_id,
+        group: job.worker_group_id.as_deref().context("managed VKS worker group is missing")?,
+        vpc,
+        subnet,
+    };
+    cluster.confirm_placement(&job.name, vm, member, &placement, data_confirmed).await
 }
 
 pub(super) async fn verify_workload_guard(app: &App) -> Result<()> {
@@ -223,8 +260,8 @@ pub(super) async fn verify(app: &App, subnet: Uuid) -> Result<()> {
         .as_ref()
         .context("VKS cluster is unavailable")?;
     let args = ["-n", CILIUM_NAMESPACE, "ciliumnodeconfigs.v2.cilium.io"];
-    let (prefix, live, ()) = tokio::try_join!(
-        prefix(app, subnet),
+    let ((_, _, prefix), live, ()) = tokio::try_join!(
+        prefix(app, subnet, Some(jobs::DEFAULT_PROJECT)),
         gateway.get(cluster.kubectl_path(), &args),
         verify_workload_guard(app),
     )?;
@@ -235,17 +272,34 @@ pub(super) async fn verify(app: &App, subnet: Uuid) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn manifest(
-    State(app): State<App>,
-    Path(subnet): Path<Uuid>,
-) -> Result<Json<Value>, ApiError> {
-    let prefix = prefix(&app, subnet).await.map_err(|error| {
+pub(super) async fn verify_project_subnet(app: &App, project: &str, subnet: Uuid) -> Result<()> {
+    let (vpc, _, prefix) = prefix(app, subnet, Some(project)).await?;
+    ensure!(app.config.project_access.as_ref().is_some_and(|access| access.worker_vpcs.contains(&vpc)),
+        "the VPC is not approved for independent VKS workers");
+    let gateway = app.config.project_gateway.as_ref().context("Cilium observer is unavailable")?;
+    let cluster = app.config.worker_cluster.as_ref().context("VKS cluster is unavailable")?;
+    let args = ["-n", CILIUM_NAMESPACE, "ciliumnodeconfigs.v2.cilium.io"];
+    let (live, _) = tokio::try_join!(gateway.get(cluster.kubectl_path(), &args),
+        super::project_access::verify_vpc_policies(app, project, vpc))?;
+    ensure!(verified_profile(&live, subnet, &prefix), "Cilium does not match the project data subnet");
+    Ok(())
+}
+
+async fn profile_scope(app: &App, subnet: Uuid) -> Result<(Uuid,String,String), ApiError> {
+    prefix(app, subnet, None).await.map_err(|error| {
         eprintln!("VMOtter VKS subnet {subnet}: {error:#}");
         (
             StatusCode::CONFLICT,
             "Configure an eligible VKS data subnet before generating its Cilium profile.",
         )
-    })?;
+    })
+}
+
+pub(super) async fn manifest(
+    State(app): State<App>,
+    Path(subnet): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let (_, _, prefix) = profile_scope(&app, subnet).await?;
     Ok(Json(profile(subnet, &prefix)))
 }
 
@@ -253,10 +307,12 @@ pub(super) async fn bundle(
     State(app): State<App>,
     Path(subnet): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
-    let Json(node_profile) = manifest(State(app.clone()), Path(subnet)).await?;
+    let (vpc, project, prefix) = profile_scope(&app, subnet).await?;
+    let namespace = if project == jobs::DEFAULT_PROJECT { PROJECT_NAMESPACE.to_owned() }
+        else { super::vks_project_policy::namespace(vpc) };
     Ok(Json(json!({
         "apiVersion": "v1", "kind": "List",
-        "items": [node_profile, workload_guard(&app.config.reserved_networks)]
+        "items": [profile(subnet, &prefix), workload_guard(&namespace, &app.config.reserved_networks)]
     })))
 }
 
@@ -303,7 +359,7 @@ mod tests {
     #[test]
     fn workload_guard_pins_public_management_ranges_and_preserves_project_dns_policy() {
         let reserved = vec!["198.51.100.60/32".to_owned()];
-        let guard = workload_guard(&reserved);
+        let guard = workload_guard(PROJECT_NAMESPACE, &reserved);
         assert!(matches_workload_guard(&guard, &reserved));
         assert!(
             guard["spec"]["egressDeny"][1]["toCIDR"]

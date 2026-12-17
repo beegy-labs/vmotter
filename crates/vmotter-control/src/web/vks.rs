@@ -1,6 +1,8 @@
 use super::*;
 
-pub(super) async fn worker_cluster_status(State(app): State<App>) -> Json<Value> {
+pub(super) async fn worker_cluster_status(State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+) -> Json<Value> {
     let Some(cluster) = &app.config.worker_cluster else {
         return Json(serde_json::json!({ "configured": false, "worker_join_enabled": false }));
     };
@@ -9,6 +11,9 @@ pub(super) async fn worker_cluster_status(State(app): State<App>) -> Json<Value>
         .await
         .inspect_err(|error| eprintln!("VMOtter Kubernetes worker cluster: {error:#}"))
         .ok();
+    if project != jobs::DEFAULT_PROJECT {
+        return Json(serde_json::json!({"configured": true, "reachable":version.is_some()}));
+    }
     let mut status = serde_json::json!({
         "configured": true,
         "worker_join_enabled": app.worker_join_enabled(),
@@ -49,8 +54,10 @@ impl GroupQuery {
     }
 }
 
-pub(super) async fn list_groups() -> Result<Json<Vec<Value>>, ApiError> {
-    task::spawn_blocking(worker_group::list)
+pub(super) async fn list_groups(
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    task::spawn_blocking(move || worker_group::list(&project))
         .await
         .map_err(internal)?
         .map(Json)
@@ -60,9 +67,13 @@ pub(super) async fn list_groups() -> Result<Json<Vec<Value>>, ApiError> {
 pub(super) async fn get_worker_group(
     State(app): State<App>,
     Query(query): Query<GroupQuery>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
 ) -> Result<Json<Value>, ApiError> {
     let name = query.name()?;
-    let group = task::spawn_blocking(move || worker_group::status(&name))
+    let scoped = project != jobs::DEFAULT_PROJECT;
+    let configured = app.worker_join_enabled() && (project == jobs::DEFAULT_PROJECT
+        || app.config.project_access.as_ref().is_some_and(|settings| !settings.worker_vpcs.is_empty()));
+    let group = task::spawn_blocking(move || worker_group::status(&project, &name))
         .await
         .map_err(internal)?
         .map_err(internal)?;
@@ -80,11 +91,23 @@ pub(super) async fn get_worker_group(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let mut state = serde_json::to_value(group).map_err(internal)?;
+    if scoped && let Some(nodes) = state["nodes"].as_array_mut() {
+        for node in nodes {
+            node["host"] = Value::Null;
+            if let Some(vm) = node["result"]["id"].as_str() {
+                node["result"] = serde_json::json!({"id":vm});
+            } else { node["result"] = Value::Null; }
+            for field in ["worker_node_error", "deletion_error", "error"] {
+                if !node[field].is_null() { node[field] = serde_json::json!("Worker operation failed."); }
+            }
+        }
+    }
     Ok(Json(serde_json::json!({
-        "state": group,
+        "state": state,
         "releases": releases,
         "upgrade_targets": upgrade_targets,
-        "configured": app.worker_join_enabled(),
+        "configured": configured,
     })))
 }
 
@@ -95,17 +118,20 @@ pub(super) struct WorkerUpgradeTarget {
 
 pub(super) async fn get_worker_rollout(
     Query(query): Query<GroupQuery>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
 ) -> Result<Json<Option<worker_rollout::Rollout>>, ApiError> {
     let name = query.name()?;
-    task::spawn_blocking(move || worker_rollout::latest(&name))
+    task::spawn_blocking(move || worker_rollout::latest(&project, &name))
         .await
         .map_err(internal)?
         .map(Json)
         .map_err(internal)
 }
 
-pub(super) async fn resume_worker_rollout(Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
-    if task::spawn_blocking(move || worker_rollout::resume(id))
+pub(super) async fn resume_worker_rollout(Path(id): Path<Uuid>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+) -> Result<StatusCode, ApiError> {
+    if task::spawn_blocking(move || worker_rollout::resume(id, &project))
         .await
         .map_err(internal)?
         .map_err(internal)?
@@ -119,13 +145,21 @@ pub(super) async fn resume_worker_rollout(Path(id): Path<Uuid>) -> Result<Status
 pub(super) async fn start_worker_rollout(
     State(app): State<App>,
     Query(query): Query<GroupQuery>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Json(target): Json<WorkerUpgradeTarget>,
 ) -> Result<Json<worker_rollout::Rollout>, ApiError> {
     app.require_worker_join()?;
     let config = app.config.clone();
     let name = query.name()?;
+    if project != jobs::DEFAULT_PROJECT {
+        let (owner, group_name) = (project.clone(), name.clone());
+        let subnet = task::spawn_blocking(move || worker_group::status(&owner, &group_name)).await
+            .map_err(internal)?.map_err(internal)?.group.and_then(|group| group.subnet_id)
+            .ok_or((StatusCode::NOT_FOUND, "VKS worker group not found."))?;
+        verify_project_worker_network(&app, &project, subnet).await?;
+    }
     task::spawn_blocking(move || {
-        worker_rollout::start(&config.worker_releases, &target.release_id, &name)
+        worker_rollout::start(&config.worker_releases, &target.release_id, &project, &name)
     })
     .await
     .map_err(internal)?
@@ -143,9 +177,10 @@ pub(super) async fn worker_upgrade_plan(
     State(app): State<App>,
     Query(target): Query<WorkerUpgradeTarget>,
     Query(query): Query<GroupQuery>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
 ) -> Result<Json<Vec<String>>, ApiError> {
     let name = query.name()?;
-    let state = task::spawn_blocking(move || worker_group::status(&name))
+    let state = task::spawn_blocking(move || worker_group::status(&project, &name))
         .await
         .map_err(internal)?
         .map_err(internal)?;
@@ -170,20 +205,27 @@ pub(super) async fn worker_upgrade_plan(
 pub(super) async fn set_worker_group(
     State(app): State<App>,
     Query(query): Query<GroupQuery>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Json(input): Json<DesiredWorkerGroup>,
 ) -> Result<StatusCode, ApiError> {
     app.require_worker_join()?;
     let create = query.create;
     let name = query.name()?;
+    let scoped = project != jobs::DEFAULT_PROJECT;
+    if scoped && (input.subnet_id.is_none() || !crate::identity::project_accounts::valid_slug(&name)) {
+        return Err((StatusCode::BAD_REQUEST, "Choose a worker group name and a VKS subnet in this project."));
+    }
     let placement = if let Some(subnet) = input.subnet_id {
         let worker = super::managed_network::vks_worker(&app.config, subnet).ok_or((
             StatusCode::CONFLICT,
             "VKS requires an Edge-managed data subnet and a separate Worker management network.",
         ))?;
-        super::project_gateway::verified_node_port(&app, subnet).await.map_err(|error| {
+        if scoped {
+            verify_project_worker_network(&app, &project, subnet).await?;
+        } else { super::project_gateway::verified_node_port(&app, subnet).await.map_err(|error| {
             eprintln!("VMOtter VKS subnet {subnet}: {error:#}");
             (StatusCode::CONFLICT, "Apply the Cilium profile and configure the VKS Gateway before using this data subnet.")
-        })?;
+        })?; }
         Some((subnet, worker.to_owned()))
     } else { None };
     if input.desired_count < 0 || (create && input.desired_count == 0) {
@@ -202,8 +244,21 @@ pub(super) async fn set_worker_group(
         ))?
         .image
         .clone();
+    if let Some((_, worker)) = &placement
+        && !app
+            .config
+            .workers
+            .get(worker)
+            .is_some_and(|node| node.images.contains_key(&image))
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Install the selected worker release image on the Worker assigned to this data subnet.",
+        ));
+    }
     let applied = task::spawn_blocking(move || {
         worker_group::set_desired(
+            &project,
             &name,
             create,
             &input.release_id,
@@ -225,6 +280,13 @@ pub(super) async fn set_worker_group(
         ));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn verify_project_worker_network(app: &App, project: &str, subnet: Uuid) -> Result<(), ApiError> {
+    super::vks_network::verify_project_subnet(app, project, subnet).await.map_err(|error| {
+        eprintln!("VMOtter project VKS subnet {subnet}: {error:#}");
+        (StatusCode::CONFLICT, "Verify the VKS data subnet and the project policies before provisioning workers.")
+    })
 }
 
 pub(super) async fn list_worker_releases(State(app): State<App>) -> Json<worker_releases::Catalog> {

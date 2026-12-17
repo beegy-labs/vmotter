@@ -46,11 +46,13 @@ pub(crate) fn previous_host(
         .map(|row| row.get(0)))
 }
 
-pub(crate) fn latest(name: &str) -> Result<Option<Rollout>> {
+pub(crate) fn latest(project: &str, name: &str) -> Result<Option<Rollout>> {
+    let group = crate::worker_group::group_id(project, name);
     Ok(crate::storage::connect()?
         .query_opt(
-            "SELECT * FROM vmotter.worker_rollouts WHERE group_id=$1 ORDER BY created_at DESC, id DESC LIMIT 1",
-            &[&name],
+            "SELECT r.* FROM vmotter.worker_rollouts r JOIN vmotter.worker_group g ON g.id=r.group_id
+             WHERE r.group_id=$1 AND g.project_id=$2 ORDER BY r.created_at DESC, r.id DESC LIMIT 1",
+            &[&group,&project],
         )?
         .map(Rollout::from))
 }
@@ -72,15 +74,16 @@ pub(crate) fn active(tx: &mut Transaction<'_>) -> Result<Option<Rollout>> {
         .map(Rollout::from))
 }
 
-pub(crate) fn start(catalog: &Catalog, target: &str, name: &str) -> Result<Rollout> {
+pub(crate) fn start(catalog: &Catalog, target: &str, project: &str, display: &str) -> Result<Rollout> {
+    let name = crate::worker_group::group_id(project, display);
     let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     tx.query_one("SELECT pg_advisory_xact_lock(197011, 5)", &[])?;
     let group = tx
         .query_opt(
             "SELECT release_id, desired_count FROM vmotter.worker_group
-         WHERE id=$1 AND template_id IS NOT NULL FOR UPDATE",
-            &[&name],
+         WHERE id=$1 AND project_id=$2 AND template_id IS NOT NULL FOR UPDATE",
+            &[&name,&project],
         )?
         .context("configure the worker group and VM template first")?;
     if let Some(existing) = active(&mut tx)? {
@@ -118,11 +121,13 @@ pub(crate) fn start(catalog: &Catalog, target: &str, name: &str) -> Result<Rollo
 }
 
 /// Plans at most one extra VM while the group row is locked.
-pub(crate) fn advance(catalog: &Catalog, server: &str) -> Result<()> {
+pub(crate) fn advance(catalog: &Catalog, server: &str, approved_vpcs: &std::collections::BTreeSet<Uuid>) -> Result<()> {
     let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     let Some(group) = tx.query_opt(
-        "SELECT template_id, vcpus, memory_mib, root_disk_gib, data_disk_gib, subnet_id, subnet_worker FROM vmotter.worker_group WHERE id = (SELECT group_id FROM vmotter.worker_rollouts WHERE NOT completed) FOR UPDATE",
+        "SELECT g.template_id,g.vcpus,g.memory_mib,g.root_disk_gib,g.data_disk_gib,g.subnet_id,g.subnet_worker,g.project_id,s.vpc_id
+         FROM vmotter.worker_group g LEFT JOIN vmotter.subnets s ON s.id=g.subnet_id
+         WHERE g.id=(SELECT group_id FROM vmotter.worker_rollouts WHERE NOT completed) FOR UPDATE OF g",
         &[],
     )?
     else {
@@ -131,6 +136,12 @@ pub(crate) fn advance(catalog: &Catalog, server: &str) -> Result<()> {
     let Some(run) = active(&mut tx)? else {
         return Ok(());
     };
+    let project: String = group.get(7);
+    if project != jobs::DEFAULT_PROJECT && !group.get::<_,Option<Uuid>>(8).is_some_and(|vpc| approved_vpcs.contains(&vpc)) {
+        tx.execute("UPDATE vmotter.worker_rollouts SET message='Waiting for project VKS worker approval' WHERE id=$1", &[&run.id])?;
+        tx.commit()?;
+        return Ok(());
+    }
     let release_id = run
         .releases
         .get(usize::try_from(run.stage)?)
@@ -205,6 +216,7 @@ pub(crate) fn advance(catalog: &Catalog, server: &str) -> Result<()> {
                         data_disk_gib: group.get::<_, i32>(4).try_into()?,
                     },
                     LaunchOptions {
+                        project_id: Some(project),
                         template_id,
                         worker_release_id: Some(release_id.clone()),
                         worker_group_id: Some(run.group_id.clone()),
@@ -324,12 +336,13 @@ pub(crate) fn record_retirement(
     Ok(())
 }
 
-pub(crate) fn resume(id: Uuid) -> Result<bool> {
+pub(crate) fn resume(id: Uuid, project: &str) -> Result<bool> {
     let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     let run = tx.query_opt(
-        "SELECT id FROM vmotter.worker_rollouts WHERE id = $1 AND NOT completed FOR UPDATE",
-        &[&id],
+        "SELECT r.id FROM vmotter.worker_rollouts r JOIN vmotter.worker_group g ON g.id=r.group_id
+         WHERE r.id=$1 AND g.project_id=$2 AND NOT r.completed FOR UPDATE OF r",
+        &[&id,&project],
     )?;
     if run.is_none() {
         return Ok(false);

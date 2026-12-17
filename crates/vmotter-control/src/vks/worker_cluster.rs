@@ -11,6 +11,10 @@ use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 const MEMBER_LABEL: &str = "vmotter.io/worker";
 pub(crate) const DATA_SUBNET_LABEL: &str = "vmotter.io/vks-subnet";
+pub(crate) const PLACEMENT_PROJECT_LABEL: &str = "vmotter.io.node-restriction.kubernetes.io/project";
+pub(crate) const PLACEMENT_GROUP_LABEL: &str = "vmotter.io.node-restriction.kubernetes.io/worker-group";
+pub(crate) const PLACEMENT_VPC_LABEL: &str = "vmotter.io.node-restriction.kubernetes.io/vpc";
+pub(crate) const PLACEMENT_SUBNET_LABEL: &str = "vmotter.io.node-restriction.kubernetes.io/subnet";
 const POOL_LABEL: &str = "apps.openyurt.io/nodepool";
 const DRAIN_BLOCKED: &str = "A PodDisruptionBudget is blocking worker drain";
 
@@ -141,6 +145,28 @@ pub(crate) struct Member {
     pub(crate) uid: String,
     pub(crate) ready: bool,
     pub(crate) internal_ipv4: Option<Ipv4Addr>,
+}
+
+pub(crate) struct Placement<'a> {
+    pub(crate) project: &'a str,
+    pub(crate) group: &'a str,
+    pub(crate) vpc: uuid::Uuid,
+    pub(crate) subnet: uuid::Uuid,
+}
+
+impl Placement<'_> {
+    fn labels(&self) -> [(&'static str, String); 4] {
+        [
+            (PLACEMENT_PROJECT_LABEL, self.project.to_owned()),
+            (PLACEMENT_GROUP_LABEL, self.group.to_owned()),
+            (PLACEMENT_VPC_LABEL, self.vpc.to_string()),
+            (PLACEMENT_SUBNET_LABEL, self.subnet.to_string()),
+        ]
+    }
+
+    pub(crate) fn matches(&self, labels: &Value) -> bool {
+        self.labels().iter().all(|(key, value)| labels[*key] == *value)
+    }
 }
 
 impl Cluster {
@@ -487,18 +513,40 @@ impl Cluster {
                         condition["type"] == "Ready" && condition["status"] == "True"
                     })
                 });
-        let mut internal_ipv4 = node["status"]["addresses"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|entry| entry["type"] == "InternalIP")
-            .filter_map(|entry| entry["address"].as_str()?.parse::<Ipv4Addr>().ok());
-        let first_address = internal_ipv4.next();
         Ok(Some(Member {
             uid: uid.to_owned(),
             ready,
-            internal_ipv4: first_address.filter(|_| internal_ipv4.next().is_none()),
+            internal_ipv4: node_internal_ipv4(&node),
         }))
+    }
+
+    pub(crate) async fn confirm_placement(
+        &self, name: &str, vm: uuid::Uuid, member: &Member, placement: &Placement<'_>, allow_patch: bool,
+    ) -> Result<bool> {
+        let output = self.kubectl(&["get", "node", name, "-o", "json"]).await?;
+        let node: Value = serde_json::from_slice(&output).context("decode Kubernetes Node placement")?;
+        let labels = &node["metadata"]["labels"];
+        ensure!(
+            node["metadata"]["uid"] == member.uid && node["metadata"]["deletionTimestamp"].is_null()
+                && labels[MEMBER_LABEL] == vm.to_string()
+                && labels["vmotter.io/worker-group"] == placement.group
+                && labels[DATA_SUBNET_LABEL] == placement.subnet.to_string()
+                && labels[POOL_LABEL] == self.node_pool
+                && labels.get("node-role.kubernetes.io/control-plane").is_none()
+                && labels.get("node-role.kubernetes.io/master").is_none()
+                && member.internal_ipv4.is_some() && node_internal_ipv4(&node) == member.internal_ipv4,
+            "the Node identity or placement changed before verification"
+        );
+        if placement.matches(labels) { return Ok(true); }
+        let expected = placement.labels();
+        ensure!(expected.iter().all(|(key,value)| labels.get(key).is_none_or(|actual| actual == value)),
+            "the Node has conflicting protected placement labels");
+        if !allow_patch { return Ok(false); }
+        let version = node["metadata"]["resourceVersion"].as_str().context("missing Kubernetes Node resource version")?;
+        let entries = expected.map(|(key, value)| format!("{key}={value}"));
+        self.kubectl(&["label", "node", name, &entries[0], &entries[1], &entries[2], &entries[3], "--overwrite",
+            "--resource-version", version]).await?;
+        Ok(false)
     }
 
     pub(crate) async fn drain(&self, name: &str, vm: uuid::Uuid, uid: &str) -> Result<()> {
@@ -681,6 +729,14 @@ impl Cluster {
     }
 }
 
+fn node_internal_ipv4(node: &Value) -> Option<Ipv4Addr> {
+    let mut addresses = node["status"]["addresses"].as_array().into_iter().flatten()
+        .filter(|entry| entry["type"] == "InternalIP")
+        .filter_map(|entry| entry["address"].as_str()?.parse::<Ipv4Addr>().ok());
+    let first = addresses.next()?;
+    addresses.next().is_none().then_some(first)
+}
+
 fn kubeadm_configuration_version(configuration: &str) -> Option<&str> {
     configuration
         .lines()
@@ -743,6 +799,50 @@ mod tests {
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn protected_placement_requires_a_current_identity_and_observed_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let vm = Uuid::new_v4();
+        let subnet = Uuid::new_v4();
+        let member = Member { uid: Uuid::new_v4().to_string(), ready: true, internal_ipv4: Some("192.0.2.10".parse().unwrap()) };
+        let placement = Placement { project: "project-a", group: "group-a", vpc: Uuid::new_v4(), subnet };
+        let mut node = json!({
+            "metadata": {"uid": member.uid, "resourceVersion": "41", "labels": {
+                (MEMBER_LABEL):vm, (DATA_SUBNET_LABEL):subnet, (POOL_LABEL):"test", "vmotter.io/worker-group":"group-a"
+            }},
+            "status":{"addresses":[{"type":"InternalIP","address":"192.0.2.10"}]}
+        });
+        let kubeconfig = dir.path().join("node.json");
+        let updates = dir.path().join("updates");
+        fs::write(&kubeconfig, node.to_string()).unwrap();
+        let kubectl = executable(dir.path(), "kubectl", &format!(
+            "case \" $* \" in\n*' get node '*) cat '{}' ;;\n*' label node '*) printf '%s\\n' \"$*\" >> '{}' ;;\n*) exit 1 ;;\nesac",
+            kubeconfig.display(), updates.display()
+        ));
+        let cluster = Cluster {
+            kubeconfig, kubectl, node_pool: "test".into(), preferred_host: None,
+            node_ip_interface: None, require_finalized_kubeadm_version: false, join: None,
+        };
+        assert!(!cluster.confirm_placement("worker",vm,&member,&placement,false).await.unwrap());
+        assert!(!updates.exists());
+        assert!(!cluster.confirm_placement("worker",vm,&member,&placement,true).await.unwrap());
+        let update = fs::read_to_string(&updates).unwrap();
+        assert!(update.contains("--resource-version 41"));
+        for (key, value) in placement.labels() {
+            assert!(update.contains(&format!("{key}={value}")));
+            node["metadata"]["labels"][key] = json!(value);
+        }
+        fs::write(&cluster.kubeconfig,node.to_string()).unwrap();
+        assert!(cluster.confirm_placement("worker",vm,&member,&placement,false).await.unwrap());
+        node["metadata"]["labels"][PLACEMENT_PROJECT_LABEL] = json!("other");
+        fs::write(&cluster.kubeconfig,node.to_string()).unwrap();
+        assert!(cluster.confirm_placement("worker",vm,&member,&placement,true).await.is_err());
+        node["metadata"]["uid"] = json!(Uuid::new_v4());
+        fs::write(&cluster.kubeconfig,node.to_string()).unwrap();
+        assert!(cluster.confirm_placement("worker",vm,&member,&placement,true).await.is_err());
+        assert_eq!(fs::read_to_string(&updates).unwrap(),update);
     }
 
     #[tokio::test]
