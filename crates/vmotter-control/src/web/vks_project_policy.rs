@@ -317,6 +317,36 @@ pub(super) async fn bundle(
     let hostname = super::project_gateway::vpc_hostname(&app.config, vpc.id);
     let mut bundle = manifests(&vpc.project, vpc.id, &app.config.reserved_networks, hostname);
     if let Some(hostname) = hostname {
+        let (name, suffix) = (hostname.to_owned(), private_balancer_suffix(&app.config).map(str::to_owned));
+        let zone = app.config.cloudflare_zone.clone();
+        let in_use = task::spawn_blocking(move || -> Result<_> {
+            let mut db = crate::storage::connect()?;
+            let (_, desired) = edge::read_policy(&mut db)?;
+            Ok(desired.has_http_hostname(&name)
+                || suffix.as_deref().is_some_and(|suffix| desired.private_load_balancer_names(suffix)
+                    .any(|hostname| hostname == name))
+                || db.query(
+                    "SELECT j.public_hostname,j.public_dns_label,r.name,j.ssh_tls_enabled
+                     FROM vmotter.jobs j
+                     LEFT JOIN vmotter.network_ports p ON p.id=j.network_port_id
+                     LEFT JOIN vmotter.subnets s ON s.id=p.subnet_id
+                     LEFT JOIN vmotter.network_regions r ON r.id=s.region_id
+                     WHERE j.deletion_state IS DISTINCT FROM 'deleted'
+                       AND (j.public_hostname=$1 OR (j.ssh_tls_enabled
+                         AND j.public_dns_label=split_part($1,'.',1)))",
+                    &[&name],
+                )?.into_iter().any(|job| {
+                    job.get::<_, Option<String>>(0).as_deref() == Some(&name)
+                        || (job.get::<_, bool>(3) && super::public_ssh::hostname(
+                            &job.get::<_, String>(1),
+                            job.get::<_, Option<String>>(2).as_deref(),
+                            zone.as_deref(),
+                        ).as_deref() == Some(&name))
+                }))
+        }).await.map_err(internal)?.map_err(internal)?;
+        if in_use {
+            return Err((StatusCode::CONFLICT, "The VKS Gateway hostname is already assigned to a VM or load balancer."));
+        }
         super::project_gateway::extend_vpc_bundle(&mut bundle, vpc.id, hostname);
     }
     if super::project_internet::vpc_enabled(&app, vpc.id) {

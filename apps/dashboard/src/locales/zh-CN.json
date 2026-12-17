@@ -4,6 +4,8 @@
   "Waiting for Edge to route traffic to the replacement worker": "正在等待 Edge 将流量转发到替换工作节点",
   "Waiting for a compatible Kubernetes API version": "正在等待兼容的 Kubernetes API 版本",
   "Waiting for local volume data migration": "正在等待本地卷数据迁移",
+  "This hostname is reserved for a VKS Gateway.": "此主机名已为 VKS Gateway 保留。",
+  "The VKS Gateway hostname is already assigned to a VM or load balancer.": "VKS Gateway 主机名已分配给虚拟机或负载均衡器。",
   "Worker operation failed.": "工作节点操作失败。",
   "Existing Kubernetes bootstrap files do not match the managed worker.": "现有 Kubernetes 加入文件与此受管工作节点的信息不匹配。",
   "VKS worker group not found.": "找不到 VKS 工作组。",

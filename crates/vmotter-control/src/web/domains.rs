@@ -133,6 +133,7 @@ pub(super) struct RegionSettings {
 }
 
 pub(super) async fn save_dns_region(
+    State(app): State<App>,
     Json(input): Json<RegionSettings>,
 ) -> Result<StatusCode, ApiError> {
     let region = input.region.trim().to_owned();
@@ -142,10 +143,18 @@ pub(super) async fn save_dns_region(
             "Use a lowercase DNS label for the region.",
         ));
     }
-    task::spawn_blocking(move || crate::networking::settings::save_dns_region(&region))
+    let gateway_names: Vec<_> = app.config.project_gateway.iter()
+        .flat_map(|gateway| gateway.hostnames()).map(str::to_owned).collect();
+    task::spawn_blocking(move || crate::networking::settings::save_dns_region(&region, &gateway_names))
         .await
         .map_err(internal)?
-        .map_err(internal)?;
+        .map_err(|error| {
+            if error.is::<edge::GatewayHostnameConflict>() {
+                super::edge_routes::GATEWAY_HOSTNAME_CONFLICT
+            } else {
+                internal(error)
+            }
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 

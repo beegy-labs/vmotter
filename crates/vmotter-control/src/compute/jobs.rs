@@ -151,6 +151,7 @@ pub(crate) struct LaunchOptions {
     pub(crate) worker_group_id: Option<String>,
     pub(crate) monitoring_slot: Option<i32>,
     pub(crate) public_zone: Option<String>,
+    pub(crate) gateway_hostnames: std::collections::BTreeSet<String>,
     pub(crate) public_http_port: Option<u16>,
 }
 
@@ -210,12 +211,18 @@ pub(crate) fn queue_sized_in(
         "host, name, and image must be nonempty"
     );
     let id = Uuid::new_v4();
-    let (private_dns_label, public_dns_label) = crate::dns::new_labels();
     let region = crate::networking::settings::locked_dns_region(transaction)?;
-    let public_hostname = options
-        .public_zone
-        .as_ref()
-        .map(|zone| crate::dns::public_name(&public_dns_label, region.as_deref(), zone));
+    let (private_dns_label, public_dns_label, public_hostname) = (0..3)
+        .find_map(|_| {
+            let (private, public) = crate::dns::new_labels();
+            let hostname = options.public_zone.as_ref()
+                .map(|zone| crate::dns::public_name(&public, region.as_deref(), zone));
+            if hostname.as_ref().is_some_and(|hostname| options.gateway_hostnames.contains(hostname)) {
+                return None;
+            }
+            Some((private, public, hostname))
+        })
+        .context("could not allocate a public hostname outside the configured VKS Gateways")?;
     let public_http_port = options.public_http_port.map(i32::from);
     let inserted = transaction.execute(
         "INSERT INTO vmotter.jobs (id, request_id, host, name, image, vcpus, memory_mib, automatic, lan,

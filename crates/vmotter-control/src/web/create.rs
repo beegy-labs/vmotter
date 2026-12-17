@@ -168,6 +168,8 @@ pub(super) async fn create_job(
         worker_group_id: None,
         monitoring_slot: None,
         public_zone: if internal_only { None } else { public_zone },
+        gateway_hostnames: app.config.project_gateway.iter()
+            .flat_map(|gateway| gateway.hostnames()).map(str::to_owned).collect(),
         public_http_port: input
             .publish_http
             .then_some(input.public_http_port.unwrap_or(default_port)),

@@ -22,6 +22,7 @@ pub(super) async fn change(
     }
     let managed_subnets = super::edge_routes::balancer_subnets(&app.config);
     let zone = app.config.cloudflare_zone.clone();
+    let config = app.config.clone();
     task::spawn_blocking(move || -> Result<_, ApiError> {
         let mut db = crate::storage::connect().map_err(internal)?;
         let mut tx = db.transaction().map_err(internal)?;
@@ -46,6 +47,9 @@ pub(super) async fn change(
             let hostname = if managed {
                 hostname(&job.get::<_, String>(2), region.as_deref(), zone.as_deref())
             } else { job.get(0) };
+            if hostname.as_deref().is_some_and(|hostname| super::edge_routes::gateway_hostname(&config, hostname)) {
+                return Err(super::edge_routes::GATEWAY_HOSTNAME_CONFLICT);
+            }
             let addresses = crate::networking::settings::regional_ingress().map_err(internal)?;
             if hostname.is_none() || !region.as_ref().and_then(|region| addresses.get(region)).is_some_and(std::net::IpAddr::is_ipv4) {
                 return Err((StatusCode::CONFLICT, "Configure an IPv4 public address for this instance's region."));

@@ -61,7 +61,7 @@ Add this top-level stanza to the controller configuration after configuring the 
 }
 ```
 
-The exact hostnames must match the Route admission configuration and the Edge's allowed hostname suffix. The VMOtter controller returns these routes in the Edge snapshot after matching the worker's Kubernetes UID and libvirt VM ID to a current, unambiguous DHCP lease. Manual Edge routes with the same hostname retain precedence. The controller removes discovered routes from the next successful policy response when it cannot verify Gateway state. When a route exists without an eligible worker address, its empty upstream returns HTTP 503 after Edge applies the snapshot.
+The exact hostnames must match the Route admission configuration and the Edge's allowed hostname suffix. The VMOtter controller returns these routes in the Edge snapshot after matching the worker's Kubernetes UID and libvirt VM ID to a current, unambiguous DHCP lease. The configured Gateway names are reserved against new VM and load-balancer routes. If an existing rule already occupies a name, choose another name or remove the conflict before provisioning the Gateway. The controller removes discovered routes from the next successful policy response when it cannot verify Gateway state. When a route exists without an eligible worker address, its empty upstream returns HTTP 503 after Edge applies the snapshot.
 
 Accepted routes also need at least one ready EndpointSlice address for a referenced Service before they receive worker targets. When none are ready, or the EndpointSlices cannot be read, the Edge returns HTTP 503 for that route and preserves its DNS record while the route remains assigned.
 

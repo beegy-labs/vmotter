@@ -35,7 +35,7 @@ pub(crate) fn enabled() -> bool {
     true
 }
 
-fn private_load_balancer_name(hostname: &str, suffix: &str) -> String {
+pub(crate) fn private_load_balancer_name(hostname: &str, suffix: &str) -> String {
     let label = hostname.split('.').next().expect("valid hostname");
     format!("{label}.private.{suffix}")
 }
@@ -155,6 +155,10 @@ impl Desired {
             )
     }
 
+    pub(crate) fn has_manual_http_hostname(&self, hostname: &str) -> bool {
+        self.http.iter().any(|rule| !rule.managed && rule.hostname == hostname)
+    }
+
     pub(crate) fn has_http_hostname(&self, hostname: &str) -> bool {
         self.http.iter().any(|rule| rule.hostname == hostname)
             || self
@@ -203,15 +207,10 @@ impl Desired {
     }
 
     pub(crate) fn merge_gateway_routes(&self, policy: &mut Policy, routes: Vec<HttpLoadBalancer>) {
-        let occupied: BTreeSet<&str> = self
-            .http
-            .iter()
-            .map(|rule| rule.hostname.as_str())
-            .chain(
-                self.load_balancers
-                    .iter()
-                    .map(|pool| pool.hostname.as_str()),
-            )
+        let occupied: BTreeSet<String> = self.http.iter().map(|route| route.hostname.clone())
+            .chain(policy.load_balancers.iter().flat_map(|pool| {
+                std::iter::once(pool.hostname.clone()).chain(pool.private_hostname.clone())
+            }))
             .collect();
         let capacity =
             MAX_ROUTES.saturating_sub(self.http.len() + self.tcp.len() + self.load_balancers.len());
@@ -465,7 +464,18 @@ pub(crate) fn read_policy(db: &mut postgres::Client) -> Result<(i64, Desired)> {
     Ok((row.get(0), desired))
 }
 
-pub(crate) fn save(mut desired: Desired) -> Result<()> {
+#[derive(Debug)]
+pub(crate) struct GatewayHostnameConflict;
+
+impl std::fmt::Display for GatewayHostnameConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "this hostname is reserved for a VKS Gateway")
+    }
+}
+
+impl std::error::Error for GatewayHostnameConflict {}
+
+pub(crate) fn save(mut desired: Desired, gateway_hostnames: &BTreeSet<String>) -> Result<()> {
     let mut client = crate::storage::connect()?;
     let mut tx = client.transaction()?;
     let current = locked_policy(&mut tx)?;
@@ -487,6 +497,12 @@ pub(crate) fn save(mut desired: Desired) -> Result<()> {
         .filter(|rule| !rule.managed)
         .map(|rule| (rule.hostname.as_str(), rule.vm, rule.port))
         .collect();
+    if desired.http.iter().any(|rule| {
+        gateway_hostnames.contains(&rule.hostname)
+            && !existing_http.contains(&(rule.hostname.as_str(), rule.vm, rule.port))
+    }) {
+        return Err(GatewayHostnameConflict.into());
+    }
     let existing_tcp: BTreeSet<_> = current
         .tcp
         .iter()
@@ -688,10 +704,7 @@ pub(crate) fn reserve_hostname(
 ) -> Result<()> {
     let desired = locked_policy(tx)?;
     ensure!(
-        !desired
-            .http
-            .iter()
-            .any(|route| !route.managed && route.hostname == hostname)
+        !desired.has_manual_http_hostname(hostname)
             && !desired
                 .load_balancers
                 .iter()
@@ -1076,6 +1089,36 @@ mod target_tests {
     use serde_json::json;
 
     #[test]
+    fn existing_private_load_balancer_keeps_its_hostname() {
+        let desired = Desired {
+            http: Vec::new(),
+            tcp: Vec::new(),
+            load_balancers: vec![LoadBalancer {
+                hostname: "lb-test.example.com".to_owned(),
+                project_id: None,
+                targets: vec![BalancerTarget { vm: Uuid::new_v4(), port: 80 }],
+                public: false,
+            }],
+        };
+        let mut policy = desired.resolve(&HashMap::new(), Some("example.net"));
+        let route = |hostname: &str| HttpLoadBalancer {
+            hostname: hostname.to_owned(),
+            validity: None,
+            resource_id: None,
+            targets: Vec::new(),
+            public: true,
+            private_hostname: None,
+        };
+        desired.merge_gateway_routes(&mut policy, vec![
+            route("lb-test.private.example.net"),
+            route("vks.example.com"),
+        ]);
+        assert_eq!(policy.load_balancers.len(), 2);
+        assert_eq!(policy.load_balancers[0].private_hostname.as_deref(), Some("lb-test.private.example.net"));
+        assert_eq!(policy.load_balancers[1].hostname, "vks.example.com");
+    }
+
+    #[test]
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
     fn dhcp_evidence_survives_route_revisions_until_invalidated() -> Result<()> {
         crate::storage::initialize()?;
@@ -1199,8 +1242,14 @@ mod target_tests {
             state()?["policy"]["load_balancers"][0]["targets"][0]["vm"],
             vm.to_string()
         );
+        let legacy_route = json!({"http":[{"hostname":"gateway.example.com","vm":vm,"port":80}],"tcp":[]});
+        let reserved = BTreeSet::from(["gateway.example.com".to_owned()]);
+        let error = save(serde_json::from_value(legacy_route.clone())?, &reserved).unwrap_err();
+        assert!(error.is::<GatewayHostnameConflict>());
+        save(serde_json::from_value(legacy_route.clone())?, &BTreeSet::new())?;
+        save(serde_json::from_value(legacy_route)?, &reserved)?;
         let invalid = json!({"http":[{"hostname":"direct.example.com","vm":group_worker,"port":80}],"tcp":[]});
-        assert!(save(serde_json::from_value(invalid)?).is_err());
+        assert!(save(serde_json::from_value(invalid)?, &BTreeSet::new()).is_err());
         Ok(())
     }
 }

@@ -4,6 +4,8 @@
   "Waiting for Edge to route traffic to the replacement worker": "Edge が交換先のワーカーにトラフィックを転送するまで待機中",
   "Waiting for a compatible Kubernetes API version": "互換性のある Kubernetes API バージョンを待機中",
   "Waiting for local volume data migration": "ローカルボリュームのデータ移行を待機中",
+  "This hostname is reserved for a VKS Gateway.": "このホスト名は VKS Gateway 用に予約されています。",
+  "The VKS Gateway hostname is already assigned to a VM or load balancer.": "VKS Gateway のホスト名はすでに VM またはロードバランサーに割り当てられています。",
   "Worker operation failed.": "ワーカー操作に失敗しました。",
   "Existing Kubernetes bootstrap files do not match the managed worker.": "既存の Kubernetes 参加用ファイルがこの管理対象ワーカーの情報と一致しません。",
   "VKS worker group not found.": "VKS ワーカーグループが見つかりません。",

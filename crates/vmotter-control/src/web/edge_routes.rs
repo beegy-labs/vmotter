@@ -24,16 +24,35 @@ pub(super) async fn edge_state(
     Ok(([("cache-control", "no-store")], Json(value)))
 }
 
+pub(super) const GATEWAY_HOSTNAME_CONFLICT: ApiError = (
+    StatusCode::CONFLICT,
+    "This hostname is reserved for a VKS Gateway.",
+);
+
+pub(super) fn gateway_hostname(config: &Config, hostname: &str) -> bool {
+    config.project_gateway.as_ref()
+        .is_some_and(|gateway| gateway.hostnames().any(|reserved| reserved == hostname))
+}
+
 pub(super) async fn save_edge_policy(
+    State(app): State<App>,
     Json(policy): Json<edge::Desired>,
 ) -> Result<StatusCode, ApiError> {
     policy
         .validate()
         .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid or duplicate edge route."))?;
-    task::spawn_blocking(move || edge::save(policy))
+    let gateway_names = app.config.project_gateway.iter()
+        .flat_map(|gateway| gateway.hostnames()).map(str::to_owned).collect();
+    task::spawn_blocking(move || edge::save(policy, &gateway_names))
         .await
         .map_err(internal)?
-        .map_err(internal)?;
+        .map_err(|error| {
+            if error.is::<edge::GatewayHostnameConflict>() {
+                GATEWAY_HOSTNAME_CONFLICT
+            } else {
+                internal(error)
+            }
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -133,7 +152,15 @@ async fn write_load_balancer(
 ) -> Result<String, ApiError> {
     let hostname = load_balancer_hostname(&app.config, name)?;
     let stored_hostname = hostname.clone();
-    let private_enabled = private_balancer_suffix(&app.config).is_some();
+    let private_suffix = private_balancer_suffix(&app.config);
+    if gateway_hostname(&app.config, &hostname)
+        || private_suffix.is_some_and(|suffix| {
+            gateway_hostname(&app.config, &edge::private_load_balancer_name(&hostname, suffix))
+        })
+    {
+        return Err(GATEWAY_HOSTNAME_CONFLICT);
+    }
+    let private_enabled = private_suffix.is_some();
     if (input.public && app.config.cloudflare_zone.is_none()) || (!input.public && !private_enabled)
     {
         return Err((

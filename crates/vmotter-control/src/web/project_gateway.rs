@@ -43,6 +43,10 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    pub(super) fn hostnames(&self) -> impl Iterator<Item = &str> {
+        self.hostnames.iter().chain(self.vpcs.values()).map(String::as_str)
+    }
+
     pub(super) fn dns_publication(&self) -> Option<crate::cloudflare::GatewayDns<'_>> {
         self.public_dns_region.as_deref().map(crate::cloudflare::GatewayDns::Region)
             .or_else(|| self.tunnel_id.map(crate::cloudflare::GatewayDns::Tunnel))

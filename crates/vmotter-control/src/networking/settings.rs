@@ -19,21 +19,28 @@ pub(crate) fn default_dns_region() -> Result<Option<String>> {
         .get(0))
 }
 
-pub(crate) fn save_dns_region(region: &str) -> Result<()> {
+pub(crate) fn save_dns_region(region: &str, gateway_hostnames: &[String]) -> Result<()> {
     let mut client = connect()?;
     let mut tx = client.transaction()?;
     tx.execute(
         "UPDATE vmotter.domain_settings SET default_dns_region = $1 WHERE id",
         &[&region],
     )?;
-    tx.execute(
-        "UPDATE vmotter.jobs SET dns_region = $1, public_hostname = CASE
-           WHEN public_http_port IS NULL AND public_hostname LIKE public_dns_label || '.public.%'
-           THEN public_dns_label || '.' || $1 || substring(public_hostname from length(public_dns_label) + 1)
-           ELSE public_hostname END
-         WHERE dns_region IS NULL AND deletion_state IS DISTINCT FROM 'deleted'",
-        &[&region],
-    )?;
+    let conflict: bool = tx.query_one(
+        "WITH assigned AS (
+           UPDATE vmotter.jobs SET dns_region = $1, public_hostname = CASE
+             WHEN public_http_port IS NULL AND public_hostname LIKE public_dns_label || '.public.%'
+             THEN public_dns_label || '.' || $1 || substring(public_hostname from length(public_dns_label) + 1)
+             ELSE public_hostname END
+           WHERE dns_region IS NULL AND deletion_state IS DISTINCT FROM 'deleted'
+           RETURNING public_hostname
+         )
+         SELECT EXISTS(SELECT 1 FROM assigned WHERE public_hostname=ANY($2))",
+        &[&region, &gateway_hostnames],
+    )?.get(0);
+    if conflict {
+        return Err(crate::edge::GatewayHostnameConflict.into());
+    }
     tx.commit()?;
     Ok(())
 }
