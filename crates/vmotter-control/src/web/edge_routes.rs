@@ -185,6 +185,9 @@ pub(super) async fn edge_policy(
     let supports_route_evidence = headers
         .get("x-vmotter-route-evidence")
         .is_some_and(|value| value == "1");
+    let supports_managed_dhcp = headers
+        .get("x-vmotter-managed-dhcp")
+        .is_some_and(|value| value == "1");
     let observed_at = crate::clock::epoch_seconds().map_err(internal)?;
     let config = Arc::clone(&app.config);
     let (generation, desired, identities, leases) = task::spawn_blocking(move || -> Result<_> {
@@ -210,6 +213,15 @@ pub(super) async fn edge_policy(
         .map(|(id, lease)| (*id, lease.address))
         .collect();
     let mut policy = desired.resolve(&addresses, private_balancer_suffix(&app.config));
+    if supports_managed_dhcp && !app.config.edge_dhcp_subnets.is_empty() {
+        let config = Arc::clone(&app.config);
+        policy.managed_dhcp = task::spawn_blocking(move || {
+            edge::dhcp_reservations(&config.edge_dhcp_subnets, &config.reserved_networks)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    }
     let route_offer = if supports_route_evidence {
         let targets: Vec<_> = desired
             .public_targets()

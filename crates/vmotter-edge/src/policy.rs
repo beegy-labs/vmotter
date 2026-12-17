@@ -3,12 +3,44 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use std::collections::BTreeSet;
+use std::net::SocketAddrV4;
 
 impl Policy {
+    fn allows_target(&self, config: &Config, target: SocketAddrV4) -> bool {
+        match self.target_subnets.get(&target) {
+            None => config.allows_guest(target),
+            Some(id) => {
+                target.port() != 0
+                    && config
+                        .managed_subnets
+                        .get(id)
+                        .is_some_and(|subnet| subnet.contains_host(*target.ip()))
+            }
+        }
+    }
+
     pub(super) fn validate(&self, config: &Config) -> Result<()> {
+        super::gateway::validate(config, self)?;
         ensure!(
             self.http.len() + self.tcp.len() + self.load_balancers.len() <= MAX_ROUTES,
             "too many edge routes"
+        );
+        let sockets: BTreeSet<_> = self
+            .http
+            .iter()
+            .map(|route| route.target)
+            .chain(self.tcp.iter().map(|route| route.target))
+            .chain(
+                self.load_balancers
+                    .iter()
+                    .flat_map(|pool| pool.targets.iter().copied()),
+            )
+            .collect();
+        ensure!(
+            self.target_subnets
+                .keys()
+                .all(|target| sockets.contains(target)),
+            "managed subnet approvals must refer to targets in the policy"
         );
         let mut hostnames = BTreeSet::new();
         let mut private_hostnames = BTreeSet::new();
@@ -16,13 +48,23 @@ impl Policy {
             ensure!(
                 config.allows_hostname(&http.hostname)
                     && hostnames.insert(&http.hostname)
-                    && config.allows_guest(http.target),
+                    && self.allows_target(config, http.target),
                 "invalid or duplicate HTTP route for {}",
                 http.hostname
             );
         }
         for pool in &self.load_balancers {
             let mut sockets = BTreeSet::new();
+            let scopes: BTreeSet<_> = pool
+                .targets
+                .iter()
+                .map(|target| {
+                    self.target_subnets
+                        .get(target)
+                        .and_then(|id| config.managed_subnets.get(id))
+                        .map(|subnet| subnet.vpc)
+                })
+                .collect();
             ensure!(
                 config.allows_hostname(&pool.hostname)
                     && pool.validity.as_ref().is_none_or(RouteValidity::valid)
@@ -36,10 +78,10 @@ impl Policy {
                         })
                     })
                     && pool.targets.len() <= MAX_BALANCER_TARGETS
-                    && pool
-                        .targets
-                        .iter()
-                        .all(|target| config.allows_guest(*target) && sockets.insert(*target)),
+                    && scopes.len() <= 1
+                    && pool.targets.iter().all(
+                        |target| self.allows_target(config, *target) && sockets.insert(*target)
+                    ),
                 "invalid or duplicate HTTP load balancer for {}",
                 pool.hostname
             );
@@ -53,7 +95,7 @@ impl Policy {
                         tcp.target.port() == 22 && (start..=end).contains(&tcp.public.port())
                     })
                     && bindings.insert(tcp.public)
-                    && config.allows_guest(tcp.target),
+                    && self.allows_target(config, tcp.target),
                 "invalid or duplicate TCP route for {}",
                 tcp.public
             );
@@ -121,10 +163,26 @@ impl Policy {
                 .then_some((config.listen, pool.hostname.as_str(), false));
             for (listen, hostname, private) in public.into_iter().chain(private) {
                 let access = if private && !listen.ip().is_loopback() {
-                    format!(
-                        "allow {}/{}; deny all; ",
-                        config.guest_subnet, config.guest_prefix
-                    )
+                    if let Some(subnet) = pool
+                        .targets
+                        .first()
+                        .and_then(|target| self.target_subnets.get(target))
+                        .and_then(|id| config.managed_subnets.get(id))
+                    {
+                        let mut rules = config
+                            .managed_subnets
+                            .values()
+                            .filter(|other| other.vpc == subnet.vpc)
+                            .map(|other| format!("allow {}/{}; ", other.network, other.prefix))
+                            .collect::<String>();
+                        rules.push_str("deny all; ");
+                        rules
+                    } else {
+                        format!(
+                            "allow {}/{}; deny all; ",
+                            config.guest_subnet, config.guest_prefix
+                        )
+                    }
                 } else {
                     String::new()
                 };
@@ -172,15 +230,41 @@ impl Policy {
         }
         result.push_str("  }\n  chain postrouting { type nat hook postrouting priority srcnat; policy accept;\n");
         for route in &self.tcp {
+            let iface = self
+                .target_subnets
+                .get(&route.target)
+                .and_then(|id| config.managed_subnets.get(id))
+                .map_or(config.guest_interface.as_str(), |subnet| {
+                    subnet.interface.as_str()
+                });
             result.push_str(&format!(
                 "    oifname \"{}\" ct status dnat ct original ip daddr {} ct original proto-dst {} ip daddr {} masquerade\n",
-                config.guest_interface, route.public.ip(), route.public.port(), route.target.ip()
+                iface, route.public.ip(), route.public.port(), route.target.ip()
             ));
         }
         result.push_str("  }\n");
+        if !self.target_subnets.is_empty() {
+            for (name, hook) in [("managed_output", "output"), ("managed_forward", "forward")] {
+                result.push_str(&format!(
+                    "  chain {name} {{ type filter hook {hook} priority filter; policy accept;\n"
+                ));
+                for (socket, id) in &self.target_subnets {
+                    if let Some(subnet) = config.managed_subnets.get(id) {
+                        result.push_str(&format!(
+                            "    oifname != \"{}\" ip daddr {} tcp dport {} drop\n",
+                            subnet.interface,
+                            socket.ip(),
+                            socket.port()
+                        ));
+                    }
+                }
+                result.push_str("  }\n");
+            }
+        }
         if let Some(start) = start {
             result.push_str(&traffic::meter_rules(config, self, start));
         }
+        result.push_str(&super::gateway::nftables(config, self));
         result.push_str("}\n");
         result
     }

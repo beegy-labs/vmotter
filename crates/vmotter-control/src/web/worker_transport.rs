@@ -6,6 +6,19 @@ pub(super) async fn worker_command(
     args: &[&str],
     seconds: u64,
 ) -> Result<Vec<u8>> {
+    worker_command_with_input(config, worker, args, seconds, None).await
+}
+
+pub(super) async fn worker_command_with_input(
+    config: &Config,
+    worker: &Worker,
+    args: &[&str],
+    seconds: u64,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
     let binary = worker
         .binary
         .to_str()
@@ -25,22 +38,39 @@ pub(super) async fn worker_command(
     if let Some(path) = &config.ssh_config {
         ssh.arg("-F").arg(path);
     }
-    let output = timeout(
-        Duration::from_secs(seconds),
-        ssh.args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ConnectTimeout=8",
-            "--",
-            &worker.ssh_target,
-            &command,
-        ])
-        .kill_on_drop(true)
-        .output(),
-    )
+    ssh.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "--",
+        &worker.ssh_target,
+        &command,
+    ])
+    .kill_on_drop(true);
+    let output = timeout(Duration::from_secs(seconds), async {
+        if let Some(input) = input {
+            let mut child = ssh
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let mut stdin = child.stdin.take().context("open worker standard input")?;
+            let (output, sent) = tokio::join!(child.wait_with_output(), async {
+                stdin.write_all(input).await?;
+                stdin.shutdown().await
+            });
+            let output = output?;
+            if output.status.success() {
+                sent?;
+            }
+            Ok::<_, anyhow::Error>(output)
+        } else {
+            Ok(ssh.output().await?)
+        }
+    })
     .await
     .context("worker command timed out")??;
     ensure!(

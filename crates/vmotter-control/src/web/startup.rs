@@ -85,6 +85,7 @@ pub(super) fn load_startup(config: &FilePath, dashboard: &FilePath) -> Result<St
     if let Some(dns) = &config.dns {
         dns.validate()?;
     }
+    managed_network::validate(&config)?;
     if let Some(network) = &config.guest_network {
         network.validate()?;
     }

@@ -101,6 +101,23 @@
     }
   }
 
+  async function reserveVni(subnet) {
+    busy = true;
+    error = '';
+    try {
+      await api(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'reserve_vni', subnet_id: subnet.id })
+      });
+      await refresh();
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+    }
+  }
+
   onMount(() => {
     void refresh().then(async () => {
       if (observedVpc) {
@@ -123,7 +140,7 @@
     {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
     {#if notice}<p class="notice" role="status">{t(notice)}</p>{/if}
     {#if inventory}
-      <p class="muted">{t('Registered subnets are available for planning. VM placement is disabled.')}</p>
+      {#if !inventory.placement_enabled}<p class="muted">{t('Registered subnets are available for planning. VM placement is disabled.')}</p>{/if}
       <div class="network-regions">
         {#each shownRegions as region (region.id)}
           {@const regionZones = inventory.zones.filter(row => row.region_id === region.id)}
@@ -141,7 +158,7 @@
               <div class="table-scroll">
                 <table class="admin-table" role={'table'}>
                   <thead role={'rowgroup'}><tr role={'row'}>
-                    {#each ['VPC', 'Subnet', 'Zone', 'IPv4 prefix', 'DHCP'] as label}
+                    {#each ['VPC', 'Subnet', 'Zone', 'IPv4 prefix', 'DHCP', 'VXLAN VNI'] as label}
                       <th role={'columnheader'} scope="col">{t(label)}</th>
                     {/each}
                   </tr></thead>
@@ -154,9 +171,15 @@
                           <td role={'cell'} data-label={t('Zone')}>{resourceName(regionZones, subnet.zone_id)}</td>
                           <td role={'cell'} data-label={t('IPv4 prefix')}><code>{subnet.prefix}</code></td>
                           <td role={'cell'} data-label={t('DHCP')}>{subnet.external_dhcp ? t('External DHCP') : '—'}</td>
+                          <td role={'cell'} data-label={t('VXLAN VNI')}>
+                            {#if subnet.vni}<code>{subnet.vni}</code>
+                            {:else if !subnet.external_dhcp}
+                              <button class="secondary" type="button" disabled={busy} onclick={() => reserveVni(subnet)}>{t('Reserve VNI')}</button>
+                            {:else}—{/if}
+                          </td>
                         </tr>
                       {:else}
-                        <tr role={'row'}><th role={'rowheader'} scope="row">{network.name}</th><td role={'cell'} colspan="4" class="muted">{t('No subnets registered.')}</td></tr>
+                        <tr role={'row'}><th role={'rowheader'} scope="row">{network.name}</th><td role={'cell'} colspan="5" class="muted">{t('No subnets registered.')}</td></tr>
                       {/each}
                     {/each}
                   </tbody>

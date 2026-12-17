@@ -114,7 +114,37 @@ pub(super) fn enqueue(app: App, job: &Job) {
 
 pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobClaim) -> Result<()> {
     if claim.deletion {
-        return jobs::dispatch_deletion(claim, |job| runtime.block_on(delete_on_worker(app, job)));
+        return jobs::dispatch_deletion(claim, |job| {
+            if job.network_port_id.is_none() {
+                return runtime.block_on(delete_on_worker(app, job));
+            }
+            let mut db = crate::storage::connect()?;
+            if db
+                .query_opt(
+                    "SELECT id FROM vmotter.network_ports WHERE id=$1 AND withdrawn_at IS NOT NULL",
+                    &[&job.network_port_id],
+                )?
+                .is_some()
+            {
+                return Ok(());
+            }
+            let attachment = managed_network::attachment(&mut db, &app.config, job)?
+                .context("missing managed port for deletion")?;
+            runtime.block_on(delete_on_worker(app, job))?;
+            let policy = managed_network::policy(&mut db, &attachment, true)?;
+            let worker = app
+                .config
+                .workers
+                .get(&job.host)
+                .context("worker no longer configured")?;
+            runtime.block_on(managed_network::sync(
+                &app.config,
+                worker,
+                &attachment,
+                &policy,
+            ))?;
+            managed_network::retire(&mut db, &attachment)
+        });
     }
     let id = claim.id;
     jobs::dispatch(claim, |client, job| {
@@ -152,7 +182,43 @@ pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobCl
             .is_some()
             .then(device_keys::snapshot)
             .transpose()?;
-        runtime.block_on(execute(app, job, percent, keys.as_ref()))
+        let attachment = managed_network::attachment(client, &app.config, job)?;
+        if let Some(attachment) = &attachment {
+            let worker = app
+                .config
+                .workers
+                .get(&job.host)
+                .context("worker no longer configured")?;
+            let policy = managed_network::policy(client, attachment, false)?;
+            runtime.block_on(managed_network::sync(
+                &app.config,
+                worker,
+                attachment,
+                &policy,
+            ))?;
+        }
+        let mut result = runtime.block_on(execute(
+            app,
+            job,
+            percent,
+            keys.as_ref(),
+            attachment.as_ref(),
+        ))?;
+        if let Some(attachment) = &attachment {
+            managed_network::bind(client, attachment, &result)?;
+            let worker = app
+                .config
+                .workers
+                .get(&job.host)
+                .context("worker no longer configured")?;
+            runtime.block_on(managed_network::wait_for_lease(
+                &app.config,
+                worker,
+                attachment,
+            ))?;
+            result["managed_address"] = serde_json::json!(attachment.address);
+        }
+        Ok(result)
     })
 }
 
@@ -182,6 +248,7 @@ async fn execute(
     job: &Job,
     cpu_allocation_override: Option<u16>,
     device_keys: Option<&device_keys::Snapshot>,
+    attachment: Option<&managed_network::Attachment<'_>>,
 ) -> Result<Value> {
     let config = &app.config;
     let worker = config
@@ -232,7 +299,7 @@ async fn execute(
         args.extend(["--image-sha256", &release.image_sha256]);
     }
     let generation = device_keys.map(|keys| keys.generation.to_string());
-    let internal_gateway = if job.internal_only {
+    let internal_gateway = if job.internal_only && attachment.is_none() {
         Some(
             worker
                 .internal_only_gateway
@@ -245,7 +312,10 @@ async fn execute(
     if let Some(gateway) = &internal_gateway {
         args.extend(["--internal-only-gateway", gateway]);
     }
-    if let Some(network) = &worker.network {
+    let policy_path = attachment.map(managed_network::Attachment::policy_path);
+    if let (Some(attachment), Some(path)) = (attachment, &policy_path) {
+        args.extend(["--bridge-policy", path, "--bridge-port", &attachment.tap]);
+    } else if let Some(network) = &worker.network {
         args.extend(["--network", network]);
         if let Some(ssh) = &app.managed_ssh {
             if job.monitoring_slot.is_some() {

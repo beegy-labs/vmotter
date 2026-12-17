@@ -23,6 +23,7 @@ pub struct Job {
     pub(crate) worker_release_id: Option<String>,
     pub(crate) worker_group_id: Option<String>,
     pub(crate) monitoring_slot: Option<i32>,
+    pub(crate) network_port_id: Option<Uuid>,
     pub(crate) worker_node_uid: Option<String>,
     pub(crate) worker_node_ready: bool,
     worker_node_error: Option<String>,
@@ -79,6 +80,7 @@ impl From<Row> for Job {
             worker_release_id: row.get("worker_release_id"),
             worker_group_id: row.get("worker_group_id"),
             monitoring_slot: row.get("monitoring_slot"),
+            network_port_id: row.get("network_port_id"),
             worker_node_uid: row.get("worker_node_uid"),
             worker_node_ready: row.get("worker_node_ready"),
             worker_node_error: row.get("worker_node_error"),
@@ -536,7 +538,7 @@ pub(crate) fn created_instances() -> Result<Vec<serde_json::Value>> {
             "SELECT result || jsonb_build_object(
               'dns_alias', CASE WHEN dns_alias IS DISTINCT FROM launch_dns_alias THEN dns_alias END,
               'private_dns_label', private_dns_label, 'dns_region', dns_region
-            ) FROM vmotter.jobs WHERE status = 'succeeded' AND deletion_state IS NULL AND result IS NOT NULL",
+            ) FROM vmotter.jobs WHERE status = 'succeeded' AND deletion_state IS NULL AND result IS NOT NULL AND network_port_id IS NULL",
             &[],
         )?
         .into_iter()

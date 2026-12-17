@@ -20,16 +20,45 @@ pub(super) async fn create_job(
     State(app): State<App>,
     Json(input): Json<CreateRequest>,
 ) -> Result<Json<Job>, ApiError> {
-    internal_network::require_legacy_placement(input.subnet_id)?;
+    let assigned_worker = input
+        .subnet_id
+        .map(|subnet| {
+            app.config
+                .managed_subnets
+                .get(&subnet)
+                .map(|settings| settings.worker.clone())
+                .ok_or((
+                    StatusCode::CONFLICT,
+                    "This managed subnet is unavailable for VM placement.",
+                ))
+        })
+        .transpose()?;
+    let internal_only = input.internal_only || assigned_worker.is_some();
+    if assigned_worker.is_some() && input.publish_http {
+        return Err((
+            StatusCode::CONFLICT,
+            "Managed isolated subnets cannot publish public HTTPS.",
+        ));
+    }
     let request_id = input.request_id;
-    let previous = task::spawn_blocking(move || jobs::get_by_request(request_id))
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
+    let subnet_id = input.subnet_id;
+    let (previous, same_subnet) = task::spawn_blocking(move || -> Result<_> {
+        let previous = jobs::get_by_request(request_id)?;
+        let same = previous
+            .as_ref()
+            .map(|job| managed_network::same_subnet(job, subnet_id))
+            .transpose()?
+            .unwrap_or(true);
+        Ok((previous, same))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?;
     if let Some(job) = previous {
         if job.template_id != Some(input.template_id)
             || job.name != input.name
-            || job.internal_only != input.internal_only
+            || job.internal_only != internal_only
+            || !same_subnet
             || job.public_http_port.is_some() != input.publish_http
             || (input.publish_http
                 && input.public_http_port.is_some()
@@ -65,7 +94,20 @@ pub(super) async fn create_job(
             "This template changed. Refresh the template list.",
         ));
     }
-    if input.internal_only
+    if let Some(host) = &assigned_worker
+        && !app
+            .config
+            .workers
+            .get(host)
+            .is_some_and(|worker| worker.images.contains_key(&template.image))
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "The subnet worker does not have this VM image.",
+        ));
+    }
+    if assigned_worker.is_none()
+        && input.internal_only
         && (input.publish_http
             || !app.config.workers.values().any(|worker| {
                 worker.network.is_some()
@@ -108,38 +150,52 @@ pub(super) async fn create_job(
     }
     let options = jobs::LaunchOptions {
         lan: false,
-        internal_only: input.internal_only,
+        internal_only,
         template_id: Some(template.id),
         worker_release_id: None,
         worker_group_id: None,
         monitoring_slot: None,
-        public_zone: if input.internal_only {
-            None
-        } else {
-            public_zone
-        },
+        public_zone: if internal_only { None } else { public_zone },
         public_http_port: input
             .publish_http
             .then_some(input.public_http_port.unwrap_or(default_port)),
     };
-    let job = task::spawn_blocking(move || {
-        jobs::queue_sized(
+    let config = Arc::clone(&app.config);
+    let job = task::spawn_blocking(move || -> Result<_, ApiError> {
+        let mut db = crate::storage::connect().map_err(internal)?;
+        let mut tx = db.transaction().map_err(internal)?;
+        let job = jobs::queue_sized_in(
+            &mut tx,
             input.request_id,
-            None,
+            assigned_worker.as_deref(),
             &input.name,
             &template.image,
             template.size,
             options,
         )
+        .map_err(|error| {
+            unique_conflict(
+                error,
+                "The instance's private or public DNS name is already assigned.",
+            )
+        })?;
+        let job = if let (Some(subnet), Some(worker)) = (subnet_id, assigned_worker) {
+            managed_network::attach_port(
+                &mut tx,
+                &job,
+                subnet,
+                input.request_id,
+                &worker,
+                &config.reserved_networks,
+            )?
+        } else {
+            job
+        };
+        tx.commit().map_err(internal)?;
+        Ok(job)
     })
     .await
-    .map_err(internal)?
-    .map_err(|error| {
-        unique_conflict(
-            error,
-            "The instance's private or public DNS name is already assigned.",
-        )
-    })?;
+    .map_err(internal)??;
     enqueue(app, &job);
     Ok(Json(job))
 }

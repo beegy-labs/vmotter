@@ -179,13 +179,17 @@ async fn job_views(
         Ok(load()?
             .into_iter()
             .map(|job| {
-                let dns_name = dns.map(|dns| {
-                    crate::dns::private_name(
-                        &job.private_dns_label,
-                        job.dns_region.as_deref(),
-                        &dns.suffix,
-                    )
-                });
+                let dns_name = if let Some(port) = job.network_port_id {
+                    Some(format!("p-{}.home.arpa", port.simple()))
+                } else {
+                    dns.map(|dns| {
+                        crate::dns::private_name(
+                            &job.private_dns_label,
+                            job.dns_region.as_deref(),
+                            &dns.suffix,
+                        )
+                    })
+                };
                 let public_dns_name =
                     public_zone
                         .as_ref()
@@ -197,11 +201,24 @@ async fn job_views(
                                 zone,
                             )
                         });
-                let private_ip = dns_name
-                    .as_ref()
-                    .and_then(|name| published.get(name))
-                    .copied();
+                let private_ip = job
+                    .network_port_id
+                    .and_then(|_| {
+                        job.result
+                            .as_ref()?
+                            .get("managed_address")?
+                            .as_str()?
+                            .parse()
+                            .ok()
+                    })
+                    .or_else(|| {
+                        dns_name
+                            .as_ref()
+                            .and_then(|name| published.get(name))
+                            .copied()
+                    });
                 let can_edit_dns = dns.is_some()
+                    && job.network_port_id.is_none()
                     && job.deletion_state.is_none()
                     && job
                         .result

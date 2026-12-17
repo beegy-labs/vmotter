@@ -1,0 +1,9 @@
+[Unit]
+Description=VMOtter Edge DHCP and private DNS for subnet %i
+After=network-online.target
+
+[Service]
+Type=simple
+StateDirectory=vmotter/edge-dhcp
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/vmotter/edge-dhcp/%i.conf --dhcp-leasefile=/var/lib/vmotter/edge-dhcp/%i.leases
+Restart=on-failure

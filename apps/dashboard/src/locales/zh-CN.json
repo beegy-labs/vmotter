@@ -1,4 +1,6 @@
 {
+  "Reserve VNI": "预留 VNI",
+  "Default guest network": "默认虚拟机网络",
   "Backend Service": "后端 Service",
   "Unsupported HTTPRoute backend": "不支持的 HTTPRoute 后端",
   "Application unconfirmed": "应用状态未确认",

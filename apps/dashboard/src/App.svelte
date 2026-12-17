@@ -714,7 +714,7 @@
       {:else if page === 'instance-detail'}
         <InstanceDetails {api} {t} {ui} {networkInstance} {networkInstanceId} {navigate} {refresh} {openSsh} {askDelete} {busy} bind:sshAccessInstanceId />
       {:else if page === 'launch'}
-        <LaunchInstance {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} {dnsNamespace} bind:page bind:requestId={launch.requestId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
+        <LaunchInstance {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} subnets={launch.subnets} bind:subnetId={launch.subnetId} {dnsNamespace} bind:page bind:requestId={launch.requestId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
       {:else if page === 'worker-group'}
         <WorkerGroup {api} {t} historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
       {:else if page === 'log-storage-status' && observing}

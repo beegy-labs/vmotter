@@ -45,10 +45,31 @@ and tap. The Controller calls the Worker's `port-inventory` command and shows
 the latest observed state under Network connections. Update enrolled Worker
 binaries before using this view.
 
-Keep port reservations assigned while their VM exists. A bound port can be
-released after a confirmed connection and a recent observation that its VM
-has been removed. New VM provisioning through this bridge remains in the
-isolated setup described above.
+For Console placement, install the bridge with an empty port list on a Worker
+registered in the subnet's Zone. Upgrade that Worker and the Controller, then
+add the subnet UUID to the Controller configuration. Reserve the real physical,
+management, and Kubernetes Pod and Service prefixes used at the installation.
+
+```json
+{
+  "reserved_networks": ["192.168.1.0/24", "10.244.0.0/16", "10.96.0.0/12"],
+  "managed_subnets": {
+    "3864c2c2-4955-4f98-864a-dd1996716bea": {
+      "worker": "node-1",
+      "bridge": "vmo_lab",
+      "gateway_mac": "02:01:00:00:00:01"
+    }
+  }
+}
+```
+
+The Console reserves a port and creates the job together. The Worker applies
+the bridge filter and DHCP reservation before it connects the NIC. Creation
+completes after the reserved MAC and lease are confirmed. Managed VMs use
+subnet-local DNS and have neither internet access nor public forwarding in
+this setup. The Controller reconciles the bridge policy every 30 seconds.
+Deleting a managed job removes its rules and DHCP reservation. Its address
+stays reserved for an hour to cover the previous DHCP lease.
 
 ## Register an existing guest network
 

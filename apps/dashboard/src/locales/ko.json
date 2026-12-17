@@ -1,4 +1,6 @@
 {
+  "Reserve VNI": "VNI 예약",
+  "Default guest network": "기본 게스트 네트워크",
   "Backend Service": "백엔드 서비스",
   "Unsupported HTTPRoute backend": "지원하지 않는 HTTPRoute 백엔드",
   "Application unconfirmed": "적용 미확인",

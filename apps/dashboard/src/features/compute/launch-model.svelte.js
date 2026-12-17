@@ -2,6 +2,8 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
   let launchKeySettings = $state(null);
   let templates = $state(null);
   let templateId = $state('');
+  let subnets = $state([]);
+  let subnetId = $state('');
   let selectedTemplate = $derived(templates?.find((template) => template.id === templateId));
   let publishHttp = $state(false);
   let internalOnly = $state(false);
@@ -15,7 +17,7 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
     workspace.busy = true;
     workspace.error = '';
     requestId ||= crypto.randomUUID();
-    const publish = !internalOnly && publishHttp && workspace.domainSettings?.cloudflare_enabled && workspace.domainSettings.public_vm_https;
+    const publish = !subnetId && !internalOnly && publishHttp && workspace.domainSettings?.cloudflare_enabled && workspace.domainSettings.public_vm_https;
     try {
       await api('/api/jobs', {
         method: 'POST',
@@ -23,6 +25,7 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
         body: JSON.stringify({
           request_id: requestId, name,
           template_id: selectedTemplate.id, template_revision: selectedTemplate.revision,
+          subnet_id: subnetId || undefined,
           internal_only: internalOnly,
           publish_http: Boolean(publish),
           public_http_port: publish ? publicHttpPort : undefined
@@ -62,9 +65,14 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
     internalOnly = false;
     launchKeySettings = null;
     templates = null;
+    subnets = [];
+    subnetId = '';
     navigate('launch');
     void loadTemplates();
     void loadLaunchKeys();
+    void api('/api/instance-subnets').then(rows => {
+      if (workspace.connected && workspace.page === 'launch') subnets = rows;
+    }).catch(() => {});
   }
 
   return {
@@ -73,6 +81,9 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
     get templateId() { return templateId; },
     set templateId(value) { templateId = value; },
     get selectedTemplate() { return selectedTemplate; },
+    get subnets() { return subnets; },
+    get subnetId() { return subnetId; },
+    set subnetId(value) { subnetId = value; },
     get publishHttp() { return publishHttp; },
     set publishHttp(value) { publishHttp = value; },
     get internalOnly() { return internalOnly; },

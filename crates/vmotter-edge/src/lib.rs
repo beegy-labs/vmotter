@@ -1,12 +1,14 @@
+mod gateway;
 mod policy;
 mod traffic;
 
+pub use gateway::{DhcpReservation, DhcpSubnet};
 pub use traffic::{EdgeBytes, Traffic, TrafficWindow};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     net::{Ipv4Addr, SocketAddrV4},
@@ -25,6 +27,10 @@ pub struct Policy {
     pub tcp: Vec<TcpRoute>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_balancers: Vec<HttpLoadBalancer>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub target_subnets: BTreeMap<SocketAddrV4, Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub managed_dhcp: BTreeMap<Uuid, DhcpSubnet>,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -100,6 +106,10 @@ pub struct Config {
     private_listener: Option<PrivateListener>,
     guest_subnet: Ipv4Addr,
     guest_prefix: u8,
+    #[serde(default)]
+    managed_subnets: BTreeMap<Uuid, ManagedSubnet>,
+    #[serde(default)]
+    managed_dnsmasq: bool,
     public_interface: String,
     guest_interface: String,
     public_addresses: BTreeSet<Ipv4Addr>,
@@ -107,6 +117,35 @@ pub struct Config {
     ssh_ports: Option<[u16; 2]>,
     hostname_suffix: String,
     nginx_config: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedSubnet {
+    vpc: Uuid,
+    network: Ipv4Addr,
+    prefix: u8,
+    interface: String,
+    #[serde(default)]
+    internet: bool,
+    #[serde(default)]
+    resolvers: Vec<Ipv4Addr>,
+}
+
+impl ManagedSubnet {
+    fn mask(&self) -> u32 {
+        u32::MAX << (32 - self.prefix)
+    }
+
+    fn contains_host(&self, address: Ipv4Addr) -> bool {
+        let address = u32::from(address);
+        let mask = self.mask();
+        address & mask == u32::from(self.network) && ![0, 1, !mask].contains(&(address & !mask))
+    }
+
+    fn gateway(&self) -> Ipv4Addr {
+        (u32::from(self.network) + 1).into()
+    }
 }
 
 #[derive(Deserialize)]
@@ -196,6 +235,7 @@ impl Config {
             self.guest_subnet.is_private() && (16..=30).contains(&self.guest_prefix),
             "use a private IPv4 guest subnet between /16 and /30"
         );
+        self.validate_managed_subnets()?;
         if let Some(proxy) = &self.kubernetes {
             ensure!(
                 proxy.listen.port() > 1023 && valid_hostname(&proxy.upstream),
@@ -239,6 +279,49 @@ impl Config {
             && ip & mask == u32::from(self.guest_subnet) & mask
             && !matches!(ip & !mask, 0)
             && ip & !mask != !mask
+    }
+
+    fn validate_managed_subnets(&self) -> Result<()> {
+        ensure!(
+            self.managed_subnets.len() <= 64,
+            "too many managed Edge subnets"
+        );
+        let mut networks = Vec::new();
+        let mut interfaces = BTreeSet::new();
+        let legacy_mask = u32::MAX << (32 - self.guest_prefix);
+        networks.push((u32::from(self.guest_subnet) & legacy_mask, legacy_mask));
+        for (id, subnet) in &self.managed_subnets {
+            ensure!(
+                !id.is_nil()
+                    && !subnet.vpc.is_nil()
+                    && (16..=30).contains(&subnet.prefix)
+                    && subnet.network.is_private()
+                    && Self::valid_interface(&subnet.interface)
+                    && subnet.interface != self.public_interface
+                    && subnet.interface != self.guest_interface
+                    && (!subnet.internet || self.managed_dnsmasq)
+                    && subnet.resolvers.len() <= 3
+                    && subnet.resolvers.iter().all(|ip| !ip.is_unspecified()
+                        && !ip.is_loopback()
+                        && !ip.is_multicast()
+                        && *ip != subnet.gateway())
+                    && interfaces.insert(&subnet.interface),
+                "invalid managed Edge subnet"
+            );
+            let network = u32::from(subnet.network);
+            let mask = subnet.mask();
+            ensure!(
+                network & mask == network
+                    && Ipv4Addr::from(network | !mask).is_private()
+                    && networks.iter().all(|(other, other_mask)| {
+                        let common = mask & other_mask;
+                        network & common != other & common
+                    }),
+                "managed Edge subnets must be canonical, private and non-overlapping"
+            );
+            networks.push((network, mask));
+        }
+        Ok(())
     }
 
     fn allows_hostname(&self, hostname: &str) -> bool {
@@ -289,7 +372,7 @@ fn install_config(path: &Path, contents: &[u8]) -> Result<()> {
     if result.is_err() {
         let _ = fs::remove_file(&draft);
     }
-    result.context("replace the managed Nginx configuration")
+    result.context("replace the managed service configuration")
 }
 
 fn nginx(config: &Config, arguments: &[&str]) -> Result<Vec<u8>> {
@@ -316,6 +399,23 @@ pub fn initialize(path: &Path) -> Result<()> {
 
 fn apply(config: &Config, policy: &Policy) -> Result<()> {
     policy.validate(config)?;
+    let dhcp = gateway::changes(config, policy)?;
+    let old_firewall = if dhcp.is_empty() {
+        None
+    } else {
+        invoke(
+            Command::new("/usr/sbin/nft").args(["add", "table", "ip", "vmotter_edge"]),
+            None,
+        )?;
+        let firewall = invoke(
+            Command::new("/usr/sbin/nft").args(["list", "table", "ip", "vmotter_edge"]),
+            None,
+        )?;
+        Some(format!(
+            "delete table ip vmotter_edge\n{}",
+            String::from_utf8(firewall)?
+        ))
+    };
     let check = |rules: &str| {
         invoke(
             Command::new("/usr/sbin/nft").args(["--check", "--file", "-"]),
@@ -348,6 +448,27 @@ fn apply(config: &Config, policy: &Policy) -> Result<()> {
         }
         return Err(error.context("activate edge forwarding rules"));
     }
+    for (index, service) in dhcp.iter().enumerate() {
+        if let Err(error) = service.apply() {
+            for previous in dhcp[..=index].iter().rev() {
+                if let Err(error) = previous.restore() {
+                    eprintln!("VMOtter Edge DHCP rollback: {error:#}");
+                }
+            }
+            if let Some(rules) = &old_firewall {
+                invoke(
+                    Command::new("/usr/sbin/nft").args(["--file", "-"]),
+                    Some(rules),
+                )
+                .context("restore the previous Edge firewall")?;
+            }
+            if changed {
+                install_config(&config.nginx_config, &previous)?;
+                nginx(config, &["-s", "reload"])?;
+            }
+            return Err(error.context("activate managed Edge DHCP"));
+        }
+    }
     Ok(())
 }
 
@@ -362,6 +483,12 @@ fn controller_request(
     input.push_str("header = \"X-VMOtter-Traffic-Windows: 1\"\n");
     input.push_str("header = \"X-VMOtter-Gateway-Validity: 1\"\n");
     input.push_str("header = \"X-VMOtter-Route-Evidence: 1\"\n");
+    if !config.managed_subnets.is_empty() {
+        input.push_str("header = \"X-VMOtter-Managed-Subnets: 1\"\n");
+    }
+    if config.managed_dnsmasq {
+        input.push_str("header = \"X-VMOtter-Managed-DHCP: 1\"\n");
+    }
     if let Some(status) = status {
         input.push_str("header = \"Content-Type: application/json\"\n");
         let json = serde_json::to_string(status)?;
@@ -447,7 +574,7 @@ pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn config() -> Config {
+    pub(super) fn config() -> Config {
         Config {
             controller: "https://console.example.net".into(),
             listen: "127.0.0.1:8087".parse().unwrap(),
@@ -456,12 +583,63 @@ mod tests {
             ssh_ports: None,
             guest_subnet: "10.72.0.0".parse().unwrap(),
             guest_prefix: 24,
+            managed_subnets: BTreeMap::new(),
+            managed_dnsmasq: false,
             public_interface: "eth0".into(),
             guest_interface: "br-guests".into(),
             public_addresses: ["192.0.2.21".parse().unwrap()].into(),
             hostname_suffix: "example.net".into(),
             nginx_config: "/etc/vmotter/nginx.conf".into(),
         }
+    }
+
+    #[test]
+    fn managed_targets_require_exact_non_overlapping_subnet_approval() {
+        let mut config = config();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let vpc = Uuid::new_v4();
+        config.managed_subnets.insert(
+            a,
+            ManagedSubnet {
+                vpc,
+                network: "172.30.1.0".parse().unwrap(),
+                prefix: 24,
+                interface: "vmo_a".into(),
+                internet: false,
+                resolvers: Vec::new(),
+            },
+        );
+        config.managed_subnets.insert(
+            b,
+            ManagedSubnet {
+                vpc: Uuid::new_v4(),
+                network: "172.30.2.0".parse().unwrap(),
+                prefix: 24,
+                interface: "vmo_b".into(),
+                internet: false,
+                resolvers: Vec::new(),
+            },
+        );
+        config.validate().unwrap();
+        let target = "172.30.1.10:22".parse().unwrap();
+        let mut policy = Policy {
+            tcp: vec![TcpRoute {
+                public: "192.0.2.21:2022".parse().unwrap(),
+                target,
+            }],
+            ..Policy::default()
+        };
+        assert!(policy.validate(&config).is_err());
+        policy.target_subnets.insert(target, b);
+        assert!(policy.validate(&config).is_err());
+        policy.target_subnets.insert(target, a);
+        assert!(policy.validate(&config).is_ok());
+        let rules = policy.nftables(&config, None);
+        assert!(rules.contains("oifname \"vmo_a\" ct status dnat"));
+        assert!(rules.contains("oifname != \"vmo_a\" ip daddr 172.30.1.10 tcp dport 22 drop"));
+        config.managed_subnets.get_mut(&b).unwrap().network = "172.30.1.0".parse().unwrap();
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -531,6 +709,7 @@ mod tests {
                 target: "10.72.0.14:22".parse().unwrap(),
             }],
             load_balancers: Vec::new(),
+            ..Policy::default()
         };
         policy.validate(&config).unwrap();
         assert!(

@@ -54,6 +54,7 @@ mod fleet_registry;
 mod guest_network;
 mod instance_history;
 mod internal_network;
+mod managed_network;
 mod load_balancer_history;
 mod log_storage;
 mod monitoring;
@@ -140,6 +141,12 @@ fn default_cpu_allocation_percent() -> u16 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    managed_subnets: BTreeMap<Uuid, managed_network::Subnet>,
+    #[serde(default)]
+    edge_dhcp_subnets: std::collections::BTreeSet<Uuid>,
+    #[serde(default)]
+    reserved_networks: Vec<String>,
     project_gateway: Option<project_gateway::Settings>,
     project_access: Option<project_access::Settings>,
     project_internet: Option<project_internet::Settings>,
@@ -344,6 +351,9 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             task::spawn(admin_fleet::collect_hosts(app.clone()));
             task::spawn(log_storage::collect(app.clone()));
             task::spawn(network_evidence::collect(app.clone()));
+            if !app.config.managed_subnets.is_empty() {
+                task::spawn(managed_network::reconcile(app.clone()));
+            }
             if app.config.instance_history.is_some() {
                 task::spawn(instance_history::collect(app.clone()));
             }
@@ -523,6 +533,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/worker-group/rollout/{id}/resume", post(resume_worker_rollout))
                 .route("/load-balancers", get(list_load_balancers).post(create_load_balancer))
                 .route("/load-balancers/targets", get(load_balancer_targets))
+                .route("/instance-subnets", get(managed_network::available))
                 .route("/load-balancers/traffic", get(load_balancer_traffic))
                 .route("/load-balancers/{id}/history", get(load_balancer_history::history))
                 .route(

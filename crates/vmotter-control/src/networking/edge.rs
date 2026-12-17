@@ -48,7 +48,7 @@ pub(crate) struct BalancerTarget {
 // Console currently grants access to the default project only.
 const CONSOLE_PROJECT: &str = "default";
 const BALANCER_TARGET: &str = "project_id = $1 AND worker_group_id IS NULL
-    AND worker_release_id IS NULL AND monitoring_slot IS NULL AND status = 'succeeded'
+    AND worker_release_id IS NULL AND monitoring_slot IS NULL AND network_port_id IS NULL AND status = 'succeeded'
     AND deletion_state IS NULL AND result->>'id' IS NOT NULL AND result->>'private_mac' <> ''";
 
 pub(crate) fn list_balancer_targets() -> Result<Vec<crate::jobs::Job>> {
@@ -222,6 +222,8 @@ impl Desired {
         private_suffix: Option<&str>,
     ) -> Policy {
         Policy {
+            target_subnets: BTreeMap::new(),
+            managed_dhcp: BTreeMap::new(),
             http: self
                 .http
                 .iter()
@@ -363,6 +365,43 @@ pub(crate) fn state() -> Result<Value> {
 
 pub(crate) fn policy() -> Result<(i64, Desired)> {
     read_policy(&mut crate::storage::connect()?)
+}
+
+pub(crate) fn dhcp_reservations(
+    subnets: &BTreeSet<Uuid>,
+    excluded: &[String],
+) -> Result<BTreeMap<Uuid, vmotter_edge::DhcpSubnet>> {
+    let ids: Vec<_> = subnets.iter().copied().collect();
+    let mut reservations = BTreeMap::new();
+    for row in crate::storage::connect()?.query(
+        "SELECT s.id,p.id,host(p.address),p.mac::text,v.id,host(network(s.prefix)),masklen(s.prefix) FROM vmotter.subnets s
+         JOIN vmotter.vpcs v ON v.id=s.vpc_id
+         LEFT JOIN vmotter.network_ports p ON p.subnet_id=s.id AND p.released_at IS NULL AND p.withdrawn_at IS NULL
+         WHERE s.id=ANY($1) AND v.project_id='default' AND NOT s.external_dhcp
+           AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS r(prefix) WHERE r.prefix::cidr && s.prefix)
+         ORDER BY s.id,p.address",
+        &[&ids,&excluded],
+    )? {
+        let entries = match reservations.entry(row.get::<_, Uuid>(0)) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(vmotter_edge::DhcpSubnet {
+                vpc: row.get(4), network: row.get::<_, String>(5).parse()?,
+                prefix: u8::try_from(row.get::<_, i32>(6))?, reservations: Vec::new(),
+            }),
+        };
+        if let Some(port) = row.get::<_, Option<Uuid>>(1) {
+            entries.reservations.push(vmotter_edge::DhcpReservation {
+                address: row.get::<_, String>(2).parse()?,
+                mac: row.get(3),
+                label: format!("p-{}", port.simple()),
+            });
+        }
+    }
+    ensure!(
+        reservations.len() == subnets.len(),
+        "each Edge DHCP subnet must be managed, reserved for this project, and non-overlapping"
+    );
+    Ok(reservations)
 }
 
 pub(crate) fn read_policy(db: &mut postgres::Client) -> Result<(i64, Desired)> {

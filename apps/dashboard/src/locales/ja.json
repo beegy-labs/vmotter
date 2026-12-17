@@ -1,4 +1,6 @@
 {
+  "Reserve VNI": "VNI を予約",
+  "Default guest network": "既定のゲストネットワーク",
   "Backend Service": "バックエンド Service",
   "Unsupported HTTPRoute backend": "未対応の HTTPRoute バックエンド",
   "Application unconfirmed": "適用未確認",

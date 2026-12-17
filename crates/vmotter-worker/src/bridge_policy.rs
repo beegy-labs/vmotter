@@ -1,7 +1,13 @@
 //! First-host enforcement for an isolated bridge with preassigned addresses.
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::{collections::HashSet, fmt::Write as _, io::Write as _, net::Ipv4Addr, path::Path};
+use std::{
+    collections::HashSet,
+    fmt::Write as _,
+    io::{Read, Write as _},
+    net::Ipv4Addr,
+    path::Path,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,7 +19,7 @@ struct BridgePolicy {
     dhcp: Option<Dhcp>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Dhcp {
     gateway: Ipv4Addr,
@@ -287,7 +293,7 @@ impl BridgePolicy {
             dhcp.gateway
         );
         for port in &self.ports {
-            writeln!(config, "dhcp-host={},{}", port.mac, port.address)?;
+            writeln!(config, "dhcp-host={},{},1h", port.mac, port.address)?;
             if let Some(label) = &port.dns_label {
                 writeln!(config, "host-record={label}.home.arpa,{}", port.address)?;
             }
@@ -422,6 +428,118 @@ pub(crate) fn prepare_attachment(path: &Path, interface: &str) -> Result<(Attach
 
 pub fn apply_bridge_policy(path: &Path, check: bool) -> Result<()> {
     apply_rules(&render_bridge_policy(path)?, check)
+}
+
+pub fn sync_isolated_bridge(bridge: &str, input: impl Read) -> Result<()> {
+    use crate::inventory::run;
+
+    ensure!(
+        bridge.starts_with("vmo_") && safe_interface(bridge),
+        "invalid managed bridge"
+    );
+    let root = Path::new("/var/lib/vmotter/isolated-network").join(bridge);
+    ensure!(
+        root.is_dir() && !root.is_symlink(),
+        "install this isolated bridge first"
+    );
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("sync.lock"))?;
+    lock.lock()?;
+    let path = root.join("policy.json");
+    let dns_path = root.join("dnsmasq.conf");
+    ensure!(
+        !path.is_symlink() && !dns_path.is_symlink(),
+        "invalid managed bridge state files"
+    );
+    let saved_policy = std::fs::read(&path)?;
+    let saved_dns = std::fs::read(&dns_path)?;
+    let previous: BridgePolicy = serde_json::from_slice(&saved_policy)?;
+    let mut bytes = Vec::new();
+    input.take(524_289).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= 524_288,
+        "managed bridge policy exceeds the input limit"
+    );
+    let next: BridgePolicy = serde_json::from_slice(&bytes)?;
+    ensure!(
+        next.bridge == bridge && previous.bridge == bridge && next.dhcp == previous.dhcp,
+        "the installed bridge and DHCP gateway must match the managed subnet"
+    );
+    let rules = next.render()?;
+    let dns = next.dnsmasq()?;
+    let unit = format!("vmotter-isolated-{bridge}.service");
+    if bytes == saved_policy && dns.as_bytes() == saved_dns {
+        run("10s", "systemctl", &["is-active", "--quiet", &unit])?;
+        return Ok(());
+    }
+    apply_rules(&rules, true)?;
+    let mut candidate = tempfile::NamedTempFile::new_in(&root)?;
+    candidate.write_all(dns.as_bytes())?;
+    let flag = format!("--conf-file={}", candidate.path().display());
+    run("10s", "dnsmasq", &["--test", &flag])?;
+    let write = |destination: &Path, contents: &[u8]| -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&root)?;
+        file.write_all(contents)?;
+        file.as_file().sync_all()?;
+        file.persist(destination)?;
+        Ok(())
+    };
+    let update = (|| -> Result<()> {
+        write(&path, &bytes)?;
+        write(&dns_path, dns.as_bytes())?;
+        run("25s", "systemctl", &["restart", &unit])?;
+        run("10s", "systemctl", &["is-active", "--quiet", &unit])?;
+        Ok(())
+    })();
+    if let Err(error) = update {
+        write(&path, &saved_policy).context("restore the previous bridge policy")?;
+        write(&dns_path, &saved_dns).context("restore the previous DHCP configuration")?;
+        apply_rules(&previous.render()?, false).context("restore the previous bridge rules")?;
+        run("25s", "systemctl", &["restart", &unit])
+            .context("restart DHCP with the previous policy")?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub fn isolated_bridge_lease(bridge: &str, mac: &str) -> Result<Option<Ipv4Addr>> {
+    ensure!(
+        bridge.starts_with("vmo_") && safe_interface(bridge) && safe_mac(mac),
+        "invalid managed port"
+    );
+    let root = Path::new("/var/lib/vmotter/isolated-network").join(bridge);
+    let policy: BridgePolicy =
+        serde_json::from_reader(std::fs::File::open(root.join("policy.json"))?)?;
+    let reservation = policy
+        .ports
+        .iter()
+        .find(|port| port.mac.eq_ignore_ascii_case(mac))
+        .context("MAC has no active DHCP reservation")?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let leases = match std::fs::read_to_string(root.join("leases")) {
+        Ok(leases) => leases,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(leases
+        .lines()
+        .any(|line| {
+            let mut fields = line.split_whitespace();
+            let expires = fields.next().and_then(|field| field.parse::<u64>().ok());
+            let client = fields.next();
+            let address = fields
+                .next()
+                .and_then(|field| field.parse::<Ipv4Addr>().ok());
+            expires.is_some_and(|time| time > now)
+                && client.is_some_and(|client| client.eq_ignore_ascii_case(mac))
+                && address == Some(reservation.address)
+        })
+        .then_some(reservation.address))
 }
 
 pub(crate) fn apply_rules(input: &str, check: bool) -> Result<()> {

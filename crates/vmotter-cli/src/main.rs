@@ -76,6 +76,17 @@ enum Command {
         #[arg(long, conflicts_with_all = ["check", "print_rules"])]
         print_dhcp: bool,
     },
+    /// Update an installed isolated bridge from a controller policy on standard input
+    SyncIsolatedBridge { bridge: String },
+    /// Read the active DHCP lease for a reserved MAC on an isolated subnet
+    IsolatedBridgeLease { bridge: String, mac: String },
+    /// Verify or configure a private single-site VXLAN and report effective MTUs
+    VxlanOverlay {
+        #[arg(long)]
+        profile: PathBuf,
+        #[arg(long)]
+        check: bool,
+    },
     /// Read local libvirt inventory without a database
     Instances,
     /// Read network and disk counters for a local libvirt guest
@@ -224,6 +235,15 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             return vmotter_worker::apply_bridge_policy(&policy, check);
+        }
+        Command::SyncIsolatedBridge { bridge } => {
+            return vmotter_worker::sync_isolated_bridge(&bridge, std::io::stdin().lock());
+        }
+        Command::IsolatedBridgeLease { bridge, mac } => {
+            serde_json::to_value(vmotter_worker::isolated_bridge_lease(&bridge, &mac)?)?
+        }
+        Command::VxlanOverlay { profile, check } => {
+            serde_json::to_value(vmotter_worker::configure_overlay(&profile, check)?)?
         }
         Command::Instances => serde_json::to_value(vmotter_worker::instances()?)?,
         Command::InstanceMetrics { uuid } => {

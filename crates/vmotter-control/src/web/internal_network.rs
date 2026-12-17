@@ -33,6 +33,9 @@ pub(super) enum Registration {
     Exclusion {
         prefix: String,
     },
+    ReserveVni {
+        subnet_id: Uuid,
+    },
     SecurityGroup {
         vpc_id: Uuid,
         name: String,
@@ -47,12 +50,12 @@ impl Registration {
             | Self::Vpc { name, .. }
             | Self::Subnet { name, .. }
             | Self::SecurityGroup { name, .. } => Some(name),
-            Self::Exclusion { .. } => None,
+            Self::Exclusion { .. } | Self::ReserveVni { .. } => None,
         }
     }
 }
 
-fn valid_prefix(value: &str) -> bool {
+pub(super) fn valid_prefix(value: &str) -> bool {
     let Some((ip, bits)) = value.split_once('/') else {
         return false;
     };
@@ -72,11 +75,12 @@ pub(super) fn require_legacy_placement(subnet_id: Option<Uuid>) -> Result<(), Ap
     Ok(())
 }
 
-pub(super) async fn list() -> Result<Json<Value>, ApiError> {
-    tokio::task::spawn_blocking(|| -> anyhow::Result<_> {
+pub(super) async fn list(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    let enabled = !app.config.managed_subnets.is_empty();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let row = crate::storage::connect()?.query_one(
             "SELECT jsonb_build_object(
-                'placement_enabled', false,
+                'placement_enabled', $1::boolean,
                 'regions', (SELECT COALESCE(jsonb_agg(r ORDER BY r.name), '[]') FROM vmotter.network_regions r),
                 'zones', (SELECT COALESCE(jsonb_agg(z ORDER BY z.name, z.id), '[]') FROM vmotter.network_zones z),
                 'vpcs', (SELECT COALESCE(jsonb_agg(v ORDER BY v.name, v.id), '[]') FROM vmotter.vpcs v WHERE v.project_id = 'default'),
@@ -89,7 +93,7 @@ pub(super) async fn list() -> Result<Json<Value>, ApiError> {
                 'security_group_rules', (SELECT COALESCE(jsonb_agg(r ORDER BY r.group_id, r.peer_id, r.direction, r.protocol, r.port), '[]')
                     FROM vmotter.security_group_rules r JOIN vmotter.vpcs v ON v.id = r.vpc_id WHERE v.project_id = 'default')
             )",
-            &[],
+            &[&enabled],
         )?;
         Ok(Json(row.get(0)))
     })
@@ -156,8 +160,9 @@ fn insert(app: &App, input: Registration) -> Result<Value, ApiError> {
                  WHERE v.id = $1 AND z.id = $2 AND v.project_id = 'default'
                  AND NOT EXISTS (SELECT 1 FROM vmotter.network_exclusions e WHERE e.prefix && $4::text::cidr)
                  AND NOT COALESCE($5::text::cidr && $4::text::cidr, false)
+                 AND NOT EXISTS (SELECT 1 FROM unnest($6::text[]) AS r(prefix) WHERE r.prefix::cidr && $4::text::cidr)
                  RETURNING id",
-                &[&vpc_id, &zone_id, &name, &prefix, &legacy],
+                &[&vpc_id, &zone_id, &name, &prefix, &legacy, &app.config.reserved_networks],
             )
         }
         Registration::SecurityGroup { vpc_id, name } => tx.query_opt(
@@ -165,6 +170,17 @@ fn insert(app: &App, input: Registration) -> Result<Value, ApiError> {
              SELECT id, $2 FROM vmotter.vpcs WHERE id = $1 AND project_id = 'default' RETURNING id",
             &[&vpc_id, &name],
         ),
+        Registration::ReserveVni { subnet_id } => {
+            let row = tx.query_opt(
+                "UPDATE vmotter.subnets s SET vni=COALESCE(s.vni,nextval('vmotter.managed_vni')::integer)
+                 FROM vmotter.vpcs v WHERE s.id=$1 AND v.id=s.vpc_id
+                 AND v.project_id='default' AND NOT s.external_dhcp RETURNING s.vni",
+                &[&subnet_id],
+            ).map_err(registration_error)?.ok_or((StatusCode::NOT_FOUND, "Managed subnet not found."))?;
+            let vni: i32 = row.get(0);
+            tx.commit().map_err(internal)?;
+            return Ok(json!({"id":subnet_id,"vni":vni}));
+        }
         Registration::Exclusion { prefix } => {
             if tx.execute(
                 "INSERT INTO vmotter.network_exclusions (prefix)
@@ -237,21 +253,29 @@ pub(super) async fn list_ports() -> Result<Json<Value>, ApiError> {
     .map_err(internal)?
 }
 
-pub(super) async fn reserve_port(
-    Json(request): Json<PortRequest>,
-) -> Result<Json<Value>, ApiError> {
-    tokio::task::spawn_blocking(move || {
-        let mut db = crate::storage::connect().map_err(internal)?;
-        let mut tx = db.transaction().map_err(internal)?;
-        tx.query_opt(
-            "SELECT s.id FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id = s.vpc_id
+pub(super) fn reserve_address(
+    tx: &mut postgres::Transaction<'_>,
+    subnet_id: Uuid,
+    request_id: Uuid,
+) -> Result<(), ApiError> {
+    tx.query_opt(
+        "SELECT s.id FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id = s.vpc_id
              WHERE s.id = $1 AND v.project_id = 'default' AND NOT s.external_dhcp FOR UPDATE OF s",
-            &[&request.subnet_id],
-        ).map_err(internal)?.ok_or((StatusCode::NOT_FOUND, "Subnet not found."))?;
+        &[&subnet_id],
+    )
+    .map_err(internal)?
+    .ok_or((StatusCode::NOT_FOUND, "Subnet not found."))?;
+    tx.execute(
+        "UPDATE vmotter.network_ports p SET released_at=now() FROM vmotter.jobs j
+             WHERE p.subnet_id=$1 AND j.network_port_id=p.id AND j.deletion_state='deleted'
+               AND p.released_at IS NULL AND p.withdrawn_at < now() - interval '1 hour'",
+        &[&subnet_id],
+    )
+    .map_err(internal)?;
 
-        // Test the first usable address after the gateway, then the address
-        // following each live reservation. This also finds holes after release.
-        tx.execute(
+    // Test the first usable address after the gateway, then the address
+    // following each live reservation. This also finds holes after release.
+    tx.execute(
             "WITH candidates AS (
                 SELECT network(prefix)::inet + 2 AS address FROM vmotter.subnets WHERE id = $1
                 UNION ALL
@@ -270,31 +294,58 @@ pub(super) async fn reserve_port(
             SELECT $2::uuid, $1, address,
                 ('02' || substr(md5($2::uuid::text), 1, 10))::macaddr
             FROM free ON CONFLICT (request_id) DO NOTHING",
-            &[&request.subnet_id, &request.request_id],
+            &[&subnet_id, &request_id],
         ).map_err(registration_error)?;
-        let row = tx.query_opt(
-            "SELECT p.subnet_id, p.released_at IS NOT NULL, to_jsonb(p)
+    Ok(())
+}
+
+pub(super) async fn reserve_port(
+    Json(request): Json<PortRequest>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let mut db = crate::storage::connect().map_err(internal)?;
+        let mut tx = db.transaction().map_err(internal)?;
+        reserve_address(&mut tx, request.subnet_id, request.request_id)?;
+        let row = tx
+            .query_opt(
+                "SELECT p.subnet_id, p.released_at IS NOT NULL, to_jsonb(p)
              FROM vmotter.network_ports p WHERE p.request_id = $1",
-            &[&request.request_id],
-        ).map_err(internal)?.ok_or((StatusCode::CONFLICT, "No usable addresses remain."))?;
+                &[&request.request_id],
+            )
+            .map_err(internal)?
+            .ok_or((StatusCode::CONFLICT, "No usable addresses remain."))?;
         if row.get::<_, Uuid>(0) != request.subnet_id || row.get::<_, bool>(1) {
-            return Err((StatusCode::CONFLICT, "This request already identifies a different or released port."));
+            return Err((
+                StatusCode::CONFLICT,
+                "This request already identifies a different or released port.",
+            ));
         }
         let value = row.get(2);
         tx.commit().map_err(internal)?;
         Ok(Json(value))
-    }).await.map_err(internal)?
+    })
+    .await
+    .map_err(internal)?
 }
 
-pub(super) async fn release_port(Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
+pub(super) async fn release_port(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
     tokio::task::spawn_blocking(move || {
         let mut client = crate::storage::connect().map_err(internal)?;
         let mut tx = client.transaction().map_err(internal)?;
-        tx.query_opt(
-            "SELECT p.id FROM vmotter.network_ports p JOIN vmotter.subnets s ON s.id=p.subnet_id
+        let port = tx.query_opt(
+            "SELECT p.subnet_id FROM vmotter.network_ports p JOIN vmotter.subnets s ON s.id=p.subnet_id
              JOIN vmotter.vpcs v ON v.id=s.vpc_id WHERE p.id=$1 AND v.project_id='default' FOR UPDATE OF p",
             &[&id],
         ).map_err(internal)?.ok_or((StatusCode::NOT_FOUND, "Port not found."))?;
+        if app.config.edge_dhcp_subnets.contains(&port.get::<_, Uuid>(0)) {
+            return Err((StatusCode::CONFLICT, "Wait for Edge DHCP withdrawal before releasing this port."));
+        }
+        if tx.query_opt("SELECT id FROM vmotter.jobs WHERE network_port_id=$1", &[&id]).map_err(internal)?.is_some() {
+            return Err((StatusCode::CONFLICT, "Delete the managed VM to release this port."));
+        }
         if let Some(row) = tx.query_opt(
             "SELECT coalesce(e.state='missing' AND e.last_confirmed_at IS NOT NULL AND e.observed_at > now() - INTERVAL '90 seconds', false)
              FROM vmotter.network_port_bindings b LEFT JOIN vmotter.network_port_evidence e ON e.binding_id=b.id
@@ -403,10 +454,10 @@ pub(super) async fn set_port_group(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BridgePolicyRequest {
-    subnet_id: Uuid,
-    bridge: String,
-    gateway_mac: Option<String>,
-    ports: std::collections::BTreeMap<Uuid, String>,
+    pub(super) subnet_id: Uuid,
+    pub(super) bridge: String,
+    pub(super) gateway_mac: Option<String>,
+    pub(super) ports: std::collections::BTreeMap<Uuid, String>,
 }
 
 fn interface_name(name: &str) -> bool {
@@ -438,9 +489,19 @@ pub(super) async fn bridge_policy(
         ));
     }
     tokio::task::spawn_blocking(move || {
-        let ports = serde_json::to_value(&input.ports).map_err(internal)?;
         let mut db = crate::storage::connect().map_err(internal)?;
-        let row = db.query_opt(
+        compile_bridge_policy(&mut db, input).map(Json)
+    })
+    .await
+    .map_err(internal)?
+}
+
+pub(super) fn compile_bridge_policy(
+    db: &mut impl postgres::GenericClient,
+    input: BridgePolicyRequest,
+) -> Result<Value, ApiError> {
+    let ports = serde_json::to_value(&input.ports).map_err(internal)?;
+    let row = db.query_opt(
             "WITH subnet AS (
                 SELECT s.id, s.vpc_id, s.prefix FROM vmotter.subnets s
                 JOIN vmotter.vpcs v ON v.id = s.vpc_id WHERE s.id = $1 AND v.project_id = 'default' AND NOT s.external_dhcp
@@ -485,12 +546,17 @@ pub(super) async fn bridge_policy(
                 ) FROM subnet",
             &[&input.subnet_id, &ports, &input.bridge, &input.gateway_mac],
         ).map_err(internal)?.ok_or((StatusCode::NOT_FOUND, "Subnet not found."))?;
-        if row.get::<_, i64>(0) != input.ports.len() as i64 {
-            return Err((StatusCode::CONFLICT, "Each port must be an active reservation in the same subnet."));
-        }
-        if row.get::<_, i64>(1) > 4096 {
-            return Err((StatusCode::CONFLICT, "The compiled bridge policy exceeds the flow limit."));
-        }
-        Ok(Json(row.get(2)))
-    }).await.map_err(internal)?
+    if row.get::<_, i64>(0) != input.ports.len() as i64 {
+        return Err((
+            StatusCode::CONFLICT,
+            "Each port must be an active reservation in the same subnet.",
+        ));
+    }
+    if row.get::<_, i64>(1) > 4096 {
+        return Err((
+            StatusCode::CONFLICT,
+            "The compiled bridge policy exceeds the flow limit.",
+        ));
+    }
+    Ok(row.get(2))
 }
