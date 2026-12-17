@@ -1,4 +1,12 @@
 {
+  "VM SSH certificate": "VM の SSH 証明書",
+  "Select a device key": "デバイスキーを選択",
+  "The certificate allows new connections for five minutes.": "証明書で新規接続できるのは 5 分間です。",
+  "Connect from a network allowed by the VM security group.": "VM のセキュリティグループが許可するネットワークから接続してください。",
+  "Issue SSH certificate": "SSH 証明書を発行",
+  "Download certificate": "証明書をダウンロード",
+  "Download SSH host key": "SSH ホストキーをダウンロード",
+  "Replace device-key with your private key path.": "device-key を秘密鍵のパスに置き換えてください。",
   "Worker data network": "ワーカーデータネットワーク",
   "Default VKS network": "既定の VKS ネットワーク",
   "Project compute quota": "プロジェクトのコンピュート上限",

@@ -1,4 +1,12 @@
 {
+  "VM SSH certificate": "VM SSH 인증서",
+  "Select a device key": "기기 키를 선택하세요",
+  "The certificate allows new connections for five minutes.": "인증서는 5분 동안 새 연결을 허용합니다.",
+  "Connect from a network allowed by the VM security group.": "VM 보안 그룹에서 허용한 네트워크에서 접속하세요.",
+  "Issue SSH certificate": "SSH 인증서 발급",
+  "Download certificate": "인증서 다운로드",
+  "Download SSH host key": "SSH 호스트 키 다운로드",
+  "Replace device-key with your private key path.": "device-key를 개인 키 파일 경로로 바꾸세요.",
   "Worker data network": "워커 데이터 네트워크",
   "Default VKS network": "기본 VKS 네트워크",
   "Project compute quota": "프로젝트 컴퓨팅 한도",

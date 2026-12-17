@@ -73,7 +73,7 @@
       {/if}
       {#if networkInstance.result?.id}<div><dt>{t('Instance ID')}</dt><dd class="mono">{networkInstance.result.id}</dd></div>{/if}
     </dl>
-    {#if allowSsh && (networkInstance.ssh_tls_port || networkInstance.ssh_tls_enabled)}
+    {#if (allowSsh || networkInstance.device_certificate_ssh) && (networkInstance.ssh_tls_port || networkInstance.ssh_tls_enabled)}
       <div class="panel-body">
         <div class="inline-form">
           <strong>{t('Public SSH over TLS')}</strong>
@@ -82,7 +82,10 @@
           </button>
         </div>
         {#if sshError}<p class="error" role="alert">{t(sshError)}</p>{/if}
-        {#if networkInstance.ssh_tls_enabled && networkInstance.ssh_tls_port && networkInstance.public_hostname}
+        {#if networkInstance.ssh_tls_enabled && networkInstance.ssh_tls_hostname}
+          <p class="muted">{networkInstance.ssh_tls_hostname}</p>
+          <button class="secondary" type="button" onclick={() => navigate('ssh-keys', refresh)}>{t('Issue SSH certificate')}</button>
+        {:else if networkInstance.ssh_tls_enabled && networkInstance.ssh_tls_port && networkInstance.public_hostname}
           <p class="muted">{t('Add this entry to your OpenSSH configuration.')}</p>
           <pre class="ssh-command">{`Host ${networkInstance.public_hostname}\n  User ubuntu\n  ProxyCommand openssl s_client -quiet -verify_return_error -verify_hostname %h -servername %h -connect %h:${networkInstance.ssh_tls_port}`}</pre>
           <code>ssh ubuntu@{networkInstance.public_hostname}</code>

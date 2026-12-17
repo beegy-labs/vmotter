@@ -42,7 +42,7 @@ export const parentPage = {
 
 export function workspaceMenus(surface, readOnly, projectUser = false) {
   if (projectUser) return {
-    manage: [['Instances', 'instances'], ['Load balancers', 'load-balancers']],
+    manage: [['Instances', 'instances'], ['SSH access', 'ssh-keys'], ['Load balancers', 'load-balancers']],
     monitor: [['Instance metrics', 'instance-metrics'], ['Load balancer traffic', 'balancer-traffic']]
   };
   if (readOnly) return { monitor: admin.monitor };

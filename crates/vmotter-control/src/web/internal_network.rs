@@ -553,7 +553,7 @@ pub(super) fn compile_bridge_policy(
                       AND in_rule.port = out_rule.port
                 )
                 ORDER BY source, destination, protocol, port LIMIT 4097
-            ), http_ports AS (
+            ), service_ports AS (
                 SELECT DISTINCT p.interface, (target->>'port')::integer AS port
                 FROM selected p JOIN vmotter.jobs j ON j.network_port_id=p.id
                 JOIN subnet s ON true
@@ -566,6 +566,14 @@ pub(super) fn compile_bridge_policy(
                 WHERE $7 AND e.id AND NOT p.remote AND NOT p.vks
                     AND j.monitoring_slot IS NULL AND j.status='succeeded' AND j.deletion_state IS NULL
                     AND p.vm_id::text=j.result->>'id' AND target->>'vm'=p.vm_id::text
+                UNION
+                SELECT p.interface, 22 AS port
+                FROM selected p JOIN vmotter.jobs j ON j.network_port_id=p.id
+                JOIN subnet s ON true JOIN vmotter.vpcs v ON v.id=s.vpc_id AND v.project_id=j.project_id
+                WHERE $7 AND j.ssh_tls_enabled AND NOT p.remote AND NOT p.vks
+                    AND j.status='succeeded' AND j.deletion_state IS NULL AND j.monitoring_slot IS NULL
+                    AND j.worker_group_id IS NULL AND j.worker_release_id IS NULL
+                    AND p.vm_id::text=j.result->>'id' AND j.result->>'ssh_host_key' <> ''
             )
             SELECT (SELECT count(*) FROM selected), (SELECT count(*) FROM flows),
                 jsonb_build_object(
@@ -592,10 +600,10 @@ pub(super) fn compile_bridge_policy(
                               FROM flows)
                 ) || CASE WHEN $6::text IS NOT NULL THEN jsonb_build_object('overlay_vni', subnet.vni)
                           ELSE '{}'::jsonb END
-                  || (SELECT CASE WHEN count(*)=0 THEN '{}'::jsonb ELSE jsonb_build_object('http_ports',
+                  || (SELECT CASE WHEN count(*)=0 THEN '{}'::jsonb ELSE jsonb_build_object('service_ports',
                       jsonb_agg(jsonb_build_object('destination', interface, 'port', port,
                           'until', floor(extract(epoch from statement_timestamp()))::bigint + 60)
-                          ORDER BY interface, port)) END FROM http_ports)
+                          ORDER BY interface, port)) END FROM service_ports)
                   FROM subnet",
             &[&input.subnet_id, &ports, &input.bridge, &input.gateway_mac,&worker,&overlay,&gateway,&node_port],
         ).map_err(internal)?.ok_or((StatusCode::NOT_FOUND, "Subnet not found."))?;

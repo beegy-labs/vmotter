@@ -12,10 +12,13 @@ pub(super) struct JobView {
     can_edit_dns: bool,
     private_ip: Option<std::net::Ipv4Addr>,
     managed_ssh: bool,
+    device_certificate_ssh: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     direct_ssh: Option<Vec<DirectSshPath>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ssh_tls_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssh_tls_hostname: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -186,7 +189,9 @@ async fn job_views(
             .unwrap_or_default();
         let linked = cloudflare.linked;
         let wildcards = cloudflare.wildcards;
-        Ok(load()?
+        let jobs = load()?;
+        let managed_regions = super::public_ssh::managed_regions(&app.config, &jobs)?;
+        Ok(jobs
             .into_iter()
             .map(|job| {
                 let dns_name = if let Some(port) = job.network_port_id {
@@ -239,16 +244,23 @@ async fn job_views(
                         .as_ref()
                         .map(|alias| format!("{alias}.private.{}", dns.suffix))
                 });
-                let managed_ssh = app.managed_ssh.is_some()
+                let has_ssh_host_key = app.managed_ssh.is_some()
                     && job
                         .result
                         .as_ref()
                         .is_some_and(|result| result["ssh_host_key"].is_string());
+                let device_certificate_ssh = has_ssh_host_key && job.network_port_id.is_some()
+                    && job.worker_group_id.is_none() && job.worker_release_id.is_none()
+                    && job.monitoring_slot.is_none() && job.status == "succeeded" && job.deletion_state.is_none();
+                let ssh_tls_hostname = job.network_port_id.filter(|_| device_certificate_ssh)
+                    .and_then(|port| managed_regions.get(&port))
+                    .and_then(|region| super::public_ssh::hostname(&job.public_dns_label, Some(region), app.config.cloudflare_zone.as_deref()));
                 JobView {
-                    managed_ssh,
+                    managed_ssh: has_ssh_host_key && (job.network_port_id.is_none() || job.worker_release_id.is_some()),
+                    device_certificate_ssh,
                     direct_ssh: None,
                     ssh_tls_port: app.config.ssh_tls_port.filter(|_| {
-                        job.worker_group_id.is_none()
+                        ssh_tls_hostname.is_some() || (job.worker_group_id.is_none()
                             && job.worker_release_id.is_none()
                             && job.monitoring_slot.is_none()
                             && job.network_port_id.is_none()
@@ -256,8 +268,9 @@ async fn job_views(
                             && job.public_hostname.is_some()
                             && job.dns_region.is_some()
                             && job.status == "succeeded"
-                            && job.deletion_state.is_none()
+                            && job.deletion_state.is_none())
                     }),
+                    ssh_tls_hostname,
                     can_edit_dns,
                     dns_alias_name,
                     dns_name,

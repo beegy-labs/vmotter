@@ -152,8 +152,9 @@ pub(super) async fn issue_guest_password(
 
 pub(super) async fn list_device_keys(
     State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
 ) -> Result<Json<device_keys::Settings>, ApiError> {
-    task::spawn_blocking(move || device_keys::settings(app.managed_ssh.is_some()))
+    task::spawn_blocking(move || device_keys::settings(&project, app.managed_ssh.is_some()))
         .await
         .map_err(internal)?
         .map(Json)
@@ -162,6 +163,7 @@ pub(super) async fn list_device_keys(
 
 pub(super) async fn register_device_key(
     State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Json(input): Json<device_keys::RegisterRequest>,
 ) -> Result<StatusCode, ApiError> {
     if app.managed_ssh.is_none() {
@@ -180,7 +182,7 @@ pub(super) async fn register_device_key(
             "Use an Ed25519 or RSA public key (2048 to 8192 bits).",
         )
     })?;
-    match task::spawn_blocking(move || device_keys::register(&name, &public_key))
+    match task::spawn_blocking(move || device_keys::register(&project, &name, &public_key))
         .await
         .map_err(internal)?
         .map_err(internal)?
@@ -196,8 +198,11 @@ pub(super) async fn register_device_key(
     }
 }
 
-pub(super) async fn delete_device_key(Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
-    let removed = task::spawn_blocking(move || device_keys::remove(id))
+pub(super) async fn delete_device_key(
+    Path(id): Path<Uuid>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+) -> Result<StatusCode, ApiError> {
+    let removed = task::spawn_blocking(move || device_keys::remove(&project, id))
         .await
         .map_err(internal)?
         .map_err(internal)?;
@@ -206,6 +211,49 @@ pub(super) async fn delete_device_key(Path(id): Path<Uuid>) -> Result<StatusCode
     } else {
         Err((StatusCode::NOT_FOUND, "SSH key not found."))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeviceCertificateRequest {
+    key_id: Uuid,
+}
+
+pub(super) async fn ssh_device_certificate(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+    Json(input): Json<DeviceCertificateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let access = app.managed_ssh.as_ref().ok_or((StatusCode::SERVICE_UNAVAILABLE, "Managed SSH is disabled."))?;
+    let _permit = reserve_ssh_slot(access)?;
+    let row = task::spawn_blocking(move || {
+        crate::storage::connect()?.query_opt(
+            "SELECT j.result->>'id', j.result->>'ssh_host_key', k.public_key, host(p.address)
+             FROM vmotter.jobs j
+             JOIN vmotter.ssh_device_keys k ON k.project_id=j.project_id
+             JOIN vmotter.network_ports p ON p.id=j.network_port_id
+             JOIN vmotter.subnets s ON s.id=p.subnet_id
+             JOIN vmotter.vpcs v ON v.id=s.vpc_id AND v.project_id=j.project_id
+             WHERE j.id=$1 AND k.id=$2 AND j.project_id=$3 AND j.status='succeeded'
+               AND j.deletion_state IS NULL AND NOT s.external_dhcp
+               AND p.released_at IS NULL AND p.withdrawn_at IS NULL
+               AND j.monitoring_slot IS NULL AND j.worker_group_id IS NULL AND j.worker_release_id IS NULL
+               AND j.result->>'id' IS NOT NULL AND j.result->>'ssh_host_key' IS NOT NULL",
+            &[&id,&input.key_id,&project],
+        ).map_err(anyhow::Error::from)
+    }).await.map_err(internal)?.map_err(internal)?
+        .ok_or((StatusCode::NOT_FOUND, "SSH key or instance not found."))?;
+    let vm_id = row.get::<_, String>(0).parse::<Uuid>().map_err(internal)?;
+    let host_key = vmotter_worker::ed25519_key(&row.get::<_, String>(1)).map_err(internal)?;
+    let key = vmotter_worker::device_public_key(&row.get::<_, String>(2)).map_err(internal)?;
+    let certificate = access.certificate(&key, vm_id).await.map_err(internal)?;
+    Ok(Json(serde_json::json!({
+        "certificate": certificate,
+        "host_key": host_key,
+        "vm_id": vm_id,
+        "private_ip": row.get::<_, String>(3),
+    })))
 }
 
 pub(super) async fn sync_device_keys(app: &App) -> Result<()> {

@@ -1,6 +1,6 @@
 <script>
   import DeviceKeys from './DeviceKeys.svelte';
-  let { api, t, instances, id = $bindable('') } = $props();
+  let { api, t, instances, managedOnly = false, id = $bindable('') } = $props();
   let guests = $derived(instances.filter(vm => vm.managed_ssh && vm.private_ip && !vm.deletion_state));
   let guest = $derived(guests.find(vm => vm.id === id));
   let mode = $state('key');
@@ -37,6 +37,7 @@
   }
 </script>
 <header class="page-title"><h1>{t('SSH access')}</h1></header>
+{#if !managedOnly}
 <section class="panel">
   <div class="panel-heading"><h2>{t('SSH authentication')}</h2></div>
   <form class="create-form launch-form" onsubmit={save}>
@@ -75,7 +76,10 @@
     {/if}
   </form>
 </section>
-{#if mode === 'key'}<DeviceKeys {api} {t} embedded />{/if}
+{/if}
+{#if managedOnly || mode === 'key'}
+  <DeviceKeys {api} {t} embedded instances={instances.filter(vm => vm.device_certificate_ssh)} />
+{/if}
 <style>
   .panel { max-width: 52rem; }
   .credential { display: grid; gap: .65rem; padding: 1rem; border: 1px solid var(--line); border-radius: .45rem; }

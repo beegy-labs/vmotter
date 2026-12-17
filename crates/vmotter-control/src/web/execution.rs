@@ -168,7 +168,8 @@ pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobCl
             jobs::assign_worker(client, job, worker)?;
         }
         let percent = crate::compute::allocation::worker_cpu_allocation(client, &job.host)?;
-        let keys = (app.managed_ssh.is_some() && job.project_id == jobs::DEFAULT_PROJECT)
+        let sync_legacy_keys = job.network_port_id.is_none() || job.worker_release_id.is_some();
+        let keys = (app.managed_ssh.is_some() && job.project_id == jobs::DEFAULT_PROJECT && sync_legacy_keys)
             .then(device_keys::snapshot)
             .transpose()?;
         let attachment = managed_network::attachment(client, &app.config, job)?;
@@ -317,11 +318,7 @@ async fn execute(
     } else if let Some(network) = &worker.network {
         args.extend(["--network", network]);
     }
-    let uses_managed_ssh = if attachment.is_some() {
-        job.worker_release_id.is_some()
-    } else {
-        worker.network.is_some()
-    };
+    let uses_managed_ssh = attachment.is_some() || worker.network.is_some();
     if uses_managed_ssh {
         if let Some(ssh) = &app.managed_ssh {
             if job.monitoring_slot.is_some() {

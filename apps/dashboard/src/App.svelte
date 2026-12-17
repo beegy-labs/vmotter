@@ -401,7 +401,7 @@
   function consolePageFromUrl() {
     const params = new URLSearchParams(window.location.search);
     const view = params.get('view');
-    if (projectUser && !['instances', 'instance-metrics', 'load-balancers', 'balancer-traffic'].includes(view)) return null;
+    if (projectUser && !['instances', 'instance-metrics', 'ssh-keys', 'load-balancers', 'balancer-traffic'].includes(view)) return null;
     return consoleArea(view) === params.get('area') ? view : null;
   }
 
@@ -843,7 +843,7 @@
         <header class="page-title"><h1>{t('Port verification')}</h1></header>
         <NetworkEvidence {api} {t} manage />
       {:else if page === 'ssh-keys'}
-        <SshAccess {api} {t} instances={networkTargets} bind:id={sshAccessInstanceId} />
+        <SshAccess {api} {t} instances={networkTargets} managedOnly={projectUser} bind:id={sshAccessInstanceId} />
       {:else if page === 'patch-notes' && management}
         {@render deferredView(() => import('./features/patch-notes/PatchNotes.svelte'), { api, t })}
       {:else if page === 'account'}

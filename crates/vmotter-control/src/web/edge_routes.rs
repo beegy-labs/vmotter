@@ -347,6 +347,16 @@ pub(super) async fn edge_policy(
             }
             failure => eprintln!("VMOtter SSH TLS routes are unavailable: {failure:?}"),
         }
+        let zone = app.config.cloudflare_zone.clone();
+        match task::spawn_blocking(move || super::public_ssh::managed_routes(&managed, observed_at, zone.as_deref())).await {
+            Ok(Ok(routes)) => {
+                for (route, subnet) in routes.into_iter().take(limit.saturating_sub(policy.ssh_tls.len())) {
+                    policy.target_subnets.insert(route.target, subnet);
+                    policy.ssh_tls.push(route);
+                }
+            }
+            failure => eprintln!("VMOtter managed SSH TLS routes are unavailable: {failure:?}"),
+        }
     }
     if supports_managed_dhcp && supports_withdrawals && !policy.managed_dhcp.is_empty() {
         let subnets = app.config.edge_dhcp_subnets.clone();

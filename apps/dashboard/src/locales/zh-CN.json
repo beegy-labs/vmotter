@@ -1,4 +1,12 @@
 {
+  "VM SSH certificate": "虚拟机 SSH 证书",
+  "Select a device key": "选择设备密钥",
+  "The certificate allows new connections for five minutes.": "证书可在五分钟内建立新连接。",
+  "Connect from a network allowed by the VM security group.": "请从虚拟机安全组允许的网络连接。",
+  "Issue SSH certificate": "签发 SSH 证书",
+  "Download certificate": "下载证书",
+  "Download SSH host key": "下载 SSH 主机密钥",
+  "Replace device-key with your private key path.": "请将 device-key 替换为您的私钥路径。",
   "Worker data network": "工作节点数据网络",
   "Default VKS network": "默认 VKS 网络",
   "Project compute quota": "项目计算配额",

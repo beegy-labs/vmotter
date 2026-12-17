@@ -120,3 +120,19 @@ The default project can also use its managed VPCs or the shared guest network.
 Choose one network per load balancer. For managed private endpoints, set the
 Edge private listener to an address the VPC can reach. The listener checks
 the client's source address against the VPC's subnets.
+
+New managed VMs launched with the Controller SSH CA can use project device
+keys from Console. Register the public key, choose the VM and download its
+five-minute SSH certificate and host key. Connect with the matching local
+private key from a network allowed by the VM security group. Removing the key
+stops certificate renewal. Existing certificates expire on schedule, and
+established SSH sessions follow the VM's SSH configuration.
+
+To connect through a shared public IPv4 address, configure the regional
+wildcard DNS record and a certificate whose DNS names cover
+`*.<region>.public.<zone>`. Enable the Edge SSH TLS listener and set the same
+port in the Controller configuration. Then enable public SSH from the VM's
+Console details. Use the OpenSSH configuration shown with the issued
+certificate. The public endpoint forwards the SSH stream to the VM's port 22
+after Edge DHCP and Worker NIC verification. It uses the same shared port for
+all enabled VM hostnames.
