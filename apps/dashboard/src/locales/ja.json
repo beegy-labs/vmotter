@@ -2,6 +2,7 @@
   "Choose a worker group name and a VKS subnet in this project.": "ワーカーグループ名を入力し、このプロジェクトの VKS サブネットを選択してください。",
   "Verify the VKS data subnet and the project policies before provisioning workers.": "ワーカーをプロビジョニングする前に、VKS データサブネットとプロジェクトポリシーを確認してください。",
   "Worker operation failed.": "ワーカー操作に失敗しました。",
+  "Existing Kubernetes bootstrap files do not match the managed worker.": "既存の Kubernetes 参加用ファイルがこの管理対象ワーカーの情報と一致しません。",
   "VKS worker group not found.": "VKS ワーカーグループが見つかりません。",
   "Waiting for project VKS worker approval": "プロジェクトの VKS ワーカー承認を待機中",
   "No VPC is configured for VKS access.": "VKS アクセスが設定された VPC はありません。",

@@ -232,6 +232,10 @@ impl Cluster {
         self.join.as_ref()?.endpoint.rsplit_once(':').map(|(host, _)| host)
     }
 
+    pub(crate) fn join_ca_sha256(&self) -> Option<&str> {
+        self.join.as_ref().map(|join| join.ca_sha256.as_str())
+    }
+
     pub(crate) fn can_join(&self) -> bool {
         self.join.is_some()
     }

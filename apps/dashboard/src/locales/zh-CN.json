@@ -2,6 +2,7 @@
   "Choose a worker group name and a VKS subnet in this project.": "请输入工作组名称并选择本项目的 VKS 子网。",
   "Verify the VKS data subnet and the project policies before provisioning workers.": "配置工作节点前，请验证 VKS 数据子网和项目策略。",
   "Worker operation failed.": "工作节点操作失败。",
+  "Existing Kubernetes bootstrap files do not match the managed worker.": "现有 Kubernetes 加入文件与此受管工作节点的信息不匹配。",
   "VKS worker group not found.": "找不到 VKS 工作组。",
   "Waiting for project VKS worker approval": "正在等待项目的 VKS 工作节点审批",
   "No VPC is configured for VKS access.": "没有配置 VKS 访问权限的 VPC。",

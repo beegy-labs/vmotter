@@ -117,13 +117,21 @@ deletion retries automatically after the next valid acknowledgement. IPAM
 releases the address separately after NIC removal and Edge withdrawal checks.
 Upgrade Edge and Worker with Controller for this sequence.
 
+If kubeadm is interrupted, Controller retries only bootstrap files associated
+with the same managed VM and cluster CA. It checks the CA before reusing it
+and preserves an existing kubelet identity when starting the service again.
+Files from a different VM or cluster require operator investigation.
+[Kubeadm join preflight checks](https://github.com/kubernetes/kubernetes/blob/v1.38.0/cmd/kubeadm/app/preflight/checks.go#L1021-L1047)
+
 From the internal network screen in Admin, download the Cilium profile for
 the registered subnet. The download includes the per-node profile and the
 project workload guard. Deploy both and [cilium-reader.yaml](cilium-reader.yaml)
 through the cluster configuration workflow. The profile selects the exact
 `vmotter.io/vks-subnet` label that VMOtter adds during worker join. It limits
 Cilium NodePort addresses to the subnet's data CIDR, authorizes IPv4 masquerading, and keeps both guest NICs
-available to Cilium. The workload guard denies access to node identities,
+available to Cilium. The profile pins Cilium's direct-routing device to the
+management NIC and limits the Gateway listener addresses to the data subnet.
+The workload guard denies access to node identities,
 reserved network ranges, and other project namespaces. The existing project
 policies govern DNS and approved internet access. The controller checks the installed profile before admission
 and when selecting live Gateway targets. Overlapping per-node overrides of
@@ -132,6 +140,7 @@ network do not require this profile. Replace experimental dual-NIC workers
 that joined before VMOtter supplied the subnet label and data-only default route.
 
 [Cilium applies per-node settings on agent startup](https://docs.cilium.io/en/stable/configuration/per-node-config/).
+Regenerate older subnet profiles that omit the management routing device.
 Verify Cilium's effective agent settings after starting the managed workers.
 Ensure other Cilium overrides and any kube-proxy installation do not publish
 the NodePort on the management network. The Worker data bridge allows only

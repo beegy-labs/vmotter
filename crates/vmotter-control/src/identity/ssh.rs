@@ -8,7 +8,7 @@ use std::{
     fs,
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::Arc,
     time::Duration,
 };
@@ -25,6 +25,19 @@ use vmotter_worker::ed25519_key;
 const SESSION_HEARTBEAT: Duration = Duration::from_secs(15);
 const SESSION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const WORKER_BOOTSTRAP_CONFLICT: &str =
+    "Existing Kubernetes bootstrap files do not match the managed worker.";
+
+#[derive(Debug)]
+struct GuestBootstrapExit(ExitStatus);
+
+impl std::fmt::Display for GuestBootstrapExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "guest bootstrap command failed ({})", self.0)
+    }
+}
+
+impl std::error::Error for GuestBootstrapExit {}
 
 fn spawn_guest_stdin(command: &mut Command, script: &str) -> std::io::Result<tokio::process::Child> {
     command
@@ -389,11 +402,16 @@ impl Access {
         .context("enroll worker in the tailnet")
     }
 
-    pub(crate) async fn configure_worker_boot(&self, target: &Target) -> Result<()> {
+    pub(crate) async fn configure_worker_boot(
+        &self,
+        target: &Target,
+        registered: bool,
+    ) -> Result<()> {
         self.worker_bootstrap(
             target,
             r#"sudo -n flock -w 5 /run/vmotter-worker-boot.lock /bin/sh -c '
                 set -eu
+                read -r registered
                 # OpenYurt parses crictl output as JSON. An explicit endpoint
                 # suppresses the default endpoint discovery warnings.
                 if ! test -e /etc/crictl.yaml && ! test -L /etc/crictl.yaml; then
@@ -419,31 +437,48 @@ impl Access {
                 if test "$(systemctl show -p LoadState --value yurthub.service)" = loaded; then
                     systemctl start yurthub.service
                 fi
+                if test "$registered" = yes && test -s /etc/kubernetes/kubelet.conf; then
+                    systemctl enable --now kubelet.service
+                fi
             '"#,
-            &[],
+            if registered { b"yes\n" } else { b"no\n" },
             25,
         )
         .await
         .context("configure Kubernetes worker services for restart")
     }
 
-    pub(crate) async fn join_worker(&self, target: &Target, config: &[u8]) -> Result<()> {
-        self.worker_bootstrap(
-            target,
-            r#"sudo -n flock -w 5 /run/vmotter-kubeadm.lock /bin/sh -c '
-                set -eu
-                if test -s /etc/kubernetes/kubelet.conf; then exit 0; fi
-                umask 077
-                f=$(mktemp /run/vmotter-join.XXXXXX)
-                trap "rm -f -- $f" EXIT
-                cat > "$f"
-                timeout 150s kubeadm join --config "$f"
-            '"#,
-            config,
-            170,
-        )
-        .await
-        .context("join worker to Kubernetes")
+    pub(crate) async fn join_worker(
+        &self,
+        target: &Target,
+        name: &str,
+        ca_sha256: &str,
+        config: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            vmotter_edge::valid_hostname(name)
+                && !name.contains('.')
+                && ca_sha256.len() == 64
+                && ca_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "invalid worker bootstrap identity"
+        );
+        let body = include_str!("guest_worker_join.sh");
+        let script = format!(
+            "sudo -n flock -w 5 /run/vmotter-kubeadm.lock /bin/sh -c '{}'",
+            body.replace('\'', "'\"'\"'"),
+        );
+        let mut input = format!("{name}\n{}\n{}\n", target.id, ca_sha256.to_ascii_lowercase())
+            .into_bytes();
+        input.extend_from_slice(config);
+        match self.worker_bootstrap(target, &script, &input, 170).await {
+            Err(error)
+                if error.downcast_ref::<GuestBootstrapExit>()
+                    .is_some_and(|status| status.0.code() == Some(78)) =>
+            {
+                anyhow::bail!(WORKER_BOOTSTRAP_CONFLICT)
+            }
+            result => result.context("join worker to Kubernetes"),
+        }
     }
 
     async fn worker_bootstrap(
@@ -464,10 +499,9 @@ impl Access {
             let sent = stdin.write_all(input).await;
             drop(stdin);
             let status = child.wait().await?;
-            ensure!(
-                status.success(),
-                "guest bootstrap command failed ({status})"
-            );
+            if !status.success() {
+                return Err(GuestBootstrapExit(status).into());
+            }
             if let Err(error) = sent {
                 ensure!(
                     error.kind() == std::io::ErrorKind::BrokenPipe,

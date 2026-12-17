@@ -18,6 +18,7 @@ fn profile(subnet: Uuid, prefix: &str) -> Value {
             "nodeSelector": { "matchLabels": { (worker_cluster::DATA_SUBNET_LABEL): subnet } },
             "defaults": {
                 "devices": "management0 data0",
+                "direct-routing-device": "management0",
                 "force-device-detection": "false",
                 "nodeport-addresses": prefix,
                 "node-port-bind-protection": "true",
@@ -248,40 +249,32 @@ pub(super) async fn verify_workload_guard(app: &App) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn verify(app: &App, subnet: Uuid) -> Result<()> {
-    let gateway = app
-        .config
-        .project_gateway
-        .as_ref()
-        .context("VKS Gateway is not configured")?;
-    let cluster = app
-        .config
-        .worker_cluster
-        .as_ref()
-        .context("VKS cluster is unavailable")?;
+fn uses_vpc_policy(config: &Config, project: &str, vpc: Uuid) -> bool {
+    project != jobs::DEFAULT_PROJECT || super::project_gateway::vpc_hostname(config, vpc).is_some()
+}
+
+pub(super) async fn verify(app: &App, subnet: Uuid, project: Option<&str>) -> Result<()> {
+    let (vpc, owner, prefix) = prefix(app, subnet, project).await?;
+    let gateway = app.config.project_gateway.as_ref().context("Cilium observer is unavailable")?;
+    let cluster = app.config.worker_cluster.as_ref().context("VKS cluster is unavailable")?;
+    let workload = async {
+        if uses_vpc_policy(&app.config, &owner, vpc) {
+            ensure!(
+                app.config.project_access.as_ref().is_some_and(|access| access.worker_vpcs.contains(&vpc)),
+                "the VPC is not approved for independent VKS workers"
+            );
+            super::project_access::verify_vpc_policies(app, &owner, vpc).await?;
+        } else {
+            verify_workload_guard(app).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
     let args = ["-n", CILIUM_NAMESPACE, "ciliumnodeconfigs.v2.cilium.io"];
-    let ((_, _, prefix), live, ()) = tokio::try_join!(
-        prefix(app, subnet, Some(jobs::DEFAULT_PROJECT)),
-        gateway.get(cluster.kubectl_path(), &args),
-        verify_workload_guard(app),
-    )?;
+    let (live, ()) = tokio::try_join!(gateway.get(cluster.kubectl_path(), &args), workload)?;
     ensure!(
         verified_profile(&live, subnet, &prefix),
         "Cilium NodePort settings do not match the managed VKS data subnet"
     );
-    Ok(())
-}
-
-pub(super) async fn verify_project_subnet(app: &App, project: &str, subnet: Uuid) -> Result<()> {
-    let (vpc, _, prefix) = prefix(app, subnet, Some(project)).await?;
-    ensure!(app.config.project_access.as_ref().is_some_and(|access| access.worker_vpcs.contains(&vpc)),
-        "the VPC is not approved for independent VKS workers");
-    let gateway = app.config.project_gateway.as_ref().context("Cilium observer is unavailable")?;
-    let cluster = app.config.worker_cluster.as_ref().context("VKS cluster is unavailable")?;
-    let args = ["-n", CILIUM_NAMESPACE, "ciliumnodeconfigs.v2.cilium.io"];
-    let (live, _) = tokio::try_join!(gateway.get(cluster.kubectl_path(), &args),
-        super::project_access::verify_vpc_policies(app, project, vpc))?;
-    ensure!(verified_profile(&live, subnet, &prefix), "Cilium does not match the project data subnet");
     Ok(())
 }
 
@@ -308,8 +301,11 @@ pub(super) async fn bundle(
     Path(subnet): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let (vpc, project, prefix) = profile_scope(&app, subnet).await?;
-    let namespace = if project == jobs::DEFAULT_PROJECT && super::project_gateway::vpc_hostname(&app.config, vpc).is_none() { PROJECT_NAMESPACE.to_owned() }
-        else { super::vks_project_policy::namespace(vpc) };
+    let namespace = if uses_vpc_policy(&app.config, &project, vpc) {
+        super::vks_project_policy::namespace(vpc)
+    } else {
+        PROJECT_NAMESPACE.to_owned()
+    };
     Ok(Json(json!({
         "apiVersion": "v1", "kind": "List",
         "items": [profile(subnet, &prefix), workload_guard(&namespace, &app.config.reserved_networks)]
@@ -321,6 +317,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dedicated_gateway_uses_vpc_policy_for_the_default_project() {
+        let dedicated = Uuid::new_v4();
+        let shared = Uuid::new_v4();
+        let config: Config = serde_json::from_value(json!({
+            "workers":{},
+            "project_gateway":{
+                "reader_kubeconfig":"/etc/vmotter/gateway-reader.conf",
+                "hostnames":["shared.example.net"],
+                "vpcs":{(dedicated.to_string()):"dedicated.example.net"}
+            }
+        })).unwrap();
+        assert!(uses_vpc_policy(&config, jobs::DEFAULT_PROJECT, dedicated));
+        assert!(!uses_vpc_policy(&config, jobs::DEFAULT_PROJECT, shared));
+        assert!(uses_vpc_policy(&config, "project-a", shared));
+    }
+
+    #[test]
     fn cilium_profile_only_matches_its_subnet_and_limits_nodeport_settings() {
         let id = Uuid::new_v4();
         let prefix = "172.30.4.0/24";
@@ -328,7 +341,7 @@ mod tests {
         assert!(matches_profile(&expected, id, prefix));
         assert!(!matches_profile(&expected, Uuid::new_v4(), prefix));
         assert!(!matches_profile(&expected, id, "172.30.0.0/16"));
-        for key in ["nodeport-addresses", "devices", "bpf-lb-sock-hostns-only"] {
+        for key in ["nodeport-addresses", "devices", "direct-routing-device", "bpf-lb-sock-hostns-only"] {
             let mut bad = expected.clone();
             bad["spec"]["defaults"][key] = json!("0.0.0.0/0");
             assert!(!matches_profile(&bad, id, prefix));

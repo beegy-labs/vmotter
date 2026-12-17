@@ -99,7 +99,11 @@ pub(super) async fn get_worker_group(
                 node["result"] = serde_json::json!({"id":vm});
             } else { node["result"] = Value::Null; }
             for field in ["worker_node_error", "deletion_error", "error"] {
-                if !node[field].is_null() { node[field] = serde_json::json!("Worker operation failed."); }
+                let safe_message = field == "worker_node_error"
+                    && node[field] == ssh::WORKER_BOOTSTRAP_CONFLICT;
+                if !node[field].is_null() && !safe_message {
+                    node[field] = serde_json::json!("Worker operation failed.");
+                }
             }
         }
     }
@@ -283,7 +287,7 @@ pub(super) async fn set_worker_group(
 }
 
 async fn verify_project_worker_network(app: &App, project: &str, subnet: Uuid) -> Result<(), ApiError> {
-    super::vks_network::verify_project_subnet(app, project, subnet).await.map_err(|error| {
+    super::vks_network::verify(app, subnet, Some(project)).await.map_err(|error| {
         eprintln!("VMOtter project VKS subnet {subnet}: {error:#}");
         (StatusCode::CONFLICT, "Verify the VKS data subnet and the project policies before provisioning workers.")
     })

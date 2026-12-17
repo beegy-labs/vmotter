@@ -143,10 +143,8 @@ pub(super) async fn check_replacement(
         .filter(|member| member.ready)
         .context("replacement worker is no longer ready")?;
     if let Some(port) = job.network_port_id {
-        if job.project_id != jobs::DEFAULT_PROJECT {
-            let (_, subnet, _) = super::vks_network::reserved_data_address(job, port).await?;
-            super::vks_network::verify_project_subnet(app, &job.project_id, subnet).await?;
-        }
+        let (_, subnet, _) = super::vks_network::reserved_data_address(job, port).await?;
+        super::vks_network::verify(app, subnet, Some(&job.project_id)).await?;
         ensure!(super::vks_network::confirm_placement(app, cluster, job, vm, &member, port, false).await?,
             "replacement worker has no verified placement labels");
         let subnets = app.config.edge_dhcp_subnets.clone();
@@ -251,7 +249,7 @@ async fn reconcile_worker_membership(
     }
     if member.is_some() {
         let (target, access, _permit) = worker_ssh_session(app, job, vm).await?;
-        access.configure_worker_boot(&target).await?;
+        access.configure_worker_boot(&target, true).await?;
         return Ok(member);
     }
     let (target, access, _permit) = worker_ssh_session(app, job, vm).await?;
@@ -285,7 +283,7 @@ async fn reconcile_worker_membership(
     } else {
         None
     };
-    access.configure_worker_boot(&target).await?;
+    access.configure_worker_boot(&target, false).await?;
     let subnet = if let Some(port) = job.network_port_id {
         let (_, subnet, data_ip) = super::vks_network::reserved_data_address(job, port).await?;
         ensure!(
@@ -296,17 +294,14 @@ async fn reconcile_worker_membership(
             access.worker_node_ip(&target, "data0").await? == data_ip,
             "worker data NIC address differs from its IPAM reservation"
         );
-        if job.project_id == jobs::DEFAULT_PROJECT {
-            super::vks_network::verify(app, subnet).await?;
-        } else {
-            super::vks_network::verify_project_subnet(app, &job.project_id, subnet).await?;
-        }
+        super::vks_network::verify(app, subnet, Some(&job.project_id)).await?;
         Some(subnet)
     } else {
         None
     };
     let config = cluster.join_config(&job.name, vm, node_ip, subnet).await?;
-    access.join_worker(&target, &config).await?;
+    let ca = cluster.join_ca_sha256().context("worker bootstrap CA is unavailable")?;
+    access.join_worker(&target, &job.name, ca, &config).await?;
     if managed_network {
         // The next pass verifies that Kubernetes observed the management address.
         Ok(None)

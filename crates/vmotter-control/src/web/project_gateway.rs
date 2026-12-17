@@ -383,19 +383,12 @@ pub(super) async fn verified_node_port(app: &App, subnet: Uuid) -> Result<u16> {
         .kubectl_path();
     let (vpc, project, _) = super::vks_network::prefix(app, subnet, None).await?;
     if let Some(hostname) = config.vpcs.get(&vpc) {
-        ensure!(
-            app.config
-                .project_access
-                .as_ref()
-                .is_some_and(|access| access.worker_vpcs.contains(&vpc)),
-            "VKS Gateway VPC is unavailable for worker provisioning"
-        );
         let name = vpc_gateway_name(vpc);
         let namespace = super::vks_project_policy::namespace(vpc);
         let binding = vpc_binding(&name, &namespace, hostname);
         let ((gateway, service), ()) = tokio::try_join!(
             gateway_entry_point(config, kubectl, binding),
-            super::vks_network::verify_project_subnet(app, &project, subnet),
+            super::vks_network::verify(app, subnet, Some(&project)),
         )?;
         return node_port(binding, &gateway, &service)
             .context("the VPC Gateway-owned NodePort is not ready");
@@ -406,7 +399,7 @@ pub(super) async fn verified_node_port(app: &App, subnet: Uuid) -> Result<u16> {
     );
     let ((gateway, service), ()) = tokio::try_join!(
         gateway_entry_point(config, kubectl, DEFAULT_BINDING),
-        super::vks_network::verify(app, subnet),
+        super::vks_network::verify(app, subnet, Some(&project)),
     )?;
     node_port(DEFAULT_BINDING, &gateway, &service)
         .context("the Gateway-owned NodePort is not ready")
@@ -418,14 +411,7 @@ async fn verified_managed_leases(
 ) -> HashMap<Uuid, edge::ManagedLease> {
     let candidates: BTreeSet<_> = leases.values().map(|lease| lease.subnet).collect();
     for subnet in candidates {
-        let verification = match super::vks_network::prefix(app, subnet, None).await {
-            Ok((vpc, project, _)) if vpc_hostname(&app.config, vpc).is_some() => {
-                super::vks_network::verify_project_subnet(app, &project, subnet).await
-            }
-            Ok(_) => super::vks_network::verify(app, subnet).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = verification {
+        if let Err(error) = super::vks_network::verify(app, subnet, None).await {
             eprintln!("VMOtter VKS data subnet {subnet}: {error:#}");
             leases.retain(|_, lease| lease.subnet != subnet);
         }
