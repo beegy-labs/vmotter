@@ -206,6 +206,8 @@
   "Size": "规格",
   "Placement": "调度 Node",
   "Status": "状态",
+  "Project": "项目",
+  "Select a subnet in this project.": "请选择此项目中的子网。",
   "Network": "网络",
   "Actions": "操作",
   "24 + 100 GiB disks": "磁盘 24 + 100 GiB",

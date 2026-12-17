@@ -36,21 +36,13 @@ pub(super) struct InstanceQuery {
 
 pub(super) async fn list_instances(
     State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Query(query): Query<InstanceQuery>,
 ) -> Result<Json<Vec<JobView>>, ApiError> {
     let dns = Arc::clone(&app.config);
-    let mut views = job_views(
-        app,
-        if query.include_launches {
-            jobs::list_console_instances
-        } else {
-            jobs::list_instances
-        },
-    )
-    .await?;
-    views
-        .0
-        .retain(|view| view.job.worker_release_id.is_none() && view.job.worker_group_id.is_none());
+    let mut views = job_views(app, move || {
+        jobs::list_project_instances(&project, query.include_launches)
+    }).await?;
     if let Ok(Ok(mut paths)) =
         task::spawn_blocking(move || direct_ssh_paths(dns.dns.as_ref())).await
     {
@@ -99,6 +91,13 @@ pub(super) async fn network_targets(
     job_views(app, jobs::list_instances).await
 }
 
+pub(super) async fn project_network_targets(
+    State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+) -> Result<Json<Vec<JobView>>, ApiError> {
+    job_views(app, move || jobs::list_project_instances(&project, false)).await
+}
+
 pub(super) async fn load_balancer_targets(
     State(app): State<App>,
 ) -> Result<Json<Vec<JobView>>, ApiError> {
@@ -108,6 +107,7 @@ pub(super) async fn load_balancer_targets(
 pub(super) async fn instance_metrics(
     State(app): State<App>,
     Path(id): Path<Uuid>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
 ) -> Result<
     (
         [(&'static str, &'static str); 1],
@@ -116,7 +116,7 @@ pub(super) async fn instance_metrics(
     ApiError,
 > {
     let unavailable = (StatusCode::NOT_FOUND, "Instance metrics are unavailable.");
-    let job = task::spawn_blocking(move || jobs::get(id))
+    let job = task::spawn_blocking(move || jobs::get_in_project(id, &project))
         .await
         .map_err(internal)?
         .map_err(internal)?
@@ -164,7 +164,7 @@ pub(super) async fn sample_instance(
 
 async fn job_views(
     app: App,
-    load: fn() -> Result<Vec<Job>>,
+    load: impl FnOnce() -> Result<Vec<Job>> + Send + 'static,
 ) -> Result<Json<Vec<JobView>>, ApiError> {
     let views = task::spawn_blocking(move || -> Result<Vec<JobView>> {
         let dns = app.config.dns.as_ref();

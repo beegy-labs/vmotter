@@ -534,7 +534,7 @@ mod tests {
              WHERE monitoring_slot = 1 RETURNING id",
             &[],
         )?.get(0);
-        assert!(!jobs::request_deletion(id)?);
+        assert!(!jobs::request_deletion(id, jobs::DEFAULT_PROJECT)?);
         assert!(jobs::list_instances()?.is_empty());
         assert!(jobs::dns_targets()?.is_empty());
         assert!(save(&config, 0)?);

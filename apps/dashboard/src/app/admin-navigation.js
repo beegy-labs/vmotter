@@ -40,7 +40,11 @@ export const parentPage = {
   overview: 'vks', 'fleet-diagnostics': 'vks'
 };
 
-export function workspaceMenus(surface, readOnly) {
+export function workspaceMenus(surface, readOnly, projectUser = false) {
+  if (projectUser) return {
+    manage: [['Instances', 'instances']],
+    monitor: [['Instance metrics', 'instance-metrics']]
+  };
   if (readOnly) return { monitor: admin.monitor };
   if (surface === 'admin') return admin;
   if (surface === 'console') return client;

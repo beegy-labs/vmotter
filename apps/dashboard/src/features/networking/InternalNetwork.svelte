@@ -29,6 +29,7 @@
   let name = $state('');
   let regionId = $state('');
   let vpcId = $state('');
+  let projectId = $state('default');
   let zoneId = $state('');
   let prefix = $state('');
   let groupId = $state('');
@@ -69,6 +70,7 @@
     const payload = { kind };
     if (kind !== 'exclusion') payload.name = name.trim();
     if (kind === 'zone' || kind === 'vpc') payload.region_id = regionId;
+    if (kind === 'vpc') payload.project_id = projectId;
     if (kind === 'subnet' || kind === 'security_group') payload.vpc_id = vpcId;
     if (kind === 'subnet') payload.zone_id = zoneId;
     if (kind === 'subnet' || kind === 'exclusion') payload.prefix = prefix.trim();
@@ -232,7 +234,7 @@
                     {#each networks as network (network.id)}
                       {#each inventory.subnets.filter(row => row.vpc_id === network.id) as subnet (subnet.id)}
                         <tr role={'row'}>
-                          <th role={'rowheader'} scope="row">{network.name}</th>
+                          <th role={'rowheader'} scope="row">{network.project_id} / {network.name}</th>
                           <td role={'cell'} data-label={t('Subnet')}>{subnet.name}</td>
                           <td role={'cell'} data-label={t('Zone')}>{resourceName(regionZones, subnet.zone_id)}</td>
                           <td role={'cell'} data-label={t('IPv4 prefix')}><code>{subnet.prefix}</code></td>
@@ -250,7 +252,7 @@
                           <td role={'cell'} data-label={t('IPs awaiting release')}>{subnet.pending_address_releases ?? '—'}</td>
                         </tr>
                       {:else}
-                        <tr role={'row'}><th role={'rowheader'} scope="row">{network.name}</th><td role={'cell'} colspan="6" class="muted">{t('No subnets registered.')}</td></tr>
+                        <tr role={'row'}><th role={'rowheader'} scope="row">{network.project_id} / {network.name}</th><td role={'cell'} colspan="6" class="muted">{t('No subnets registered.')}</td></tr>
                       {/each}
                     {/each}
                   </tbody>
@@ -286,12 +288,21 @@
                 </select>
               </label>
             {/if}
+            {#if kind === 'vpc'}
+              <label>{t('Project')}
+                <select bind:value={projectId} required>
+                  {#each (inventory.projects ?? ['default']) as project (project)}
+                    <option value={project}>{project}</option>
+                  {/each}
+                </select>
+              </label>
+            {/if}
             {#if kind === 'subnet' || kind === 'security_group'}
               <label>{t('VPC')}
                 <select bind:value={vpcId} onchange={() => { zoneId = ''; }} required>
                   <option value="">{t('Select')}</option>
                   {#each inventory.vpcs as row (row.id)}
-                    <option value={row.id}>{resourceName(inventory.regions, row.region_id)} / {row.name}</option>
+                    <option value={row.id}>{row.project_id} / {resourceName(inventory.regions, row.region_id)} / {row.name}</option>
                   {/each}
                 </select>
               </label>

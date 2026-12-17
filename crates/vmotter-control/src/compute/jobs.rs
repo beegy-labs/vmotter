@@ -9,6 +9,7 @@ use uuid::Uuid;
 use vmotter_worker::VmSize;
 
 pub(crate) const UNASSIGNED_WORKER: &str = "auto";
+pub(crate) const DEFAULT_PROJECT: &str = "default";
 const JOB_LOCK_SEED: i64 = 45170;
 
 #[derive(Serialize)]
@@ -48,6 +49,16 @@ pub struct Job {
     pub(crate) size: VmSize,
     error: Option<String>,
     pub(crate) result: Option<serde_json::Value>,
+}
+
+impl Job {
+    pub(crate) fn worker_vm_name(&self) -> std::borrow::Cow<'_, str> {
+        if self.project_id == DEFAULT_PROJECT {
+            (&self.name).into()
+        } else {
+            format!("p-{}", self.id.simple()).into()
+        }
+    }
 }
 
 pub(crate) fn vm_size(row: &Row) -> VmSize {
@@ -176,7 +187,17 @@ pub(crate) fn queue_sized_in(
     options: LaunchOptions,
 ) -> Result<Job> {
     size.validate()?;
-    let project = options.project_id.as_deref().unwrap_or("default");
+    let project = options.project_id.as_deref().unwrap_or(DEFAULT_PROJECT);
+    if let Some(group) = &options.worker_group_id {
+        ensure!(
+            transaction.query_opt(
+                "SELECT id FROM vmotter.worker_group
+                 WHERE id=$1 AND project_id=$2 AND subnet_id IS NOT DISTINCT FROM $3 FOR SHARE",
+                &[group, &project, &options.subnet_id],
+            )?.is_some(),
+            "worker group and subnet must belong to the job project"
+        );
+    }
     if options.monitoring_slot.is_none() {
         super::quota::reserve(transaction, project, request_id, size)?;
     }
@@ -292,6 +313,15 @@ pub(crate) struct JobClaim {
     pub(crate) id: Uuid,
     pub(crate) deletion: bool,
     client: Client,
+}
+
+pub(crate) fn get_in_project(id: Uuid, project: &str) -> Result<Option<Job>> {
+    Ok(connect()?
+        .query_opt(
+            "SELECT * FROM vmotter.jobs WHERE id=$1 AND project_id=$2",
+            &[&id, &project],
+        )?
+        .map(Job::from))
 }
 
 pub(crate) fn claim_creation(id: Uuid) -> Result<Option<JobClaim>> {
@@ -422,10 +452,11 @@ pub(crate) fn retry(id: Uuid) -> Result<Option<Job>> {
     get(id)
 }
 
-pub(crate) fn set_dns_alias(id: Uuid, alias: Option<String>) -> Result<bool> {
+pub(crate) fn set_dns_alias(id: Uuid, project: &str, alias: Option<String>) -> Result<bool> {
     let updated = connect()?.execute(
-        "UPDATE vmotter.jobs SET dns_alias = $2 WHERE id = $1 AND status = 'succeeded' AND deletion_state IS NULL AND result ? 'private_mac' AND monitoring_slot IS NULL",
-        &[&id, &alias],
+        "UPDATE vmotter.jobs SET dns_alias = $2 WHERE id = $1 AND status = 'succeeded' AND deletion_state IS NULL AND result ? 'private_mac' AND monitoring_slot IS NULL AND project_id=$3
+         AND worker_release_id IS NULL AND worker_group_id IS NULL",
+        &[&id, &alias, &project],
     )?;
     Ok(updated == 1)
 }
@@ -442,22 +473,23 @@ pub(crate) fn list_instances() -> Result<Vec<Job>> {
         .collect())
 }
 
-pub(crate) fn list_console_instances() -> Result<Vec<Job>> {
+pub(crate) fn list_project_instances(project: &str, include_launches: bool) -> Result<Vec<Job>> {
     Ok(connect()?
         .query(
             "SELECT * FROM vmotter.jobs
-             WHERE monitoring_slot IS NULL AND worker_release_id IS NULL AND worker_group_id IS NULL AND ((status = 'succeeded' AND result ? 'id' AND deletion_state IS DISTINCT FROM 'deleted')
-                OR (template_id IS NOT NULL AND status IN ('queued', 'running', 'failed')
+             WHERE project_id=$1 AND monitoring_slot IS NULL AND worker_release_id IS NULL AND worker_group_id IS NULL
+                AND ((status = 'succeeded' AND result ? 'id' AND deletion_state IS DISTINCT FROM 'deleted')
+                OR ($2 AND template_id IS NOT NULL AND status IN ('queued', 'running', 'failed')
                     AND created_at >= now() - interval '1 day'))
              ORDER BY created_at DESC, id DESC",
-            &[],
+            &[&project, &include_launches],
         )?
         .into_iter()
         .map(Job::from)
         .collect())
 }
 
-pub(crate) fn request_deletion(id: Uuid) -> Result<bool> {
+pub(crate) fn request_deletion(id: Uuid, project: &str) -> Result<bool> {
     let mut client = connect()?;
     let mut tx = client.transaction()?;
     // Edge policy and deletion always acquire locks in this order.
@@ -467,9 +499,9 @@ pub(crate) fn request_deletion(id: Uuid) -> Result<bool> {
     )?;
     let Some(row) = tx.query_opt(
         "SELECT result->>'id', deletion_state FROM vmotter.jobs
-         WHERE id = $1 AND status = 'succeeded' AND result ? 'id'
-           AND worker_release_id IS NULL AND monitoring_slot IS NULL FOR UPDATE",
-        &[&id],
+         WHERE id = $1 AND project_id=$2 AND status = 'succeeded' AND result ? 'id'
+           AND worker_release_id IS NULL AND worker_group_id IS NULL AND monitoring_slot IS NULL FOR UPDATE",
+        &[&id, &project],
     )?
     else {
         return Ok(false);
@@ -600,4 +632,55 @@ mod queue_tests {
         assert_eq!(result.deletion_attempts, 0);
         Ok(())
     }
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn project_instance_reads_and_mutations_cannot_use_another_projects_ids() -> Result<()> {
+        crate::storage::initialize()?;
+        let mut db = connect()?;
+        db.execute("INSERT INTO vmotter.projects (id, owner) VALUES ('other','operator')", &[])?;
+        let request = Uuid::new_v4();
+        let job = queue_sized(
+            request,
+            Some("worker"),
+            "other-vm",
+            "ubuntu",
+            VmSize::default(),
+            LaunchOptions { project_id: Some("other".into()), ..Default::default() },
+        )?;
+        db.execute(
+            "UPDATE vmotter.jobs SET status='succeeded', result=$2 WHERE id=$1",
+            &[&job.id, &serde_json::json!({"id":Uuid::new_v4(), "private_mac":"02:00:00:00:00:21", "ssh_host_key":"fixture"})],
+        )?;
+        assert!(get_in_project(job.id, DEFAULT_PROJECT)?.is_none());
+        assert!(list_project_instances(DEFAULT_PROJECT, true)?.is_empty());
+        assert!(!set_dns_alias(job.id, DEFAULT_PROJECT, Some("wrong".into()))?);
+        assert!(!request_deletion(job.id, DEFAULT_PROJECT)?);
+        assert!(get(job.id)?.is_some(), "an infrastructure-wide lookup can still see the VM");
+        assert!(crate::device_keys::pending(i64::MAX)?.is_empty(),
+            "default account device keys cannot be queued for another project");
+
+        db.execute("INSERT INTO vmotter.worker_releases (id, spec) VALUES ('fixture', '{}')", &[])?;
+        db.execute(
+            "INSERT INTO vmotter.worker_group (id, project_id, release_id, desired_count)
+             VALUES ('other-group','other','fixture',1)",
+            &[],
+        )?;
+        let cross_project_group = queue_sized(
+            Uuid::new_v4(), Some("worker"), "foreign-group-job", "ubuntu", VmSize::default(),
+            LaunchOptions {
+                worker_group_id: Some("other-group".into()),
+                worker_release_id: Some("fixture".into()),
+                ..Default::default()
+            },
+        );
+        assert!(cross_project_group.is_err_and(|error| error.to_string().contains("job project")));
+
+        assert_eq!(list_project_instances("other", false)?[0].id, job.id);
+        assert!(set_dns_alias(job.id, "other", Some("owned".into()))?);
+        assert!(request_deletion(job.id, "other")?);
+        assert_eq!(get_in_project(job.id, "other")?.unwrap().deletion_state.as_deref(), Some("queued"));
+        Ok(())
+    }
+
 }

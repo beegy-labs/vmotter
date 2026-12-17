@@ -244,7 +244,7 @@ pub(super) async fn set_dns_alias(
             "The lb- prefix is reserved for private load balancers.",
         ));
     }
-    let changed = task::spawn_blocking(move || jobs::set_dns_alias(id, alias))
+    let changed = task::spawn_blocking(move || jobs::set_dns_alias(id, jobs::DEFAULT_PROJECT, alias))
         .await
         .map_err(internal)?
         .map_err(|error| unique_conflict(error, "This DNS name is already assigned."))?;

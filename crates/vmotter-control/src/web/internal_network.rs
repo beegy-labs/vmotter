@@ -23,6 +23,7 @@ pub(super) enum Registration {
     Vpc {
         region_id: Uuid,
         name: String,
+        project_id: Option<String>,
     },
     Subnet {
         vpc_id: Uuid,
@@ -75,19 +76,19 @@ pub(super) async fn list(State(app): State<App>) -> Result<Json<Value>, ApiError
                 'placement_enabled', $1::boolean,
                 'regions', (SELECT COALESCE(jsonb_agg(r ORDER BY r.name), '[]') FROM vmotter.network_regions r),
                 'zones', (SELECT COALESCE(jsonb_agg(z ORDER BY z.name, z.id), '[]') FROM vmotter.network_zones z),
-                'vpcs', (SELECT COALESCE(jsonb_agg(v ORDER BY v.name, v.id), '[]') FROM vmotter.vpcs v WHERE v.project_id = 'default'),
+                'projects', (SELECT COALESCE(jsonb_agg(id ORDER BY id), '[]') FROM vmotter.projects),
+                'vpcs', (SELECT COALESCE(jsonb_agg(v ORDER BY v.project_id, v.name, v.id), '[]') FROM vmotter.vpcs v),
                 'subnets', (SELECT COALESCE(jsonb_agg(to_jsonb(s) || jsonb_build_object(
-                                'vks_profile_available', s.id=ANY($2) AND s.vni IS NOT NULL,
+                                'vks_profile_available', v.project_id='default' AND s.id=ANY($2) AND s.vni IS NOT NULL,
                                 'pending_address_releases', (SELECT count(*) FROM vmotter.network_ports p
                                     WHERE p.subnet_id=s.id AND p.released_at IS NULL AND p.withdrawn_at IS NOT NULL)
                             ) ORDER BY s.name, s.id), '[]')
-                            FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id = s.vpc_id
-                            WHERE v.project_id = 'default'),
+                            FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id = s.vpc_id),
                 'exclusions', (SELECT COALESCE(jsonb_agg(prefix ORDER BY prefix), '[]') FROM vmotter.network_exclusions),
                 'security_groups', (SELECT COALESCE(jsonb_agg(g ORDER BY g.name, g.id), '[]')
-                    FROM vmotter.security_groups g JOIN vmotter.vpcs v ON v.id = g.vpc_id WHERE v.project_id = 'default'),
+                    FROM vmotter.security_groups g),
                 'security_group_rules', (SELECT COALESCE(jsonb_agg(r ORDER BY r.group_id, r.peer_id, r.direction, r.protocol, r.port), '[]')
-                    FROM vmotter.security_group_rules r JOIN vmotter.vpcs v ON v.id = r.vpc_id WHERE v.project_id = 'default')
+                    FROM vmotter.security_group_rules r)
             )",
             &[&enabled, &vks_subnets],
         )?;
@@ -142,9 +143,10 @@ fn insert(app: &App, input: Registration) -> Result<Value, ApiError> {
             "INSERT INTO vmotter.network_zones (region_id, name) VALUES ($1, $2) RETURNING id",
             &[&region_id, &name],
         ),
-        Registration::Vpc { region_id, name } => tx.query_opt(
-            "INSERT INTO vmotter.vpcs (project_id, region_id, name) VALUES ('default', $1, $2) RETURNING id",
-            &[&region_id, &name],
+        Registration::Vpc { region_id, name, project_id } => tx.query_opt(
+            "INSERT INTO vmotter.vpcs (project_id, region_id, name)
+             SELECT id,$1,$2 FROM vmotter.projects WHERE id=$3 RETURNING id",
+            &[&region_id, &name, &project_id.as_deref().unwrap_or(crate::jobs::DEFAULT_PROJECT)],
         ),
         Registration::Subnet { vpc_id, zone_id, name, prefix } => {
             let legacy = super::guest_network::registered_prefix(&mut tx, app.config.guest_network.as_ref())
@@ -153,7 +155,7 @@ fn insert(app: &App, input: Registration) -> Result<Value, ApiError> {
                 "INSERT INTO vmotter.subnets (vpc_id, zone_id, region_id, name, prefix)
                  SELECT v.id, z.id, v.region_id, $3, $4::text::cidr
                  FROM vmotter.vpcs v JOIN vmotter.network_zones z ON z.region_id = v.region_id
-                 WHERE v.id = $1 AND z.id = $2 AND v.project_id = 'default'
+                 WHERE v.id = $1 AND z.id = $2
                  AND NOT EXISTS (SELECT 1 FROM vmotter.network_exclusions e WHERE e.prefix && $4::text::cidr)
                  AND NOT COALESCE($5::text::cidr && $4::text::cidr, false)
                  AND NOT EXISTS (SELECT 1 FROM unnest($6::text[]) AS r(prefix) WHERE r.prefix::cidr && $4::text::cidr)
@@ -163,14 +165,14 @@ fn insert(app: &App, input: Registration) -> Result<Value, ApiError> {
         }
         Registration::SecurityGroup { vpc_id, name } => tx.query_opt(
             "INSERT INTO vmotter.security_groups (vpc_id, name)
-             SELECT id, $2 FROM vmotter.vpcs WHERE id = $1 AND project_id = 'default' RETURNING id",
+             SELECT id, $2 FROM vmotter.vpcs WHERE id = $1 RETURNING id",
             &[&vpc_id, &name],
         ),
         Registration::ReserveVni { subnet_id } => {
             let row = tx.query_opt(
                 "UPDATE vmotter.subnets s SET vni=COALESCE(s.vni,nextval('vmotter.managed_vni')::integer)
                  FROM vmotter.vpcs v WHERE s.id=$1 AND v.id=s.vpc_id
-                 AND v.project_id='default' AND NOT s.external_dhcp RETURNING s.vni",
+                 AND NOT s.external_dhcp RETURNING s.vni",
                 &[&subnet_id],
             ).map_err(registration_error)?.ok_or((StatusCode::NOT_FOUND, "Managed subnet not found."))?;
             let vni: i32 = row.get(0);
@@ -235,9 +237,7 @@ pub(super) async fn list_ports() -> Result<Json<Value>, ApiError> {
                     (SELECT COALESCE(jsonb_agg(m.group_id ORDER BY m.group_id), '[]')
                      FROM vmotter.network_port_security_groups m WHERE m.port_id = p.id))
                     ORDER BY p.subnet_id, p.address), '[]')
-                 FROM vmotter.network_ports p JOIN vmotter.subnets s ON s.id = p.subnet_id
-                 JOIN vmotter.vpcs v ON v.id = s.vpc_id
-                 WHERE v.project_id = 'default' AND p.released_at IS NULL",
+                 FROM vmotter.network_ports p WHERE p.released_at IS NULL",
                         &[],
                     )?
                     .get(0))
@@ -255,8 +255,8 @@ pub(super) fn reserve_address(
     request_id: Uuid,
 ) -> Result<(), ApiError> {
     tx.query_opt(
-        "SELECT s.id FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id = s.vpc_id
-             WHERE s.id = $1 AND v.project_id = 'default' AND NOT s.external_dhcp FOR UPDATE OF s",
+        "SELECT id FROM vmotter.subnets
+             WHERE id = $1 AND NOT external_dhcp FOR UPDATE",
         &[&subnet_id],
     )
     .map_err(internal)?
@@ -302,8 +302,8 @@ pub(super) async fn release_port(
         let mut client = crate::storage::connect().map_err(internal)?;
         let mut tx = client.transaction().map_err(internal)?;
         let port = tx.query_opt(
-            "SELECT p.subnet_id, p.edge_withdrawal_required, p.released_at IS NOT NULL FROM vmotter.network_ports p JOIN vmotter.subnets s ON s.id=p.subnet_id
-             JOIN vmotter.vpcs v ON v.id=s.vpc_id WHERE p.id=$1 AND v.project_id='default' FOR UPDATE OF p",
+            "SELECT subnet_id, edge_withdrawal_required, released_at IS NOT NULL
+             FROM vmotter.network_ports WHERE id=$1 FOR UPDATE",
             &[&id],
         ).map_err(internal)?.ok_or((StatusCode::NOT_FOUND, "Port not found."))?;
         if port.get::<_, bool>(2) {
@@ -362,7 +362,7 @@ pub(super) async fn change_rule(Json(rule): Json<RuleRequest>) -> Result<StatusC
         let vpc = db.query_opt(
             "SELECT v.id FROM vmotter.vpcs v JOIN vmotter.security_groups g ON g.vpc_id = v.id
              JOIN vmotter.security_groups p ON p.vpc_id = v.id
-             WHERE g.id = $1 AND p.id = $2 AND v.project_id = 'default'",
+             WHERE g.id = $1 AND p.id = $2",
             &[&rule.group_id, &rule.peer_id],
         ).map_err(internal)?.ok_or((StatusCode::CONFLICT, "Both security groups must belong to the same VPC."))?;
         let vpc_id: Uuid = vpc.get(0);
@@ -395,9 +395,8 @@ pub(super) async fn set_port_group(
         let mut tx = db.transaction().map_err(internal)?;
         tx.query_opt(
             "SELECT p.id FROM vmotter.network_ports p JOIN vmotter.subnets s ON s.id = p.subnet_id
-             JOIN vmotter.vpcs v ON v.id = s.vpc_id
-             JOIN vmotter.security_groups g ON g.vpc_id = v.id
-             WHERE p.id = $1 AND g.id = $2 AND p.released_at IS NULL AND p.withdrawn_at IS NULL AND v.project_id = 'default'
+             JOIN vmotter.security_groups g ON g.vpc_id = s.vpc_id
+             WHERE p.id = $1 AND g.id = $2 AND p.released_at IS NULL AND p.withdrawn_at IS NULL
              FOR UPDATE OF p",
             &[&id, &input.group_id],
         )
@@ -518,7 +517,7 @@ pub(super) fn compile_bridge_policy(
     let row = db.query_opt(
             "WITH subnet AS (
                 SELECT s.id, s.vpc_id, s.prefix, s.zone_id, s.vni FROM vmotter.subnets s
-                JOIN vmotter.vpcs v ON v.id = s.vpc_id WHERE s.id = $1 AND v.project_id = 'default' AND NOT s.external_dhcp
+                WHERE s.id = $1 AND NOT s.external_dhcp
                 AND ($5::uuid IS NULL OR (s.vni IS NOT NULL AND EXISTS (
                     SELECT 1 FROM vmotter.fleet_hosts h JOIN vmotter.fleet_sites site ON site.id=h.site_id
                     WHERE h.id=$5 AND site.zone_id=s.zone_id

@@ -117,7 +117,10 @@ pub(super) fn vks_worker(config: &super::Config, subnet: Uuid) -> Option<&str> {
     .then_some(settings.worker.as_str())
 }
 
-pub(super) async fn available(State(app): State<App>) -> Result<Json<Vec<Choice>>, ApiError> {
+pub(super) async fn available(
+    State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+) -> Result<Json<Vec<Choice>>, ApiError> {
     task::spawn_blocking(move || -> Result<_> {
         if app.config.managed_subnets.is_empty() {
             return Ok(Vec::new());
@@ -129,15 +132,15 @@ pub(super) async fn available(State(app): State<App>) -> Result<Json<Vec<Choice>
             "SELECT s.id, v.name || ' / ' || s.name, s.prefix::text, s.vni IS NOT NULL
              FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id=s.vpc_id
              JOIN jsonb_each_text($1) configured ON configured.key=s.id::text
-             WHERE v.project_id='default' AND NOT s.external_dhcp AND EXISTS (
+             WHERE v.project_id=$3 AND NOT s.external_dhcp AND EXISTS (
                  SELECT 1 FROM vmotter.fleet_hosts h JOIN vmotter.fleet_sites site ON site.id=h.site_id
                  WHERE h.worker_name=configured.value AND site.zone_id=s.zone_id
              ) AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS r(prefix) WHERE r.prefix::cidr && s.prefix)
              ORDER BY v.name,s.name,s.id",
-            &[&settings,&app.config.reserved_networks],
+            &[&settings,&app.config.reserved_networks,&project],
         )?.into_iter().map(|row| {
             let id = row.get(0);
-            Choice { id, name: row.get(1), prefix: row.get(2), vks_eligible: row.get::<_, bool>(3) && vks_worker(&app.config, id).is_some() }
+            Choice { id, name: row.get(1), prefix: row.get(2), vks_eligible: project == jobs::DEFAULT_PROJECT && row.get::<_, bool>(3) && vks_worker(&app.config, id).is_some() }
         }).collect())
     }).await.map_err(internal)?.map_err(internal).map(Json)
 }
@@ -152,11 +155,12 @@ pub(super) fn attach_port(
 ) -> Result<Job, ApiError> {
     if tx.query_opt(
         "SELECT h.id FROM vmotter.subnets s
+         JOIN vmotter.vpcs v ON v.id=s.vpc_id
          JOIN vmotter.fleet_sites site ON site.zone_id=s.zone_id
          JOIN vmotter.fleet_hosts h ON h.site_id=site.id
-         WHERE s.id=$1 AND h.worker_name=$2
+         WHERE s.id=$1 AND h.worker_name=$2 AND v.project_id=$4
              AND NOT EXISTS (SELECT 1 FROM unnest($3::text[]) AS r(prefix) WHERE r.prefix::cidr && s.prefix)",
-        &[&subnet,&worker,&reserved],
+        &[&subnet,&worker,&reserved,&job.project_id],
     ).map_err(internal)?.is_none() {
         return Err((StatusCode::CONFLICT, "The managed subnet has no configured worker in its Zone."));
     }

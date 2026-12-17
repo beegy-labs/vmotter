@@ -47,3 +47,9 @@ test('scoped admin routes restore the filters encoded by navigation', async () =
   assert.equal(managementPage(managementView('network-settings')), 'network-settings');
   assert.equal(managementPage('vks'), null);
 });
+
+test('project account navigation includes only project inventory and metrics', () => {
+  const menu = workspaceMenus('console', false, true);
+  assert.deepEqual(menu.manage.map(group => group[1]), ['instances']);
+  assert.deepEqual(menu.monitor.map(group => group[1]), ['instance-metrics']);
+});

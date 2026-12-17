@@ -1,5 +1,5 @@
 <script>
-  let { t, busy, create, vmNameMax, vmNamePattern, templates, error, loadTemplates, launchKeySettings, openLaunchKeys, domainSettings, selectedTemplate, dnsNamespace, subnets, subnetId = $bindable(), page = $bindable(), requestId = $bindable(), name = $bindable(), templateId = $bindable(), internalOnly = $bindable(), publishHttp = $bindable(), publicHttpPort = $bindable() } = $props();
+  let { managedOnly = false, t, busy, create, vmNameMax, vmNamePattern, templates, error, loadTemplates, launchKeySettings, openLaunchKeys, domainSettings, selectedTemplate, dnsNamespace, subnets, subnetId = $bindable(), page = $bindable(), requestId = $bindable(), name = $bindable(), templateId = $bindable(), internalOnly = $bindable(), publishHttp = $bindable(), publicHttpPort = $bindable() } = $props();
 </script>
 
 <header class="page-title">
@@ -29,17 +29,17 @@
         {/if}
         <button class="quiet template-refresh" type="button" onclick={loadTemplates} disabled={busy}>{t('Refresh')}</button>
       </fieldset>
-      {#if subnets.length}
+      {#if subnets.length || managedOnly}
         <label>{t('Network')}
-          <select bind:value={subnetId} disabled={busy}>
-            <option value="">{t('Default guest network')}</option>
+          <select bind:value={subnetId} required={managedOnly} disabled={busy || !subnets.length}>
+            <option value="" disabled={managedOnly}>{t(managedOnly ? 'Select a subnet in this project.' : 'Default guest network')}</option>
             {#each subnets as subnet (subnet.id)}
               <option value={subnet.id}>{subnet.name} · {subnet.prefix}</option>
             {/each}
           </select>
         </label>
       {/if}
-      {#if !subnetId}<div class="launch-ssh">
+      {#if !managedOnly && !subnetId}<div class="launch-ssh">
         <div>
           <strong>{t('SSH authentication')}</strong>
           {#if launchKeySettings?.enabled}
@@ -62,7 +62,7 @@
           </button>
         {/if}
       </div>{/if}
-      {#if !subnetId && domainSettings?.internal_only_available}
+      {#if !managedOnly && !subnetId && domainSettings?.internal_only_available}
         <label>{t('Internet connection')}
           <select bind:value={internalOnly} disabled={busy}>
             <option value={false}>{t('Shared internet')}</option>
@@ -70,7 +70,7 @@
           </select>
         </label>
       {/if}
-      {#if !subnetId && !internalOnly && domainSettings?.cloudflare_enabled && domainSettings.public_vm_https}
+      {#if !managedOnly && !subnetId && !internalOnly && domainSettings?.cloudflare_enabled && domainSettings.public_vm_https}
         <details class="public-web">
           <summary>{t('Public HTTPS')}</summary>
           <label class="checkbox-label"><input type="checkbox" bind:checked={publishHttp} /> {t('Publish a web service on HTTPS')}</label>
@@ -89,13 +89,13 @@
       <div><dt>{t('Placement')}</dt><dd>{subnets.find(subnet => subnet.id === subnetId)?.name ?? t('Automatic placement')}</dd></div>
       <div><dt>{t('Storage')}</dt><dd>{t('Root disk')} {selectedTemplate?.root_disk_gib ?? '—'} GiB · {t('Data disk')} {selectedTemplate?.data_disk_gib ?? '—'} GiB</dd></div>
       <div><dt>{t('Internet connection')}</dt><dd>{t(subnetId || internalOnly ? 'Internal only' : 'Shared internet')}</dd></div>
-      {#if !subnetId && domainSettings?.private_suffix}
+      {#if !managedOnly && !subnetId && domainSettings?.private_suffix}
         <div><dt>{t('Private hostname')}</dt><dd>{t('private-id')}.{dnsNamespace('private', domainSettings.private_suffix)}</dd></div>
       {/if}
-      {#if !subnetId && domainSettings?.public_zone}
+      {#if !managedOnly && !subnetId && domainSettings?.public_zone}
         <div><dt>{t('Public hostname')}</dt><dd>{t('public-id')}.{dnsNamespace('public', domainSettings.public_zone)}</dd></div>
       {/if}
     </dl>
-    <div class="summary-footer"><button class="primary" type="submit" disabled={busy || !selectedTemplate}>{t(busy ? 'Creating…' : 'Create VM')}</button></div>
+    <div class="summary-footer"><button class="primary" type="submit" disabled={busy || !selectedTemplate || (managedOnly && !subnetId)}>{t(busy ? 'Creating…' : 'Create VM')}</button></div>
   </section>
 </form>

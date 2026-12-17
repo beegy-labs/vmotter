@@ -1,8 +1,11 @@
 use super::*;
 
 fn supports_image(config: &Config, image: &str) -> bool {
-    config.workers.values().any(|worker| {
-        worker.images.contains_key(image) && (config.dns.is_none() || worker.network.is_some())
+    config.workers.iter().any(|(name, worker)| {
+        worker.images.contains_key(image)
+            && (config.dns.is_none()
+                || worker.network.is_some()
+                || config.managed_subnets.values().any(|subnet| &subnet.worker == name))
     })
 }
 

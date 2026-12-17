@@ -382,8 +382,8 @@ pub(crate) fn dhcp_reservations(
     // current config cannot turn its release into a local-only operation.
     tx.execute(
         "UPDATE vmotter.network_ports p SET edge_withdrawal_required=true
-         FROM vmotter.subnets s JOIN vmotter.vpcs v ON v.id=s.vpc_id
-         WHERE p.subnet_id=s.id AND s.id=ANY($1) AND v.project_id='default' AND NOT s.external_dhcp
+         FROM vmotter.subnets s
+         WHERE p.subnet_id=s.id AND s.id=ANY($1) AND NOT s.external_dhcp
            AND p.released_at IS NULL AND p.withdrawn_at IS NULL AND NOT p.edge_withdrawal_required
            AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS r(prefix) WHERE r.prefix::cidr && s.prefix)",
         &[&ids, &excluded],
@@ -393,7 +393,7 @@ pub(crate) fn dhcp_reservations(
         "SELECT s.id,p.id,host(p.address),p.mac::text,v.id,host(network(s.prefix)),masklen(s.prefix) FROM vmotter.subnets s
          JOIN vmotter.vpcs v ON v.id=s.vpc_id
          LEFT JOIN vmotter.network_ports p ON p.subnet_id=s.id AND p.released_at IS NULL AND p.withdrawn_at IS NULL
-         WHERE s.id=ANY($1) AND v.project_id='default' AND NOT s.external_dhcp
+         WHERE s.id=ANY($1) AND NOT s.external_dhcp
            AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS r(prefix) WHERE r.prefix::cidr && s.prefix)
          ORDER BY s.id,p.address",
         &[&ids,&excluded],
@@ -415,7 +415,7 @@ pub(crate) fn dhcp_reservations(
     }
     ensure!(
         reservations.len() == subnets.len(),
-        "each Edge DHCP subnet must be managed, reserved for this project, and non-overlapping"
+        "each Edge DHCP subnet must be managed and non-overlapping"
     );
     tx.commit()?;
     Ok(reservations)

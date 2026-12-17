@@ -1,5 +1,5 @@
 <script>
-  let { rows, manage, t, adminSurface, showDetails, openSsh, askDelete, retry, busy, standalone, instanceSearch = $bindable(), instanceStatus = $bindable() } = $props();
+  let { rows, manage, allowSsh = true, t, adminSurface, showDetails, openSsh, askDelete, retry, busy, standalone, instanceSearch = $bindable(), instanceStatus = $bindable() } = $props();
   import { instanceState } from './instance-state.js';
 </script>
 
@@ -49,7 +49,7 @@
             </td>
             <td class="instance-actions" role="cell">
               <div class="action-list">
-                {#if manage && !job.deletion_state && job.managed_ssh}
+                {#if allowSsh && manage && !job.deletion_state && job.managed_ssh}
                   <button class="secondary" type="button" onclick={() => openSsh(job)} disabled={!job.private_ip} title={job.private_ip ? undefined : t('A private DHCP address is required')}>{t('Open browser SSH')}</button>
                 {/if}
                 {#if manage && job.result?.id && (!job.deletion_state || job.deletion_state === 'failed')}

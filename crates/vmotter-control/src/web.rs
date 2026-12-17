@@ -24,6 +24,7 @@ use instances::{
 };
 mod vks;
 mod vks_network;
+mod project_accounts;
 use vks::{
     get_worker_group, get_worker_rollout, kubeconfig, list_groups, list_worker_releases,
     resume_worker_rollout, set_worker_group, start_worker_rollout, worker_cluster_status,
@@ -467,13 +468,18 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             let shared = Router::new()
                 .route("/workers", get(workers))
                 .route("/workers/capacity", get(worker_capacities))
-                .route("/instances", get(list_instances))
-                .route("/network-targets", get(network_targets))
-                .route("/instances/{id}/metrics", get(instance_metrics))
-                .route("/instances/{id}/history", get(instance_history::history))
                 .route("/worker-cluster", get(worker_cluster_status))
                 .route("/kubernetes/connectivity", get(project_gateway::diagnostics))
                 .route("/settings/domains", get(domain_settings));
+            let project_inventory = Router::new()
+                .route("/instances", get(list_instances))
+                .route("/instances/{id}/metrics", get(instance_metrics))
+                .route("/instances/{id}/history", get(instance_history::history));
+            let project_compute = Router::new()
+                .route("/instance-subnets", get(managed_network::available))
+                .route("/jobs", post(create_job))
+                .route("/templates", get(list_enabled_templates))
+                .route("/instances/{id}", axum::routing::delete(delete_instance));
             let observation = Router::new()
                 .route("/session", get(auth::session))
                 .route("/monitor/installation", get(installation::overview))
@@ -497,6 +503,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/fleet-sites", get(fleet_registry::locations).post(fleet_registry::register_site))
                 .route("/settings/fleet-hosts/{id}", axum::routing::put(fleet_registry::update_host))
                 .route("/settings/internal-network", get(internal_network::list).post(internal_network::register))
+                .route("/settings/project-accounts/{project}", axum::routing::put(project_accounts::save).delete(project_accounts::remove))
                 .route("/settings/project-quota/{project}", get(managed_network::project_quota).put(managed_network::update_project_quota))
                 .route("/settings/vks-network/{subnet}", get(vks_network::manifest))
                 .route("/settings/vks-network/{subnet}/bundle", get(vks_network::bundle))
@@ -544,22 +551,18 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/worker-group/rollout/{id}/resume", post(resume_worker_rollout))
                 .route("/load-balancers", get(list_load_balancers).post(create_load_balancer))
                 .route("/load-balancers/targets", get(load_balancer_targets))
-                .route("/instance-subnets", get(managed_network::available))
                 .route("/load-balancers/traffic", get(load_balancer_traffic))
                 .route("/load-balancers/{id}/history", get(load_balancer_history::history))
                 .route(
                     "/load-balancers/{name}",
                     axum::routing::put(save_load_balancer).delete(delete_load_balancer),
                 )
-                .route("/jobs", post(create_job))
-                .route("/templates", get(list_enabled_templates))
                 .route("/account/ssh-keys", get(list_device_keys).post(register_device_key))
                 .route("/account/ssh-keys/{id}", axum::routing::delete(delete_device_key))
                 .route("/instances/{id}/ssh", get(instance_ssh))
                 .route("/instances/{id}/internet-check", post(guest_network::check_instance))
                 .route("/instances/{id}/ssh/certificate", post(ssh_certificate))
                 .route("/instances/{id}/ssh/transport", get(ssh_transport))
-                .route("/instances/{id}", axum::routing::delete(delete_instance))
                 .route("/jobs/{id}/dns", axum::routing::put(set_dns_alias));
             let edge_routes = Router::new()
                 .route("/edge/policy", get(edge_policy).with_state(app.clone()))
@@ -590,14 +593,20 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                     "console_url": hosts.as_ref().map(|hosts| format!("https://{}/", hosts.console)),
                     "admin_url": hosts.as_ref().map(|hosts| format!("https://{}/", hosts.admin)),
                 });
-                let api = if surface == "console" {
-                    shared.clone().merge(api).route("/session", get(auth::session))
-                        .route_layer(axum::middleware::from_fn(auth::require_admin))
-                } else {
+                let console = surface == "console";
+                let api = if console {
                     shared.clone().merge(api)
+                        .route_layer(axum::middleware::from_fn(auth::require_admin))
+                        .merge(project_inventory.clone())
+                        .route("/network-targets", get(instances::project_network_targets))
+                        .route("/session", get(auth::session))
+                } else {
+                    shared.clone().merge(api).merge(project_inventory.clone())
+                        .route("/network-targets", get(network_targets))
                         .route_layer(axum::middleware::from_fn(auth::require_admin))
                         .merge(observation.clone())
                 };
+                let api = if surface == "admin" { api } else { api.merge(project_compute.clone()) };
                 let api = match &tracer {
                     Some(tracer) => api.route_layer(from_fn_with_state(tracer.clone(), telemetry::trace_request)),
                     None => api,
@@ -610,7 +619,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 dashboard_routes.clone()
                     .route("/api/login", login.with_state(auth.clone()))
                     .nest("/api", api
-                        .layer(from_fn_with_state(auth.clone(), auth::authenticate))
+                        .layer(from_fn_with_state((auth.clone(), console), auth::authenticate))
                         .fallback(|| async { StatusCode::NOT_FOUND })
                         .with_state(app.clone()))
                     .route("/ui/config", get(move || async move {

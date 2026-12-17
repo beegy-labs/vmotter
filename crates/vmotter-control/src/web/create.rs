@@ -18,8 +18,12 @@ pub(super) struct CreateRequest {
 
 pub(super) async fn create_job(
     State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Json(input): Json<CreateRequest>,
 ) -> Result<Json<Job>, ApiError> {
+    if project != jobs::DEFAULT_PROJECT && input.subnet_id.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "Select a subnet in this project."));
+    }
     let assigned_worker = input
         .subnet_id
         .map(|subnet| {
@@ -42,33 +46,39 @@ pub(super) async fn create_job(
     }
     let request_id = input.request_id;
     let subnet_id = input.subnet_id;
-    let (previous, same_subnet) = task::spawn_blocking(move || -> Result<_> {
-        let previous = jobs::get_by_request(request_id)?;
-        let same = previous
-            .as_ref()
-            .map(|job| managed_network::same_subnet(job, subnet_id))
-            .transpose()?
-            .unwrap_or(true);
-        Ok((previous, same))
-    })
-    .await
-    .map_err(internal)?
-    .map_err(internal)?;
-    if let Some(job) = previous {
+    let existing_name = input.name.clone();
+    let owner = project.clone();
+    let previous = task::spawn_blocking(move || -> Result<_, ApiError> {
+        let Some(job) = jobs::get_by_request(request_id).map_err(internal)? else {
+            return Ok(None);
+        };
+        let conflict = (
+            StatusCode::CONFLICT,
+            "This request already created a different instance.",
+        );
+        if job.project_id != owner
+            || job.worker_release_id.is_some()
+            || job.worker_group_id.is_some()
+            || job.monitoring_slot.is_some()
+        {
+            return Err(conflict);
+        }
         if job.template_id != Some(input.template_id)
-            || job.name != input.name
+            || job.name != existing_name
             || job.internal_only != internal_only
-            || !same_subnet
+            || !managed_network::same_subnet(&job, subnet_id).map_err(internal)?
             || job.public_http_port.is_some() != input.publish_http
             || (input.publish_http
                 && input.public_http_port.is_some()
                 && job.public_http_port != input.public_http_port.map(i32::from))
         {
-            return Err((
-                StatusCode::CONFLICT,
-                "This request already created a different instance.",
-            ));
+            return Err(conflict);
         }
+        Ok(Some(job))
+    })
+    .await
+    .map_err(internal)??;
+    if let Some(job) = previous {
         enqueue(app, &job);
         return Ok(Json(job));
     }
@@ -149,7 +159,7 @@ pub(super) async fn create_job(
         ));
     }
     let options = jobs::LaunchOptions {
-        project_id: None,
+        project_id: Some(project),
         subnet_id: None,
         lan: false,
         internal_only,

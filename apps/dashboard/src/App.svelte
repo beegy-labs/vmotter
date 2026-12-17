@@ -44,6 +44,7 @@
   const passwordEncoder = new TextEncoder();
   let role = $state(null);
   let readOnly = $derived(role === 'viewer');
+  let projectUser = $derived(role === 'project');
   let observing = $derived(ui?.surface !== 'console');
   let computing = $derived(!readOnly && ui?.surface !== 'admin');
   let management = $derived(!readOnly && observing);
@@ -196,6 +197,12 @@
   async function loadDashboard() {
     const session = await api('/api/session');
     role = session.role;
+    if (projectUser) {
+      page = page === 'instance-metrics' ? page : 'instances';
+      instances = await api('/api/instances');
+      connected = true;
+      return;
+    }
     if (role === 'viewer') {
       if (!canOpenAdminPage(page, false)) page = 'fleet';
       connected = true;
@@ -393,6 +400,7 @@
   function consolePageFromUrl() {
     const params = new URLSearchParams(window.location.search);
     const view = params.get('view');
+    if (projectUser && !['instances', 'instance-metrics'].includes(view)) return null;
     return consoleArea(view) === params.get('area') ? view : null;
   }
 
@@ -598,6 +606,7 @@
 
   const workspace = {
     get page() { return page; },
+    get projectUser() { return projectUser; },
     set page(value) { page = value; },
     get connected() { return connected; },
     get domainSettings() { return domainSettings; },
@@ -675,7 +684,7 @@
     </section>
   </main>
 {:else}
-  <Workspace surface={ui.surface} {readOnly} {page} titles={pageTitles} select={selectWorkspacePage} {t} {signOut} {busy} {languagePicker}>
+  <Workspace surface={ui.surface} {readOnly} {projectUser} {page} titles={pageTitles} select={selectWorkspacePage} {t} {signOut} {busy} {languagePicker}>
       {#if error}<p class="error" role="alert">{t(error, { min: passwordMin, max: passwordMax })}</p>{/if}
       {#if page === 'instances'}
         <header class="page-title">
@@ -696,7 +705,7 @@
             </select>
             <button type="button" class="secondary" onclick={() => refresh(true)} disabled={refreshing}>{t('Refresh')}</button>
           </div>
-          <InstanceTable rows={visibleInstances} manage {t} {adminSurface} {showDetails} {openSsh} {askDelete} {retry} {busy} {standalone} bind:instanceSearch bind:instanceStatus />
+          <InstanceTable rows={visibleInstances} manage allowSsh={!projectUser} {t} {adminSurface} {showDetails} {openSsh} {askDelete} {retry} {busy} {standalone} bind:instanceSearch bind:instanceStatus />
         </section>
       {:else if page === 'instance-metrics' && computing}
         <header class="page-title"><h1>{t('Instance metrics')}</h1>
@@ -712,9 +721,9 @@
           {#key chosenMetricVM.id}<InstanceMetrics windows={ui?.history_windows_hours} id={chosenMetricVM.id} {api} {t} standalone />{/key}
         {:else}<p class="empty muted">{t('No instances yet.')}</p>{/if}
       {:else if page === 'instance-detail'}
-        <InstanceDetails {api} {t} {ui} {networkInstance} {networkInstanceId} {navigate} {refresh} {openSsh} {askDelete} {busy} bind:sshAccessInstanceId />
+        <InstanceDetails allowSsh={!projectUser} {api} {t} {ui} {networkInstance} {networkInstanceId} {navigate} {refresh} {openSsh} {askDelete} {busy} bind:sshAccessInstanceId />
       {:else if page === 'launch'}
-        <LaunchInstance {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} subnets={launch.subnets} bind:subnetId={launch.subnetId} {dnsNamespace} bind:page bind:requestId={launch.requestId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
+        <LaunchInstance managedOnly={projectUser} {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} subnets={launch.subnets} bind:subnetId={launch.subnetId} {dnsNamespace} bind:page bind:requestId={launch.requestId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
       {:else if page === 'worker-group'}
         <WorkerGroup {api} {t} historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
       {:else if page === 'log-storage-status' && observing}

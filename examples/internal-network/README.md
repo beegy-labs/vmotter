@@ -93,3 +93,20 @@ DHCP, readdress VMs or enforce network isolation. The controller rejects
 VMOtter port reservations and bridge policy exports for that subnet. A
 conflicting machine ID, site or subnet aborts the transaction. The displayed
 lease count is an estimate from the configured lease file and pool range.
+
+## Give a project account Console access
+
+Configure separate Admin and Console hostnames. An infrastructure administrator
+can create or rotate a project's Console account with
+`PUT /api/settings/project-accounts/{project}` on the Admin hostname. The
+request body contains `username` and `password`. Project and username use
+lowercase letters, numbers, and hyphens. The administrator keeps the
+`default` project.
+
+The project account signs in on the Console hostname and can create and
+delete its VMs, and read their inventory and metrics. In Admin, select the
+project when registering a VPC. Configure the VPC's managed subnet on a
+Worker before offering it in Console. The project account must choose a
+subnet in its own project to launch a VM. The project account cannot launch
+onto the shared guest network. Rotating its credentials revokes its sessions. `DELETE /api/settings/project-accounts/{project}`
+revokes access while retaining the project and its resources.

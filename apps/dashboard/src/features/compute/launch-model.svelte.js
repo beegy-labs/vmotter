@@ -13,7 +13,7 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
 
   async function create(event) {
     event.preventDefault();
-    if (workspace.busy || !selectedTemplate) return;
+    if (workspace.busy || !selectedTemplate || (workspace.projectUser && !subnetId)) return;
     workspace.busy = true;
     workspace.error = '';
     requestId ||= crypto.randomUUID();
@@ -69,7 +69,7 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
     subnetId = '';
     navigate('launch');
     void loadTemplates();
-    void loadLaunchKeys();
+    if (!workspace.projectUser) void loadLaunchKeys();
     void api('/api/instance-subnets').then(rows => {
       if (workspace.connected && workspace.page === 'launch') subnets = rows;
     }).catch(() => {});

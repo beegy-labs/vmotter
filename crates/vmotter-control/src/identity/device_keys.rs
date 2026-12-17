@@ -74,8 +74,8 @@ pub(crate) fn settings(enabled: bool) -> Result<Settings> {
         .query_one(
             "SELECT count(*) FROM vmotter.jobs j CROSS JOIN vmotter.ssh_device_key_state s
          WHERE s.id AND j.monitoring_slot IS NULL AND j.status = 'succeeded' AND j.deletion_state IS NULL
-           AND j.result ? 'ssh_host_key' AND j.ssh_device_keys_generation < s.generation",
-            &[],
+           AND j.project_id = $1 AND j.result ? 'ssh_host_key' AND j.ssh_device_keys_generation < s.generation",
+            &[&crate::jobs::DEFAULT_PROJECT],
         )?
         .get(0);
     Ok(Settings {
@@ -155,9 +155,9 @@ pub(crate) fn pending(generation: i64) -> Result<Vec<Pending>> {
             "SELECT id, (result->>'id')::uuid, result->>'ssh_host_key'
          FROM vmotter.jobs
          WHERE monitoring_slot IS NULL AND status = 'succeeded' AND deletion_state IS NULL AND result ? 'ssh_host_key'
-           AND ssh_device_keys_generation < $1
+           AND ssh_device_keys_generation < $1 AND project_id = $2
          ORDER BY ssh_device_keys_attempted_at NULLS FIRST, created_at, id LIMIT 8",
-            &[&generation],
+            &[&generation, &crate::jobs::DEFAULT_PROJECT],
         )?
         .into_iter()
         .map(|row| Pending {
@@ -172,8 +172,8 @@ pub(crate) fn record_attempt(job: Uuid, applied: Option<i64>) -> Result<()> {
     crate::storage::connect()?.execute(
         "UPDATE vmotter.jobs SET ssh_device_keys_attempted_at = now(),
          ssh_device_keys_generation = greatest(ssh_device_keys_generation, $2)
-         WHERE id = $1 AND deletion_state IS NULL",
-        &[&job, &applied],
+         WHERE id = $1 AND deletion_state IS NULL AND project_id = $3",
+        &[&job, &applied, &crate::jobs::DEFAULT_PROJECT],
     )?;
     Ok(())
 }

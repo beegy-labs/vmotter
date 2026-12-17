@@ -17,7 +17,6 @@ pub(super) async fn worker_command_with_input(
     input: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
 
     let binary = worker
         .binary
@@ -52,21 +51,12 @@ pub(super) async fn worker_command_with_input(
     .kill_on_drop(true);
     let output = timeout(Duration::from_secs(seconds), async {
         if let Some(input) = input {
-            let mut child = ssh
+            let child = ssh
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
-            let mut stdin = child.stdin.take().context("open worker standard input")?;
-            let (output, sent) = tokio::join!(child.wait_with_output(), async {
-                stdin.write_all(input).await?;
-                stdin.shutdown().await
-            });
-            let output = output?;
-            if output.status.success() {
-                sent?;
-            }
-            Ok::<_, anyhow::Error>(output)
+            output_with_input(child, input).await
         } else {
             Ok(ssh.output().await?)
         }
@@ -80,4 +70,44 @@ pub(super) async fn worker_command_with_input(
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(output.stdout)
+}
+
+async fn output_with_input(
+    mut child: tokio::process::Child,
+    input: &[u8],
+) -> Result<std::process::Output> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut stdin = child.stdin.take().context("open worker standard input")?;
+    let (output, sent) = tokio::join!(child.wait_with_output(), async move {
+        let sent = stdin.write_all(input).await;
+        // Worker policy commands read to EOF before applying the policy.
+        drop(stdin);
+        sent
+    });
+    let output = output?;
+    if output.status.success() {
+        sent?;
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    #[tokio::test]
+    async fn closes_worker_input_before_waiting_for_policy_application() -> Result<()> {
+        let child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let expected = b"managed bridge policy";
+        let output = timeout(Duration::from_secs(2), output_with_input(child, expected)).await??;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, expected);
+        Ok(())
+    }
 }

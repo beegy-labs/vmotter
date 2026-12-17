@@ -234,6 +234,8 @@
   "Size": "사양",
   "Placement": "배치 Node",
   "Status": "상태",
+  "Project": "프로젝트",
+  "Select a subnet in this project.": "이 프로젝트의 서브넷을 선택하세요.",
   "Network": "네트워크",
   "Actions": "작업",
   "24 + 100 GiB disks": "디스크 24 + 100 GiB",

@@ -34,7 +34,7 @@ pub(super) async fn ssh_target(app: &App, id: Uuid) -> Result<ssh::Target, ApiEr
             StatusCode::CONFLICT,
             "Managed SSH is not ready for this instance.",
         );
-        let job = jobs::get(id)
+        let job = jobs::get_in_project(id, jobs::DEFAULT_PROJECT)
             .map_err(internal)?
             .filter(|job| job.monitoring_slot.is_none())
             .ok_or((StatusCode::NOT_FOUND, "Instance not found."))?;

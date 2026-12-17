@@ -268,12 +268,13 @@ impl HistoryQuery {
 pub(super) async fn history(
     State(app): State<App>,
     Path(id): Path<Uuid>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<Vec<InstanceMetrics>>, ApiError> {
     let unavailable = (StatusCode::NOT_FOUND, "Instance history is not enabled.");
     let config = app.config.instance_history.as_ref().ok_or(unavailable)?;
     let hours = query.hours()?;
-    let job = task::spawn_blocking(move || jobs::get(id))
+    let job = task::spawn_blocking(move || jobs::get_in_project(id, &project))
         .await
         .map_err(internal)?
         .map_err(internal)?
@@ -282,14 +283,13 @@ pub(super) async fn history(
     let vm = instance_uuid(&job)
         .filter(|vm| config.instances.contains(vm))
         .ok_or(unavailable)?;
-    // The current authenticated operator owns the default project. Additional projects
-    // must establish request-level authorization before using this read path.
-    if job.project_id != "default" {
+    let project = job.project_id;
+    if !crate::identity::project_accounts::valid_slug(&project) {
         return Err(unavailable);
     }
     let sql = format!(
         "SELECT * EXCEPT (project_id, vm_id) FROM vmotter.instance_samples FINAL
-         WHERE project_id = 'default' AND vm_id = toUUID('{vm}')
+         WHERE project_id = '{project}' AND vm_id = toUUID('{vm}')
          AND sampled_at_ms >= toUnixTimestamp64Milli(now64(3) - INTERVAL {hours} HOUR)
          ORDER BY sampled_at_ms DESC LIMIT 3000
          SETTINGS output_format_json_quote_64bit_integers = 0 FORMAT JSONEachRow"

@@ -13,8 +13,11 @@ pub(super) async fn retry_job(
     Ok(Json(job))
 }
 
-pub(super) async fn delete_instance(Path(id): Path<Uuid>) -> Result<StatusCode, ApiError> {
-    if task::spawn_blocking(move || jobs::request_deletion(id))
+pub(super) async fn delete_instance(
+    Path(id): Path<Uuid>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+) -> Result<StatusCode, ApiError> {
+    if task::spawn_blocking(move || jobs::request_deletion(id, &project))
         .await
         .map_err(internal)?
         .map_err(internal)?
@@ -62,7 +65,7 @@ async fn delete_on_worker(app: &App, job: &Job) -> Result<()> {
         worker,
         &[
             "delete",
-            &job.name,
+            &job.worker_vm_name(),
             "--uuid",
             id,
             "--storage",
@@ -165,9 +168,7 @@ pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobCl
             jobs::assign_worker(client, job, worker)?;
         }
         let percent = crate::compute::allocation::worker_cpu_allocation(client, &job.host)?;
-        let keys = app
-            .managed_ssh
-            .is_some()
+        let keys = (app.managed_ssh.is_some() && job.project_id == jobs::DEFAULT_PROJECT)
             .then(device_keys::snapshot)
             .transpose()?;
         let attachment = managed_network::attachment(client, &app.config, job)?;
@@ -255,9 +256,10 @@ async fn execute(
     let cpu_allocation_percent = cpu_allocation_override
         .unwrap_or(worker.cpu_allocation_percent)
         .to_string();
+    let worker_name = job.worker_vm_name();
     let mut args = vec![
         "create",
-        &job.name,
+        &worker_name,
         "--image",
         image.to_str().context("invalid worker image path")?,
         "--storage",

@@ -1,5 +1,5 @@
 <script>
-  let { api, t, ui, networkInstance, networkInstanceId, navigate, refresh, openSsh, askDelete, busy, sshAccessInstanceId = $bindable() } = $props();
+  let { allowSsh = true, api, t, ui, networkInstance, networkInstanceId, navigate, refresh, openSsh, askDelete, busy, sshAccessInstanceId = $bindable() } = $props();
   import InstanceInternet from './InstanceInternet.svelte';
   import InstanceMetrics from '../../shared/observability/InstanceMetrics.svelte';
   import { instanceState } from './instance-state.js';
@@ -33,7 +33,7 @@
     <div class="panel-heading">
       <h2>{t('Instance details')}</h2>
       <div class="action-list">
-        {#if networkInstance.managed_ssh && !networkInstance.deletion_state}
+        {#if allowSsh && networkInstance.managed_ssh && !networkInstance.deletion_state}
           <button class="primary" disabled={!networkInstance.private_ip} onclick={() => openSsh(networkInstance)}>{t('Open browser SSH')}</button>
           <button class="secondary" disabled={!networkInstance.private_ip} onclick={() => {
             sshAccessInstanceId = networkInstance.id;
@@ -73,7 +73,7 @@
       {/if}
       {#if networkInstance.result?.id}<div><dt>{t('Instance ID')}</dt><dd class="mono">{networkInstance.result.id}</dd></div>{/if}
     </dl>
-    {#if networkInstance.ssh_tls_port || networkInstance.ssh_tls_enabled}
+    {#if allowSsh && (networkInstance.ssh_tls_port || networkInstance.ssh_tls_enabled)}
       <div class="panel-body">
         <div class="inline-form">
           <strong>{t('Public SSH over TLS')}</strong>
@@ -91,7 +91,7 @@
     {/if}
     {#if networkInstance.result?.id && !networkInstance.deletion_state}
       {#key networkInstanceId}
-        <InstanceInternet instance={networkInstance} {api} {t} />
+        {#if allowSsh}<InstanceInternet instance={networkInstance} {api} {t} />{/if}
         <InstanceMetrics windows={ui?.history_windows_hours} id={networkInstanceId} {api} {t} />
       {/key}
     {/if}

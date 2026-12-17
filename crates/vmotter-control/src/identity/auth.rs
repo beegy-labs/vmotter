@@ -32,7 +32,11 @@ fn session_hash(session: Uuid) -> SessionHash {
 pub(crate) enum Role {
     Admin,
     Viewer,
+    Project,
 }
+
+#[derive(Clone)]
+pub(crate) struct ProjectScope(pub(crate) String);
 
 struct Session {
     expires_at: Instant,
@@ -223,6 +227,24 @@ impl Auth {
     }
 }
 
+pub(crate) fn hash_password(password: &str) -> Result<String> {
+    let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
+        .map_err(|_| anyhow::anyhow!("could not encode password salt"))?;
+    Ok(Argon2::default().hash_password(password.as_bytes(), &salt)
+        .map_err(|_| anyhow::anyhow!("could not hash password"))?.to_string())
+}
+
+async fn project_session(headers: &HeaderMap) -> Result<Option<ProjectScope>> {
+    let Some(session) = session_cookie(headers) else { return Ok(None); };
+    let key = session_hash(session);
+    tokio::task::spawn_blocking(move || -> Result<Option<ProjectScope>> {
+        Ok(crate::storage::connect()?.query_opt(
+            "SELECT project_id FROM vmotter.project_sessions WHERE token_hash=$1 AND expires_at>now()",
+            &[&&key[..]],
+        )?.map(|row| ProjectScope(row.get(0))))
+    }).await?
+}
+
 fn verify_argon2(password: &str, hash: &str) -> bool {
     PasswordHash::new(hash).ok().is_some_and(|hash| {
         Argon2::default()
@@ -280,15 +302,27 @@ pub(crate) fn same_origin(headers: &HeaderMap) -> bool {
 }
 
 pub(crate) async fn authenticate(
-    State(auth): State<Arc<Auth>>,
+    State((auth, allow_project)): State<(Arc<Auth>, bool)>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    let mut scope = None;
     let role = if auth.accepts_bearer(request.headers()) {
         Role::Admin
     } else {
         let role = match auth.request_role(request.headers()).await {
             Ok(Some(role)) => role,
+            Ok(None) if allow_project => match project_session(request.headers()).await {
+                Ok(Some(project)) => {
+                    scope = Some(project);
+                    Role::Project
+                }
+                Ok(None) => return (StatusCode::UNAUTHORIZED, "Sign in to VMOtter.").into_response(),
+                Err(error) => {
+                    eprintln!("VMOtter project session verification: {error:#}");
+                    return credential_error(StatusCode::SERVICE_UNAVAILABLE, "account_unavailable");
+                }
+            },
             Ok(None) => return (StatusCode::UNAUTHORIZED, "Sign in to VMOtter.").into_response(),
             Err(error) => {
                 eprintln!("VMOtter session verification: {error:#}");
@@ -297,7 +331,7 @@ pub(crate) async fn authenticate(
         };
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
             if role == Role::Viewer {
-                return (StatusCode::FORBIDDEN, "Viewer access is read only.").into_response();
+                return (StatusCode::FORBIDDEN, "This account has read-only access.").into_response();
             }
             if !same_origin(request.headers()) {
                 return (StatusCode::FORBIDDEN, "Invalid request origin.").into_response();
@@ -305,6 +339,15 @@ pub(crate) async fn authenticate(
         }
         role
     };
+    if allow_project && role == Role::Viewer {
+        return (StatusCode::FORBIDDEN, "Console access is required.").into_response();
+    }
+    if role == Role::Admin {
+        scope = Some(ProjectScope(crate::jobs::DEFAULT_PROJECT.to_owned()));
+    }
+    if let Some(scope) = scope {
+        request.extensions_mut().insert(scope);
+    }
     request.extensions_mut().insert(role);
     let mut response = next.run(request).await;
     response.headers_mut().insert(
@@ -374,6 +417,7 @@ async fn login_on_surface(
         let _gate = gate;
         let mut db = crate::storage::connect()?;
         let mut tx = db.transaction()?;
+        let mut project = None;
         let role = match input.username.as_str() {
             "admin" => {
                 let row = tx.query_one("SELECT password_hash FROM vmotter.admin_password WHERE id FOR UPDATE", &[])?;
@@ -382,6 +426,15 @@ async fn login_on_surface(
             }
             "viewer" if allow_viewer && auth.viewer_hash.as_ref()
                 .is_some_and(|hash| verify_argon2(&input.password, hash)) => Role::Viewer,
+            username if !allow_viewer => {
+                let Some(account) = tx.query_opt(
+                    "SELECT project_id, password_hash FROM vmotter.project_accounts WHERE username=$1 FOR UPDATE",
+                    &[&username],
+                )? else { return Ok(None); };
+                if !verify_argon2(&input.password, account.get(1)) { return Ok(None); }
+                project = Some(account.get::<_, String>(0));
+                Role::Project
+            }
             _ => return Ok(None),
         };
         let id = Uuid::new_v4();
@@ -415,6 +468,21 @@ async fn login_on_surface(
                     "DELETE FROM vmotter.viewer_sessions WHERE token_hash IN (
                          SELECT token_hash FROM vmotter.viewer_sessions ORDER BY expires_at DESC OFFSET 64
                      )", &[],
+                )?;
+            }
+            Role::Project => {
+                let project = project.context("missing authenticated project")?;
+                tx.execute("DELETE FROM vmotter.project_sessions WHERE expires_at <= now()", &[])?;
+                tx.execute(
+                    "INSERT INTO vmotter.project_sessions (token_hash, project_id, expires_at)
+                     VALUES ($1, $2, now() + make_interval(secs => $3))",
+                    &[&&key[..], &project, &(SESSION_SECONDS as f64)],
+                )?;
+                tx.execute(
+                    "DELETE FROM vmotter.project_sessions WHERE token_hash IN (
+                         SELECT token_hash FROM vmotter.project_sessions WHERE project_id=$1
+                         ORDER BY expires_at DESC OFFSET 32
+                     )", &[&project],
                 )?;
             }
         }
@@ -481,12 +549,7 @@ pub(crate) async fn change_password(
         if !verifier.verify_password(&input.current_password, row.get(0)) {
             return Ok(false);
         }
-        let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())
-            .map_err(|_| anyhow::anyhow!("could not encode password salt"))?;
-        let hash = Argon2::default()
-            .hash_password(input.new_password.as_bytes(), &salt)
-            .map_err(|_| anyhow::anyhow!("could not hash admin password"))?
-            .to_string();
+        let hash = hash_password(&input.new_password)?;
         tx.execute(
             "UPDATE vmotter.admin_password SET password_hash = $1 WHERE id",
             &[&hash],
@@ -518,8 +581,9 @@ fn credential_error(status: StatusCode, code: &'static str) -> Response {
 
 fn revoke_session(client: &mut impl postgres::GenericClient, key: &SessionHash) -> Result<()> {
     client.execute(
-        "WITH revoked AS (DELETE FROM vmotter.admin_sessions WHERE token_hash = $1)
-         DELETE FROM vmotter.viewer_sessions WHERE token_hash = $1",
+        "WITH admins AS (DELETE FROM vmotter.admin_sessions WHERE token_hash = $1),
+              viewers AS (DELETE FROM vmotter.viewer_sessions WHERE token_hash = $1)
+         DELETE FROM vmotter.project_sessions WHERE token_hash = $1",
         &[&&key[..]],
     )?;
     Ok(())

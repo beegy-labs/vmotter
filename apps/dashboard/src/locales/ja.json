@@ -206,6 +206,8 @@
   "Size": "サイズ",
   "Placement": "配置先 Node",
   "Status": "状態",
+  "Project": "プロジェクト",
+  "Select a subnet in this project.": "このプロジェクトのサブネットを選択してください。",
   "Network": "ネットワーク",
   "Actions": "操作",
   "24 + 100 GiB disks": "ディスク 24 + 100 GiB",
