@@ -616,6 +616,7 @@
   "Check internet from VM": "VM에서 인터넷 연결 확인",
   "Internal only": "내부 전용",
   "Pod internet": "Pod 인터넷",
+  "Applies to Pods in this VPC namespace.": "이 VPC 네임스페이스의 Pod에 적용됩니다.",
   "Applies to Pods in the project. Internal DNS, project traffic, and public Gateway access stay available.": "프로젝트의 모든 Pod에 적용됩니다. 내부 DNS, 프로젝트 내부 통신, 공개 Gateway 연결은 유지됩니다.",
   "Pod internet policy saved.": "Pod 인터넷 정책을 저장했습니다.",
   "Project internet policy is unavailable.": "Pod 인터넷 정책을 읽을 수 없습니다.",

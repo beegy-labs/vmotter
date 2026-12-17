@@ -591,6 +591,7 @@
   "Check internet from VM": "VM からインターネット接続を確認",
   "Internal only": "内部ネットワークのみ",
   "Pod internet": "Pod のインターネット接続",
+  "Applies to Pods in this VPC namespace.": "この VPC の名前空間内の Pod に適用されます。",
   "Applies to Pods in the project. Internal DNS, project traffic, and public Gateway access stay available.": "プロジェクト内のすべての Pod に適用されます。内部 DNS、プロジェクト内の通信、公開 Gateway への接続は維持されます。",
   "Pod internet policy saved.": "Pod のインターネットポリシーを保存しました。",
   "Project internet policy is unavailable.": "Pod のインターネットポリシーを取得できません。",

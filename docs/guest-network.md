@@ -80,6 +80,18 @@ an absolute executable path through `project_internet.kubectl`.
 The selected mode covers the project namespace, including its Pods on
 differently placed workers.
 
+For managed VKS VPCs, add the approved VPC UUIDs to
+`project_internet.vpcs`, then download and install each updated VPC policy
+bundle from Admin. The bundle grants the same dedicated operator access
+to the named policy in each selected namespace and initializes that
+namespace to **Internal only**. Apply the bundle when provisioning or
+resetting the policy. In **Console → VKS → kubectl**, select a VPC to
+change only its namespace's mode. VKS workload guard rules remain in
+effect. Public IPv4 connectivity also needs an internet-enabled Edge
+subnet and Cilium masquerading through the worker data address. To
+withdraw the opt-in, switch the namespace to **Internal only** before
+removing its VPC UUID from the controller configuration.
+
 For a VM with managed SSH, open its Console details and select
 **Check internet from VM**. VMOtter connects using the VM's active DHCP
 lease and its pinned SSH host key, then checks IPv4 DNS and HTTPS from

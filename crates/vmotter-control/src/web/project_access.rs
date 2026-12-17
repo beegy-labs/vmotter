@@ -176,7 +176,7 @@ pub(super) async fn list_vpcs(
                 "namespace":super::project_gateway::GATEWAY_NAMESPACE,
                 "listener":super::project_gateway::LISTENER,
             }));
-            serde_json::json!({"id":vpc.id,"name":vpc.name,"namespace":vks_project_policy::namespace(vpc.id),"gateway":gateway})
+            serde_json::json!({"id":vpc.id,"name":vpc.name,"namespace":vks_project_policy::namespace(vpc.id),"gateway":gateway,"pod_internet":super::project_internet::vpc_enabled(&app, vpc.id)})
         }).collect();
     Ok(Json(
         serde_json::json!({"endpoint":access.edge,"vpcs":vpcs}),

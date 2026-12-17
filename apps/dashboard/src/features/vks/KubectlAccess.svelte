@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte';
+  import ProjectInternet from '../networking/ProjectInternet.svelte';
   let { api, t, endpoint, projectAccess, vpcAccess = false } = $props();
   let busy = $state(false);
   let error = $state('');
@@ -116,4 +117,9 @@
 
   </div>
 </section>
+{#if selection?.pod_internet}
+  {#key selection.id}
+    <ProjectInternet {api} {t} vpc={selection.id} />
+  {/key}
+{/if}
 <style>code { background: var(--canvas); padding: .7rem; border-radius: .45rem; overflow-wrap: anywhere; }</style>

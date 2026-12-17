@@ -1,14 +1,14 @@
 <script>
   import { onMount } from 'svelte';
 
-  let { api, t } = $props();
+  let { api, t, vpc = null } = $props();
   let current = $state(null);
   let selected = $state('shared');
   let enabled = $state(true);
   let pending = $state(true);
   let error = $state('');
   let saved = $state(false);
-  const path = '/api/kubernetes/project/internet';
+  const path = $derived(vpc ? `/api/kubernetes/project/vpcs/${encodeURIComponent(vpc)}/internet` : '/api/kubernetes/project/internet');
 
   async function load() {
     pending = true;
@@ -62,7 +62,7 @@
             <option value="internal">{t('Internal only')}</option>
           </select>
         </label>
-        <p class="muted">{t('Applies to Pods in the project. Internal DNS, project traffic, and public Gateway access stay available.')}</p>
+        <p class="muted">{t(vpc ? 'Applies to Pods in this VPC namespace.' : 'Applies to Pods in the project. Internal DNS, project traffic, and public Gateway access stay available.')}</p>
         <button class="primary" type="submit" disabled={pending || selected === current}>{t('Save')}</button>
       {/if}
       {#if error}<p class="error" role="alert">{t(error)}</p>{/if}

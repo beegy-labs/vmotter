@@ -319,6 +319,9 @@ pub(super) async fn bundle(
     if let Some(hostname) = hostname {
         super::project_gateway::extend_vpc_bundle(&mut bundle, vpc.id, hostname);
     }
+    if super::project_internet::vpc_enabled(&app, vpc.id) {
+        super::project_internet::extend_vpc_bundle(&mut bundle, vpc.id);
+    }
     Ok(Json(bundle))
 }
 

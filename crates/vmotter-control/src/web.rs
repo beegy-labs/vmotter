@@ -486,6 +486,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/instance-subnets", get(managed_network::available))
                 .route("/kubernetes/project/vpcs", get(project_access::list_vpcs))
                 .route("/kubernetes/project/vpcs/{vpc}/kubeconfig", post(project_access::download_vpc))
+                .route("/kubernetes/project/vpcs/{vpc}/internet", get(project_internet::vpc_status).put(project_internet::vpc_change))
                 .route("/account/ssh-keys", get(list_device_keys).post(register_device_key))
                 .route("/account/ssh-keys/{id}", axum::routing::delete(delete_device_key))
                 .route("/instances/{id}/ssh/device-certificate", post(access::ssh_device_certificate))

@@ -1,10 +1,15 @@
-use super::{ApiError, App, PROJECT_NAMESPACE, project_kubectl};
+use super::{ApiError, App, PROJECT_NAMESPACE, auth, project_kubectl, vks_project_policy};
 use anyhow::{Context, Result, ensure};
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashSet, path::PathBuf, time::Duration};
 use tokio::time::timeout;
+use uuid::Uuid;
 
 const POLICY: &str = "project-internet-egress";
 const MANAGED_ANNOTATION: &str = "vmotter.io/pod-egress-managed";
@@ -15,6 +20,8 @@ const MANIFEST: &str = include_str!("../../../../examples/kubernetes-project/int
 pub(super) struct Settings {
     kubectl: PathBuf,
     kubeconfig: PathBuf,
+    #[serde(default)]
+    vpcs: HashSet<Uuid>,
 }
 
 impl Settings {
@@ -26,11 +33,11 @@ impl Settings {
         Ok(())
     }
 
-    async fn command(&self, args: &[&str]) -> Result<std::process::Output> {
+    async fn command(&self, namespace: &str, args: &[&str]) -> Result<std::process::Output> {
         timeout(
             Duration::from_secs(12),
             project_kubectl(&self.kubectl, &self.kubeconfig, 8)
-                .args(["--namespace", PROJECT_NAMESPACE])
+                .args(["--namespace", namespace])
                 .args(args)
                 .output(),
         )
@@ -39,9 +46,9 @@ impl Settings {
         .context("run project internet policy request")
     }
 
-    async fn policy(&self) -> Result<Value> {
+    async fn policy(&self, namespace: &str) -> Result<Value> {
         let output = self
-            .command(&["get", "networkpolicy", POLICY, "-o", "json"])
+            .command(namespace, &["get", "networkpolicy", POLICY, "-o", "json"])
             .await?;
         ensure!(
             output.status.success(),
@@ -49,7 +56,7 @@ impl Settings {
         );
         let value: Value = serde_json::from_slice(&output.stdout)?;
         ensure!(
-            value["metadata"]["namespace"] == PROJECT_NAMESPACE
+            value["metadata"]["namespace"] == namespace
                 && value["metadata"]["name"] == POLICY
                 && value["metadata"]["annotations"][MANAGED_ANNOTATION] == "true",
             "project internet policy is not managed by VMOtter"
@@ -124,7 +131,11 @@ fn unavailable(error: anyhow::Error) -> ApiError {
 }
 
 pub(super) async fn status(State(app): State<App>) -> Result<Json<Status>, ApiError> {
-    let policy = settings(&app)?.policy().await.map_err(unavailable)?;
+    read(settings(&app)?, PROJECT_NAMESPACE).await
+}
+
+async fn read(settings: &Settings, namespace: &str) -> Result<Json<Status>, ApiError> {
+    let policy = settings.policy(namespace).await.map_err(unavailable)?;
     Ok(Json(Status {
         mode: Mode::current(&policy).map_err(unavailable)?,
     }))
@@ -152,27 +163,108 @@ pub(super) async fn change(
                 .map_err(unavailable)?;
         }
     }
-    let policy = settings.policy().await.map_err(unavailable)?;
-    if Mode::current(&policy).map_err(unavailable)? == input.mode {
-        return Ok(Json(Status { mode: input.mode }));
+    update(settings, PROJECT_NAMESPACE, input.mode).await
+}
+
+pub(super) fn vpc_enabled(app: &App, vpc: Uuid) -> bool {
+    app.config
+        .project_internet
+        .as_ref()
+        .is_some_and(|settings| settings.vpcs.contains(&vpc))
+}
+
+async fn vpc_settings(app: &App, project: String, vpc: Uuid) -> Result<&Settings, ApiError> {
+    let settings = settings(app)?;
+    if !settings.vpcs.contains(&vpc)
+        || vks_project_policy::eligible_vpcs(&app.config, Some(project), Some(vpc))
+            .await?
+            .is_empty()
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Project internet control is not configured.",
+        ));
+    }
+    Ok(settings)
+}
+
+pub(super) async fn vpc_status(
+    State(app): State<App>,
+    Path(vpc): Path<Uuid>,
+    Extension(auth::ProjectScope(project)): Extension<auth::ProjectScope>,
+) -> Result<Json<Status>, ApiError> {
+    read(
+        vpc_settings(&app, project, vpc).await?,
+        &vks_project_policy::namespace(vpc),
+    )
+    .await
+}
+
+pub(super) async fn vpc_change(
+    State(app): State<App>,
+    Path(vpc): Path<Uuid>,
+    Extension(auth::ProjectScope(project)): Extension<auth::ProjectScope>,
+    Json(input): Json<Change>,
+) -> Result<Json<Status>, ApiError> {
+    let settings = vpc_settings(&app, project.clone(), vpc).await?;
+    if input.mode == Mode::Shared {
+        super::project_access::verify_vpc_policies(&app, &project, vpc)
+            .await
+            .map_err(unavailable)?;
+    }
+    update(settings, &vks_project_policy::namespace(vpc), input.mode).await
+}
+
+pub(super) fn extend_vpc_bundle(bundle: &mut Value, vpc: Uuid) {
+    const OPERATOR: &str =
+        include_str!("../../../../examples/kubernetes-project/internet-operator.yaml");
+    let namespace = vks_project_policy::namespace(vpc);
+    let mut policy: Value = serde_json::from_str(MANIFEST).expect("embedded internet policy JSON");
+    let mut operator: Value =
+        serde_json::from_str(OPERATOR).expect("embedded internet operator JSON");
+    let objects = operator["items"]
+        .as_array_mut()
+        .expect("internet operator resource list");
+    policy["spec"] = Mode::Internal.spec();
+    objects.push(policy);
+    for object in objects.iter_mut() {
+        object["metadata"]["namespace"] = json!(namespace);
+    }
+    bundle["items"]
+        .as_array_mut()
+        .expect("VKS policy list")
+        .append(objects);
+}
+
+async fn update(
+    settings: &Settings,
+    namespace: &str,
+    mode: Mode,
+) -> Result<Json<Status>, ApiError> {
+    let policy = settings.policy(namespace).await.map_err(unavailable)?;
+    if Mode::current(&policy).map_err(unavailable)? == mode {
+        return Ok(Json(Status { mode }));
     }
     let patch = json!([
         {"op":"test", "path":"/metadata/resourceVersion", "value":policy["metadata"]["resourceVersion"]},
-        {"op":"replace", "path":"/spec", "value":input.mode.spec()},
+        {"op":"replace", "path":"/spec", "value":mode.spec()},
     ]);
     let output = settings
-        .command(&[
-            "patch",
-            "networkpolicy",
-            POLICY,
-            "--type=json",
-            "--patch",
-            &patch.to_string(),
-        ])
+        .command(
+            namespace,
+            &[
+                "patch",
+                "networkpolicy",
+                POLICY,
+                "--type=json",
+                "--patch",
+                &patch.to_string(),
+            ],
+        )
         .await
         .map_err(unavailable)?;
     if !output.status.success() {
-        let current = settings.policy().await.map_err(unavailable)?;
+        let current = settings.policy(namespace).await.map_err(unavailable)?;
         if current["metadata"]["resourceVersion"] != policy["metadata"]["resourceVersion"] {
             return Err((
                 StatusCode::CONFLICT,
@@ -183,9 +275,9 @@ pub(super) async fn change(
             "Kubernetes rejected the project internet update"
         )));
     }
-    let current = settings.policy().await.map_err(unavailable)?;
-    let mode = Mode::current(&current).map_err(unavailable)?;
-    if mode != input.mode {
+    let current = settings.policy(namespace).await.map_err(unavailable)?;
+    let observed = Mode::current(&current).map_err(unavailable)?;
+    if observed != mode {
         return Err((
             StatusCode::CONFLICT,
             "Project internet policy changed. Refresh and try again.",
@@ -197,6 +289,23 @@ pub(super) async fn change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vpc_bundle_starts_internal_and_grants_only_the_managed_policy() {
+        let vpc = Uuid::new_v4();
+        let mut bundle = json!({"items": []});
+        extend_vpc_bundle(&mut bundle, vpc);
+        let items = bundle["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(
+            items
+                .iter()
+                .all(|item| item["metadata"]["namespace"] == vks_project_policy::namespace(vpc))
+        );
+        assert_eq!(items[0]["rules"][0]["resourceNames"], json!([POLICY]));
+        assert_eq!(items[0]["rules"][0]["verbs"], json!(["get", "patch"]));
+        assert_eq!(Mode::current(&items[2]).unwrap(), Mode::Internal);
+    }
 
     #[test]
     fn recognize_both_profiles_and_reject_foreign_network_rules() {
