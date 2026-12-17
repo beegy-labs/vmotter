@@ -800,6 +800,7 @@
   "Waiting for compatible Kubernetes API": "互換性のある Kubernetes API を待機中",
   "Waiting for replacement VM provisioning": "代替 VM の作成待ち",
   "Waiting for replacement worker to join": "新しい VKS ワーカーの参加待ち",
+  "Waiting for Edge to confirm Gateway connections have drained": "Edge で Gateway 接続の終了を確認中",
   "Waiting for previous worker removal": "旧 VKS ワーカーの削除待ち",
   "Replacement is ready. Waiting to move workloads": "新しい VKS ワーカーの準備が完了しました。ワークロードの移動を待っています。",
   "Worker group": "ワーカーグループ",

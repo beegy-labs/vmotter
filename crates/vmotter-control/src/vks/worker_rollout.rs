@@ -139,7 +139,10 @@ pub(crate) fn advance(catalog: &Catalog, server: &str) -> Result<()> {
         .get(release_id)
         .context("rollout release is unavailable")?;
     let pending = tx.query_opt(
-        "SELECT old.deletion_state, old.deletion_error, new.worker_node_ready, new.error, new.worker_node_error, step.retirement_error
+        "SELECT old.deletion_state, old.deletion_error, new.worker_node_ready, new.error,
+                new.worker_node_error, step.retirement_error,
+                old.network_port_id IS NOT NULL AND old.deletion_state IN ('queued','running')
+                    AND NOT EXISTS (SELECT 1 FROM vmotter.ready_deletions ready WHERE ready.id=old.id)
          FROM vmotter.worker_replacements step
          JOIN vmotter.jobs old ON old.id = step.old_job
          JOIN vmotter.jobs new ON new.id = step.new_job
@@ -156,6 +159,8 @@ pub(crate) fn advance(catalog: &Catalog, server: &str) -> Result<()> {
             error
         } else if pending.get::<_, Option<String>>(0).as_deref() == Some("deleted") {
             "Waiting for previous Kubernetes Node removal".to_owned()
+        } else if pending.get::<_, Option<bool>>(6) == Some(true) {
+            "Waiting for Edge to confirm Gateway connections have drained".to_owned()
         } else if pending.get::<_, Option<String>>(0).is_some() {
             "Waiting for previous worker removal".to_owned()
         } else if pending.get::<_, bool>(2) {
@@ -274,7 +279,9 @@ pub(crate) fn queue_retirement(
             &[&job.id, &targets],
         )?;
     }
-    let generation = crate::edge::retire_instance(&mut tx, old)?;
+    // Gateway targets come from worker state. Confirm a snapshot fetched after
+    // this transaction even if the static Edge rules were already unchanged.
+    let generation = crate::edge::retire_instance(&mut tx, old, job.network_port_id.is_some())?;
     let changed = tx.execute(
         "UPDATE vmotter.jobs SET deletion_state = 'queued', deletion_error = NULL, deletion_edge_generation = $2
          WHERE id = $1 AND worker_release_id IS NOT NULL AND deletion_state IS NULL",
@@ -335,7 +342,7 @@ pub(crate) fn resume(id: Uuid) -> Result<bool> {
         &[&id],
     )?;
     tx.execute(
-        "UPDATE vmotter.jobs SET deletion_state = NULL, deletion_error = NULL
+        "UPDATE vmotter.jobs SET deletion_state = 'queued', deletion_error = NULL
          WHERE deletion_state = 'failed' AND id IN (
             SELECT old_job FROM vmotter.worker_replacements WHERE rollout_id = $1 AND NOT node_removed
          )",

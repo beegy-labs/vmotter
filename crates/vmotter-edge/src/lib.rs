@@ -3,7 +3,7 @@ mod policy;
 mod traffic;
 
 pub use gateway::{
-    DhcpLease, DhcpReservation, DhcpSubnet, MAX_WITHDRAWALS, Withdrawal, valid_ipv4_prefix,
+    DhcpLease, DhcpReservation, DhcpSubnet, GatewayDrain, MAX_WITHDRAWALS, Withdrawal, valid_ipv4_prefix,
 };
 pub use traffic::{EdgeBytes, Traffic, TrafficWindow};
 
@@ -50,6 +50,8 @@ pub struct Policy {
     pub egress_exclusions: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withdrawals: Vec<Withdrawal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateway_drains: Vec<GatewayDrain>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_tls: Vec<SshTlsRoute>,
 }
@@ -222,6 +224,8 @@ pub struct Status {
     pub managed_leases: Option<Vec<DhcpLease>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withdrawn: Vec<Withdrawal>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub drained_gateway_ports: BTreeSet<Uuid>,
     pub generation: i64,
     pub applied: bool,
     pub http_routes: usize,
@@ -549,6 +553,7 @@ fn controller_request(
     let mut input = format!("header = \"Authorization: Bearer {token}\"\n");
     input.push_str("header = \"X-VMOtter-Traffic-Windows: 1\"\n");
     input.push_str("header = \"X-VMOtter-Gateway-Validity: 1\"\n");
+    input.push_str("header = \"X-VMOtter-Gateway-Drain: 1\"\n");
     input.push_str("header = \"X-VMOtter-Route-Evidence: 1\"\n");
     if !config.managed_subnets.is_empty() {
         input.push_str("header = \"X-VMOtter-Managed-Subnets: 1\"\n");
@@ -613,6 +618,11 @@ pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
     let outcome = apply(&config, &policy);
     let status = Status {
         gateway_offer: snapshot.gateway_offer,
+        drained_gateway_ports: if outcome.is_ok() {
+            gateway::drained_gateway_ports(&policy)
+        } else {
+            BTreeSet::new()
+        },
         route_offer: snapshot.route_offer,
         managed_leases: if outcome.is_ok() && config.managed_dnsmasq && !policy.managed_dhcp.is_empty() {
             match gateway::leases(&policy) {

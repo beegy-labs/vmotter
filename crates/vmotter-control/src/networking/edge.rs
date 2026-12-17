@@ -226,6 +226,7 @@ impl Desired {
             managed_dhcp: BTreeMap::new(),
             egress_exclusions: BTreeSet::new(),
             withdrawals: Vec::new(),
+            gateway_drains: Vec::new(),
             ssh_tls: Vec::new(),
             http: self
                 .http
@@ -740,9 +741,13 @@ pub(crate) fn apply_handoffs(
     store_policy(tx, desired)
 }
 
-pub(crate) fn retire_instance(tx: &mut postgres::Transaction<'_>, vm: Uuid) -> Result<Option<i64>> {
+pub(crate) fn retire_instance(
+    tx: &mut postgres::Transaction<'_>,
+    vm: Uuid,
+    require_new_gateway_snapshot: bool,
+) -> Result<Option<i64>> {
     let row = tx.query_one(
-        "SELECT generation, policy, COALESCE(status->>'applied' = 'true', false) FROM vmotter.edge_policy WHERE id", &[],
+        "SELECT generation, policy, COALESCE(status->>'applied' = 'true', false) FROM vmotter.edge_policy WHERE id FOR UPDATE", &[],
     )?;
     let generation: i64 = row.get(0);
     let applied: bool = row.get(2);
@@ -759,7 +764,7 @@ pub(crate) fn retire_instance(tx: &mut postgres::Transaction<'_>, vm: Uuid) -> R
     for pool in &mut desired.load_balancers {
         pool.targets.retain(|target| target.vm != vm);
     }
-    if count
+    if require_new_gateway_snapshot || count
         != desired.http.len()
             + desired.tcp.len()
             + desired
@@ -867,6 +872,7 @@ pub(crate) fn report(
     ensure!(
         status.http_routes.saturating_add(status.tcp_routes) <= MAX_ROUTES
             && status.withdrawn.len() <= vmotter_edge::MAX_WITHDRAWALS
+            && status.drained_gateway_ports.len() <= vmotter_edge::MAX_WITHDRAWALS
             && status.managed_leases.as_ref().is_none_or(|leases| {
                 let now = crate::clock::epoch_seconds_or_zero();
                 leases.len() <= 64 * 256 && leases.iter().all(|lease| {
@@ -909,7 +915,8 @@ pub(crate) fn report(
     if updated == 1
         && let Some(offer) = status.gateway_offer
     {
-        crate::gateway_publication::acknowledge(&mut tx, offer, status.generation, status.applied)?;
+        let drained: Vec<_> = status.drained_gateway_ports.into_iter().collect();
+        crate::gateway_publication::acknowledge(&mut tx, offer, status.generation, status.applied, &drained)?;
     }
     if updated == 1
         && archive

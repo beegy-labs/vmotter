@@ -40,23 +40,10 @@ async fn delete_on_worker(app: &App, job: &Job) -> Result<()> {
         let id = job.id;
         let (replacement, verified) =
             task::spawn_blocking(move || worker_rollout::replacement_for_removal(id)).await??;
-        let vm = replacement
-            .result
-            .as_ref()
-            .and_then(|result| result["id"].as_str())
-            .context("missing replacement worker VM UUID")?
-            .parse::<Uuid>()?;
-        let member = cluster
-            .member(
-                &replacement.name,
-                vm,
-                replacement.worker_node_uid.as_deref(),
-            )
-            .await?;
-        ensure!(
-            member.is_some_and(|member| member.ready),
-            "Replacement worker is no longer ready"
-        );
+        super::reconcile::check_replacement(app, cluster, &replacement).await?;
+        let old_vm = instance_uuid(job).context("missing previous worker VM UUID")?;
+        cluster.drain(&job.name, old_vm, uid).await?;
+        let vm = super::reconcile::check_replacement(app, cluster, &replacement).await?;
         if !verified.is_empty() {
             probe_load_balancer_replacement(app, replacement.id, vm, &verified).await?;
         }

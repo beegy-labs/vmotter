@@ -88,21 +88,7 @@ pub(super) async fn reconcile_worker_cluster(
                     return Ok(true);
                 }
                 let new_job = jobs::get(replacement)?.context("missing replacement worker")?;
-                let new_vm = new_job
-                    .result
-                    .as_ref()
-                    .and_then(|result| result["id"].as_str())
-                    .context("missing replacement worker VM UUID")?
-                    .parse::<Uuid>()?;
-                let member = runtime.block_on(retirement_cluster.member(
-                    &new_job.name,
-                    new_vm,
-                    new_job.worker_node_uid.as_deref(),
-                ))?;
-                ensure!(
-                    member.is_some_and(|member| member.ready),
-                    "replacement worker is not ready"
-                );
+                let new_vm = runtime.block_on(check_replacement(&retirement_app, &retirement_cluster, &new_job))?;
                 let planned = edge::planned_handoffs(vm, new_vm)?;
                 if !planned.is_empty() {
                     runtime.block_on(probe_load_balancer_replacement(
@@ -112,15 +98,7 @@ pub(super) async fn reconcile_worker_cluster(
                         &planned,
                     ))?;
                 }
-                runtime.block_on(retirement_cluster.drain(&old.name, vm, uid))?;
-                if !planned.is_empty() {
-                    runtime.block_on(probe_load_balancer_replacement(
-                        &retirement_app,
-                        replacement,
-                        new_vm,
-                        &planned,
-                    ))?;
-                }
+                runtime.block_on(retirement_cluster.ensure_no_local_volumes(&old.name, uid))?;
                 worker_rollout::queue_retirement(&mut db, &old, vm, new_vm, &planned)?;
                 Ok(false)
             })();
@@ -146,6 +124,29 @@ pub(super) async fn reconcile_worker_cluster(
     })
     .await??;
     Ok(())
+}
+
+pub(super) async fn check_replacement(
+    app: &App,
+    cluster: &worker_cluster::Cluster,
+    job: &Job,
+) -> Result<Uuid> {
+    ensure!(job.worker_node_ready, "replacement worker is not ready");
+    let vm = instance_uuid(job).context("missing replacement worker VM UUID")?;
+    let uid = job.worker_node_uid.as_deref().context("missing replacement Node UID")?;
+    let member = cluster.group_member(&job.name, vm, Some(uid), job.worker_group_id.as_deref())
+        .await?
+        .filter(|member| member.ready)
+        .context("replacement worker is no longer ready")?;
+    if job.network_port_id.is_some() {
+        super::vks_network::verify_management_address(app, job, vm, &member).await?;
+        let subnets = app.config.edge_dhcp_subnets.clone();
+        let data_ready = task::spawn_blocking(move || {
+            edge::observed_vks_leases(&subnets).map(|leases| leases.contains_key(&vm))
+        }).await??;
+        ensure!(data_ready, "waiting for Edge and Worker to confirm the replacement data NIC");
+    }
+    Ok(vm)
 }
 
 pub(super) async fn probe_load_balancer_replacement(
@@ -235,17 +236,7 @@ async fn reconcile_worker_membership(
         .context("worker host is unavailable")?;
     ensure_worker_running(&app.config, worker, &job.name, vm).await?;
     if let Some(ready) = member.as_ref().filter(|member| member.ready) {
-        let mac = job.result.as_ref()
-            .and_then(|result| result["management_mac"].as_str())
-            .context("managed VKS worker has no management NIC identity")?;
-        let leases = app.config.vks_management_leases.as_ref()
-            .context("VKS management DHCP leases are not configured")?;
-        let address = crate::dns::reserved_address(leases, vm, mac)?
-            .context("waiting for the worker management DHCP lease")?;
-        ensure!(
-            ready.internal_ipv4 == Some(address),
-            "Kubernetes InternalIP differs from the worker management DHCP lease"
-        );
+        super::vks_network::verify_management_address(app, job, vm, ready).await?;
         return Ok(member);
     }
     if member.is_some() {

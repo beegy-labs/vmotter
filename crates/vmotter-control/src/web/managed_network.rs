@@ -523,6 +523,106 @@ mod tests {
             "SELECT edge_withdrawal_required FROM vmotter.network_ports WHERE id=$1",
             &[&port],
         )?.get::<_, bool>(0));
+        let (previous_generation, _) = crate::edge::policy()?;
+        let old_vm = Uuid::new_v4();
+        let replacement_vm = Uuid::new_v4();
+        db.execute("INSERT INTO vmotter.worker_releases (id, spec) VALUES ('fixture', '{}')", &[])?;
+        db.execute(
+            "INSERT INTO vmotter.worker_group (id, release_id, desired_count) VALUES ('fixture','fixture',1)",
+            &[],
+        )?;
+        let replacement = jobs::queue_create(Uuid::new_v4(), "node", "replacement", "ubuntu")?;
+        db.execute("UPDATE vmotter.jobs SET status='succeeded' WHERE id=$1", &[&replacement.id])?;
+        let rollout = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO vmotter.worker_rollouts (id,target_release,releases,group_id)
+             VALUES ($1,'fixture',ARRAY['fixture'],'fixture')",
+            &[&rollout],
+        )?;
+        db.execute(
+            "INSERT INTO vmotter.worker_replacements (rollout_id,stage,old_job,new_job)
+             VALUES ($1,0,$2,$3)",
+            &[&rollout, &original_job, &replacement.id],
+        )?;
+        db.execute(
+            "UPDATE vmotter.jobs SET status='succeeded', worker_release_id='fixture', result=$2
+             WHERE id=$1",
+            &[&original_job, &serde_json::json!({"id":old_vm})],
+        )?;
+        let old_job = jobs::get(original_job)?.context("missing old worker")?;
+        worker_rollout::queue_retirement(&mut db, &old_job, old_vm, replacement_vm, &[])?;
+        let (generation, _) = crate::edge::policy()?;
+        assert_eq!(generation, previous_generation + 1);
+        assert!(crate::gateway_publication::drains(previous_generation)?.is_empty());
+        let drains = crate::gateway_publication::drains(generation)?;
+        assert_eq!(drains, vec![vmotter_edge::GatewayDrain {
+            port,
+            subnet,
+            address: "172.30.2.2".parse()?,
+        }]);
+
+        let now = crate::clock::epoch_seconds()?;
+        let offer = |generation, target: &str, draining_ports: &[Uuid]| {
+            crate::gateway_publication::offer(
+                generation,
+                now,
+                &[vmotter_edge::HttpLoadBalancer {
+                    validity: Some(vmotter_edge::RouteValidity { from: now, until: now + 60 }),
+                    resource_id: None,
+                    hostname: "app.example.test".into(),
+                    targets: vec![target.parse().unwrap()],
+                    public: true,
+                    private_hostname: None,
+                }],
+                draining_ports,
+            )
+        };
+        let report_gateway = |generation, gateway_offer, applied, drained_gateway_ports: &[Uuid]| -> Result<bool> {
+            let status = serde_json::from_value(serde_json::json!({
+                "applied": applied,
+                "generation": generation,
+                "http_routes": 1,
+                "tcp_routes": 0,
+                "gateway_offer": gateway_offer,
+                "drained_gateway_ports": drained_gateway_ports,
+            }))?;
+            crate::edge::report(status, false, None, &subnets)
+        };
+        let previous_offer = offer(previous_generation, "172.30.3.2:30080", &[port])?;
+        assert!(!report_gateway(previous_generation, Some(previous_offer), true, &[port])?);
+        assert!(report_gateway(generation, None, true, &[port])?);
+        assert!(jobs::claim_next()?.is_none(), "generic Edge report allowed deletion");
+        let incorrect = offer(generation, "172.30.2.2:30081", &[port])?;
+        assert!(report_gateway(generation, Some(incorrect), true, &[port])?);
+        assert!(jobs::claim_next()?.is_none(), "an old IP on a different port allowed deletion");
+        let unoffered = offer(generation, "172.30.3.2:30080", &[])?;
+        assert!(report_gateway(generation, Some(unoffered), true, &[port])?);
+        assert!(jobs::claim_next()?.is_none(), "an unoffered drain allowed deletion");
+        let open_socket = offer(generation, "172.30.3.2:30080", &[port])?;
+        assert!(report_gateway(generation, Some(open_socket), true, &[])?);
+        assert!(jobs::claim_next()?.is_none(), "a live socket allowed deletion");
+        let correct = offer(generation, "172.30.3.2:30080", &[port])?;
+        assert!(report_gateway(generation, Some(correct), true, &[port])?);
+        let claim = jobs::claim_next()?.context("confirmed Gateway retirement did not unlock deletion")?;
+        db.execute("UPDATE vmotter.gateway_applied SET complete_until=0", &[])?;
+        jobs::dispatch_deletion(claim, |_| panic!("expired Gateway report allowed dispatch"))?;
+        assert!(jobs::claim_next()?.is_none());
+
+        db.execute(
+            "UPDATE vmotter.jobs SET deletion_state='failed', deletion_error='eviction blocked' WHERE id=$1",
+            &[&original_job],
+        )?;
+        assert_eq!(crate::gateway_publication::drains(generation)?, drains);
+        assert!(jobs::claim_next()?.is_none());
+        assert!(worker_rollout::resume(rollout)?);
+        let current_job = jobs::get(original_job)?.context("old worker vanished after retry")?;
+        assert_eq!(current_job.deletion_state.as_deref(), Some("queued"));
+        assert_eq!(crate::edge::policy()?.0, generation);
+        assert!(jobs::claim_next()?.is_none(), "retry bypassed expired drain evidence");
+        let retry_offer = offer(generation, "172.30.3.2:30080", &[port])?;
+        assert!(report_gateway(generation, Some(retry_offer), true, &[port])?);
+        assert!(jobs::claim_next()?.is_some(), "fresh drain report did not resume deletion");
+
         db.execute(
             "UPDATE vmotter.network_ports SET withdrawn_at=now()-interval '2 hours' WHERE id=$1",
             &[&port],

@@ -196,6 +196,7 @@
   "Waiting for compatible Kubernetes API": "호환되는 Kubernetes API를 기다리는 중",
   "Waiting for replacement VM provisioning": "교체 VM 생성 대기",
   "Waiting for replacement worker to join": "새 워커 편입 대기",
+  "Waiting for Edge to confirm Gateway connections have drained": "Edge에서 Gateway 연결 종료를 확인하는 중",
   "Waiting for previous worker removal": "이전 워커 삭제 대기",
   "Replacement is ready. Waiting to move workloads": "새 워커가 준비됐어요. 워크로드 이동을 기다리는 중이에요.",
   "Kubernetes workers": "Kubernetes 워커",

@@ -569,10 +569,12 @@ pub(super) fn compile_bridge_policy(
                         'dns_label', 'p-' || replace(id::text, '-', ''), 'remote', remote, 'vks', vks
                     ) ORDER BY interface), '[]') FROM selected),
                     'gateway_ports', (SELECT COALESCE(jsonb_agg(jsonb_build_object('destination', p.interface, 'port', $8::int,
-                        'until', floor(extract(epoch from statement_timestamp()))::bigint + 60)), '[]')
+                        'until', CASE WHEN j.deletion_state IS NULL
+                            THEN floor(extract(epoch from statement_timestamp()))::bigint + 60 ELSE 0 END)), '[]')
                         FROM selected p JOIN vmotter.jobs j ON j.result->>'id'=p.vm_id::text
-                        WHERE $8::int IS NOT NULL AND NOT p.remote AND j.deletion_state IS NULL AND j.status='succeeded'
-                          AND j.project_id='default' AND j.worker_group_id IS NOT NULL AND j.worker_node_ready
+                        WHERE $8::int IS NOT NULL AND NOT p.remote AND j.status='succeeded'
+                          AND ((j.deletion_state IS NULL AND j.worker_node_ready) OR j.deletion_state IN ('queued','running','failed'))
+                          AND j.project_id='default' AND j.worker_group_id IS NOT NULL
                           AND j.network_port_id=p.id AND j.worker_node_uid=p.node_uid::text),
                     'flows', (SELECT COALESCE(jsonb_agg(flows ORDER BY source, destination, protocol, port), '[]')
                               FROM flows)

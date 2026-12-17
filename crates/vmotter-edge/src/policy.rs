@@ -51,6 +51,10 @@ impl Policy {
             self.withdrawals.iter().all(|entry| sockets.iter().all(|target| *target.ip() != entry.address)),
             "a withdrawn address still has a published route"
         );
+        ensure!(
+            self.gateway_drains.iter().all(|entry| sockets.iter().all(|target| *target.ip() != entry.address)),
+            "a draining Gateway address still has a published route"
+        );
         let mut hostnames = BTreeSet::new();
         let mut private_hostnames = BTreeSet::new();
         for http in &self.http {
@@ -304,6 +308,17 @@ impl Policy {
                 }
                 result.push_str("  }\n");
             }
+        }
+        if !self.gateway_drains.is_empty() {
+            result.push_str("  chain gateway_drain { type filter hook output priority filter; policy accept;\n");
+            for drain in &self.gateway_drains {
+                let iface = &config.managed_subnets[&drain.subnet].interface;
+                result.push_str(&format!(
+                    "    ip daddr {} meta l4proto tcp oifname != \"{iface}\" drop\n    ip daddr {} tcp flags & (fin | syn | rst | ack) == syn reject with tcp reset\n",
+                    drain.address, drain.address
+                ));
+            }
+            result.push_str("  }\n");
         }
         if !self.withdrawals.is_empty() {
             let addresses = self.withdrawals.iter().map(|entry| entry.address.to_string())

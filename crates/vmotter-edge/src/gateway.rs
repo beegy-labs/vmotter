@@ -21,6 +21,41 @@ pub struct Withdrawal {
     pub address: Ipv4Addr,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayDrain {
+    pub port: Uuid,
+    pub subnet: Uuid,
+    pub address: Ipv4Addr,
+}
+
+fn tcp_sockets(address: Ipv4Addr) -> Result<Vec<u8>> {
+    invoke(
+        Command::new("/usr/bin/timeout")
+            .args(["2s", "/usr/bin/ss", "-4", "-Htan", "dst", &address.to_string()]),
+        None,
+    )
+}
+
+pub(super) fn drained_gateway_ports(policy: &Policy) -> BTreeSet<Uuid> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    policy
+        .gateway_drains
+        .iter()
+        .take_while(|_| std::time::Instant::now() < deadline)
+        .filter(|drain| match tcp_sockets(drain.address) {
+            Ok(sockets) => std::str::from_utf8(&sockets).is_ok_and(|output| {
+                output.lines().all(|line| line.starts_with("TIME-WAIT "))
+            }),
+            Err(error) => {
+                eprintln!("VMOtter Edge Gateway drain for {}: {error:#}", drain.port);
+                false
+            }
+        })
+        .map(|drain| drain.port)
+        .collect()
+}
+
 fn lease_file(subnet: Uuid) -> Result<String> {
     let path = format!("/var/lib/vmotter/edge-dhcp/{subnet}.leases");
     match fs::read_to_string(path) {
@@ -56,21 +91,10 @@ fn drained(subnet: Uuid, address: Ipv4Addr) -> Result<bool> {
     if live_lease(&lease_file(subnet)?, address, now)? {
         return Ok(false);
     }
-    let address = address.to_string();
-    let sockets = invoke(
-        Command::new("/usr/bin/timeout").args([
-            "2s",
-            "/usr/bin/ss",
-            "-4",
-            "-Htan",
-            "dst",
-            &address,
-        ]),
-        None,
-    )?;
-    if !sockets.is_empty() {
+    if !tcp_sockets(address)?.is_empty() {
         return Ok(false);
     }
+    let address = address.to_string();
 
     // IPv4 NAT can place the guest address in either direction of the tuple.
     // No unqualified conntrack command may modify the Edge's shared table.
@@ -196,6 +220,16 @@ pub(super) fn validate(config: &Config, policy: &Policy) -> Result<()> {
             "an Edge withdrawal must retire an unreserved address in its managed subnet"
         );
     }
+    ensure!(
+        policy.gateway_drains.len() <= MAX_WITHDRAWALS
+            && policy.gateway_drains.iter().all(|entry| {
+                !entry.port.is_nil() && ports.insert(entry.port) && addresses.insert(entry.address)
+                    && policy.managed_dhcp.get(&entry.subnet).is_some_and(|plan| {
+                        plan.reservations.iter().any(|reservation| reservation.address == entry.address)
+                    })
+            }),
+        "a Gateway drain requires a reserved address in its managed subnet"
+    );
     let mut macs = BTreeSet::new();
     let mut labels = BTreeSet::new();
     for (id, lease_plan) in &policy.managed_dhcp {
@@ -397,6 +431,12 @@ pub(super) fn nftables(config: &Config, policy: &Policy) -> String {
                     socket.ip(), socket.port()));
             }
         }
+        for drain in policy.gateway_drains.iter().filter(|drain| &drain.subnet == id) {
+            rules.push_str(&format!(
+                "    iifname \"{iface}\" ip saddr {} ip daddr {} meta l4proto tcp ct direction reply ct state established accept\n",
+                drain.address, subnet.gateway(),
+            ));
+        }
         if policy.managed_dhcp.contains_key(id) {
             let gateway = subnet.gateway();
             rules.push_str(&format!(
@@ -547,6 +587,22 @@ mod tests {
         assert!(nft.lines().any(|line| line.contains("198.51.100.11/32") && line.ends_with("drop")));
         assert!(nft.contains("172.30.1.0/24 masquerade"));
         assert!(!nft.contains("172.30.2.0/24 masquerade"));
+        policy.gateway_drains.push(GatewayDrain {
+            port: Uuid::new_v4(),
+            subnet: a,
+            address: "172.30.1.10".parse().unwrap(),
+        });
+        assert!(policy.validate(&config).is_ok());
+        let nft = policy.nftables(&config, None);
+        assert!(nft.contains(
+            "ip daddr 172.30.1.10 tcp flags & (fin | syn | rst | ack) == syn reject with tcp reset"
+        ));
+        assert!(nft.contains(
+            "iifname \"vmo_a\" ip saddr 172.30.1.10 ip daddr 172.30.1.1 meta l4proto tcp ct direction reply ct state established accept"
+        ));
+        policy.gateway_drains[0].subnet = b;
+        assert!(validate(&config, &policy).is_err());
+        policy.gateway_drains.clear();
         policy.managed_dhcp.get_mut(&a).unwrap().vpc = vpc_b;
         assert!(validate(&config, &policy).is_err());
     }

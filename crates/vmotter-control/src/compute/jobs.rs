@@ -315,11 +315,7 @@ pub(crate) fn claim_next() -> Result<Option<JobClaim>> {
         };
         let pending = client.query(
             "SELECT priority,created_at,id FROM (
-                 SELECT 0 AS priority,j.created_at,j.id
-                 FROM vmotter.jobs j CROSS JOIN vmotter.edge_policy edge
-                 WHERE j.deletion_state IN ('queued','running')
-                   AND (j.deletion_edge_generation IS NULL OR
-                        (edge.generation >= j.deletion_edge_generation AND edge.status->>'applied'='true'))
+                 SELECT 0 AS priority,created_at,id FROM vmotter.ready_deletions
                  UNION ALL
                  SELECT 1 AS priority,j.created_at,j.id FROM vmotter.jobs j
                  WHERE j.status IN ('queued','running')
@@ -483,7 +479,7 @@ pub(crate) fn request_deletion(id: Uuid) -> Result<bool> {
         return Ok(true);
     }
     let vm = Uuid::parse_str(row.get::<_, &str>(0))?;
-    let generation = crate::edge::retire_instance(&mut tx, vm)?;
+    let generation = crate::edge::retire_instance(&mut tx, vm, false)?;
     tx.execute(
         "UPDATE vmotter.jobs SET deletion_state = 'queued', deletion_error = NULL,
          deletion_edge_generation = $2 WHERE id = $1",
@@ -506,11 +502,8 @@ pub(crate) fn dispatch_deletion(
     let Some(row) = client.query_opt(
         "UPDATE vmotter.jobs j SET deletion_state='running',deletion_attempts=deletion_attempts+1,
            last_started_at=clock_timestamp(),last_finished_at=NULL WHERE id=$1
-         AND deletion_state IN ('queued','running')
-         AND (deletion_edge_generation IS NULL OR EXISTS (
-             SELECT 1 FROM vmotter.edge_policy edge WHERE edge.generation>=j.deletion_edge_generation
-               AND edge.status->>'applied'='true'
-         )) RETURNING j.*",
+         AND EXISTS (SELECT 1 FROM vmotter.ready_deletions ready WHERE ready.id=j.id)
+         RETURNING j.*",
         &[&id],
     )?
     else {

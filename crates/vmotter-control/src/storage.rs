@@ -40,6 +40,7 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/047_project_compute_quota.sql"))?;
     transaction.batch_execute(include_str!("../migrations/048_vks_managed_subnet.sql"))?;
     transaction.batch_execute(include_str!("../migrations/049_edge_withdrawal.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/050_gateway_retirement.sql"))?;
     transaction.commit()?;
     Ok(())
 }

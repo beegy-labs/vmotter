@@ -182,6 +182,7 @@ pub(super) async fn edge_policy(
     let supports_gateway = headers
         .get("x-vmotter-gateway-validity")
         .is_some_and(|value| value == "1");
+    let supports_gateway_drain = headers.get("x-vmotter-gateway-drain").is_some_and(|value| value == "1");
     let supports_route_evidence = headers
         .get("x-vmotter-route-evidence")
         .is_some_and(|value| value == "1");
@@ -266,10 +267,20 @@ pub(super) async fn edge_policy(
                 }));
                 if app.config.project_gateway.is_some() {
                     let (offer, offered_policy) = task::spawn_blocking(move || {
+                        if supports_gateway_drain && supports_managed_dhcp && supports_managed_subnets {
+                            let live: std::collections::BTreeSet<_> = policy.targets().map(|target| *target.ip()).collect();
+                            policy.gateway_drains = crate::gateway_publication::drains(generation)?
+                                .into_iter()
+                                .filter(|entry| !live.contains(&entry.address) && policy.managed_dhcp.get(&entry.subnet)
+                                    .is_some_and(|plan| plan.reservations.iter().any(|lease| lease.address == entry.address)))
+                                .collect();
+                        }
+                        let ports: Vec<_> = policy.gateway_drains.iter().map(|entry| entry.port).collect();
                         let offer = crate::gateway_publication::offer(
                             generation,
                             observed_at,
                             &policy.load_balancers[manual_count..],
+                            &ports,
                         )?;
                         Ok::<_, anyhow::Error>((offer, policy))
                     })

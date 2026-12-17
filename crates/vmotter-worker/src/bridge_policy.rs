@@ -299,7 +299,7 @@ impl BridgePolicy {
                 .context("the NodePort must belong to a local reserved NIC")?;
             writeln!(
                 rules,
-                "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" iifname \"{service}\" oifname \"{tap}\" ether saddr {edge_mac} ether daddr {mac} ip saddr {edge} ip daddr {ip} tcp dport {port} ct direction original ct state {{ new, established }} oifname . tcp dport @gateway_lease accept",
+                "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" iifname \"{service}\" oifname \"{tap}\" ether saddr {edge_mac} ether daddr {mac} ip saddr {edge} ip daddr {ip} tcp dport {port} ct direction original ct state new oifname . tcp dport @gateway_lease accept",
                 bridge = self.bridge,
                 tap = destination.interface,
                 edge_mac = gateway.mac,
@@ -310,7 +310,18 @@ impl BridgePolicy {
             )?;
             writeln!(
                 rules,
-                "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" iifname \"{tap}\" oifname \"{service}\" ether saddr {mac} ether daddr {edge_mac} ip saddr {ip} ip daddr {edge} tcp sport {port} ct direction reply ct state established iifname . tcp sport @gateway_lease accept",
+                "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" iifname \"{service}\" oifname \"{tap}\" ether saddr {edge_mac} ether daddr {mac} ip saddr {edge} ip daddr {ip} tcp dport {port} ct direction original ct state established accept",
+                bridge = self.bridge,
+                tap = destination.interface,
+                edge_mac = gateway.mac,
+                mac = destination.mac,
+                edge = gateway.gateway,
+                ip = destination.address,
+                port = entry.port,
+            )?;
+            writeln!(
+                rules,
+                "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" iifname \"{tap}\" oifname \"{service}\" ether saddr {mac} ether daddr {edge_mac} ip saddr {ip} ip daddr {edge} tcp sport {port} ct direction reply ct state established accept",
                 bridge = self.bridge,
                 tap = destination.interface,
                 edge_mac = gateway.mac,
@@ -820,6 +831,9 @@ mod tests {
                 .all(|line| line.contains("ether saddr 02:00:00:00:00:01")
                     && line.contains("ip saddr 172.30.1.1"))
         );
+        assert!(rendered.contains("tcp dport 31872 ct direction original ct state new oifname . tcp dport @gateway_lease accept"));
+        assert!(rendered.contains("tcp dport 31872 ct direction original ct state established accept"));
+        assert!(rendered.contains("tcp sport 31872 ct direction reply ct state established accept"));
         assert!(rendered.contains("tcp dport 31872 drop"));
         assert!(!rendered.contains("elements ="));
         assert!(rendered.contains("th dport 30000-32767 drop"));

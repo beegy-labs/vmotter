@@ -107,7 +107,15 @@ marks the managed worker ready only while Kubernetes reports a single IPv4
 `managed_subnets` with an `overlay_interface` and list
 the subnet in `edge_dhcp_subnets`. The Console worker group creation screen
 offers eligible subnets that already have a VNI. The chosen subnet and Worker
-persist through scaling and replacement.
+persist through scaling and replacement. During a replacement, VM deletion
+waits for a current Edge acknowledgement that the previous worker's data
+address is absent from the Gateway targets and that its Edge TCP sockets
+have closed. Edge rejects new handshakes to the draining address while
+established traffic can finish. Upgrade Edge and Worker with Controller for
+this sequence. IPAM releases the address separately after NIC removal and
+Edge withdrawal checks. A failed retirement stays outside the Gateway
+pool. Resume the rollout to retry deletion with fresh drain evidence and
+replacement management and data network checks.
 
 From the internal network screen in Admin, download the Cilium profile for
 the registered subnet. The download includes the per-node profile and the

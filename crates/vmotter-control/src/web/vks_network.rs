@@ -164,6 +164,28 @@ async fn prefix(app: &App, subnet: Uuid) -> Result<String> {
     .await?
 }
 
+pub(super) async fn verify_management_address(
+    app: &App,
+    job: &Job,
+    vm: Uuid,
+    member: &worker_cluster::Member,
+) -> Result<()> {
+    let mac = job.result.as_ref()
+        .and_then(|result| result["management_mac"].as_str())
+        .context("managed VKS worker has no management NIC identity")?
+        .to_owned();
+    let leases = app.config.vks_management_leases.clone()
+        .context("VKS management DHCP leases are not configured")?;
+    let address = task::spawn_blocking(move || crate::dns::reserved_address(&leases, vm, &mac))
+        .await??
+        .context("waiting for the worker management DHCP lease")?;
+    ensure!(
+        member.internal_ipv4 == Some(address),
+        "Kubernetes InternalIP differs from the worker management DHCP lease"
+    );
+    Ok(())
+}
+
 pub(super) async fn verify_workload_guard(app: &App) -> Result<()> {
     let gateway = app
         .config

@@ -5,7 +5,7 @@ use std::{
     net::SocketAddrV4,
 };
 use uuid::Uuid;
-use vmotter_edge::HttpLoadBalancer;
+use vmotter_edge::{GatewayDrain, HttpLoadBalancer};
 
 const REPORT_WINDOW_SECONDS: u64 = 60;
 
@@ -29,10 +29,30 @@ pub(crate) enum EdgeStatus {
     Applied,
 }
 
+pub(crate) fn drains(generation: i64) -> Result<Vec<GatewayDrain>> {
+    let limit = i64::try_from(vmotter_edge::MAX_WITHDRAWALS)?;
+    crate::storage::connect()?.query(
+        "SELECT p.id, p.subnet_id, host(p.address)
+         FROM vmotter.jobs j JOIN vmotter.network_ports p ON p.id=j.network_port_id
+         WHERE j.worker_release_id IS NOT NULL AND j.deletion_state IN ('queued','running','failed')
+           AND coalesce(j.deletion_edge_generation, 0) <= $1
+           AND p.withdrawn_at IS NULL AND p.released_at IS NULL
+         ORDER BY j.created_at, j.id LIMIT $2",
+        &[&generation, &limit],
+    )?.into_iter().map(|row| {
+        Ok(GatewayDrain {
+            port: row.get(0),
+            subnet: row.get(1),
+            address: row.get::<_, String>(2).parse()?,
+        })
+    }).collect()
+}
+
 pub(crate) fn offer(
     generation: i64,
     observed_at: u64,
     routes: &[HttpLoadBalancer],
+    draining_ports: &[Uuid],
 ) -> Result<Uuid> {
     let token = Uuid::new_v4();
     let complete_until = observed_at.saturating_add(REPORT_WINDOW_SECONDS);
@@ -65,15 +85,16 @@ pub(crate) fn offer(
         &[],
     )?;
     tx.execute(
-        "INSERT INTO vmotter.gateway_offers (token, generation, expires_at, complete_until, routes)
+        "INSERT INTO vmotter.gateway_offers (token, generation, expires_at, complete_until, routes, draining_ports)
          VALUES ($1, $2, clock_timestamp() + make_interval(secs => $3),
-                 $4, $5)",
+                 $4, $5, $6)",
         &[
             &token,
             &generation,
             &(REPORT_WINDOW_SECONDS as f64),
             &i64::try_from(complete_until)?,
             &serde_json::to_value(hosts)?,
+            &draining_ports,
         ],
     )?;
     tx.commit()?;
@@ -85,20 +106,23 @@ pub(crate) fn acknowledge(
     token: Uuid,
     generation: i64,
     applied: bool,
+    drained_ports: &[Uuid],
 ) -> Result<()> {
     tx.execute(
         "WITH consumed AS (
              DELETE FROM vmotter.gateway_offers WHERE token = $1
-             RETURNING revision, generation, expires_at, complete_until, routes
+             RETURNING revision, generation, expires_at, complete_until, routes, draining_ports
          )
-         INSERT INTO vmotter.gateway_applied (revision, generation, complete_until, routes)
-         SELECT revision, generation, complete_until, routes FROM consumed
+         INSERT INTO vmotter.gateway_applied (revision, generation, complete_until, routes, drained_ports)
+         SELECT revision, generation, complete_until, routes,
+             ARRAY(SELECT port FROM unnest(draining_ports) AS port WHERE port=ANY($4::uuid[]))
+         FROM consumed
          WHERE generation = $2 AND expires_at > clock_timestamp() AND $3
          ON CONFLICT (id) DO UPDATE SET revision = excluded.revision,
              generation = excluded.generation, complete_until = excluded.complete_until,
-             routes = excluded.routes
+             routes = excluded.routes, drained_ports = excluded.drained_ports
          WHERE vmotter.gateway_applied.revision < excluded.revision",
-        &[&token, &generation, &applied],
+        &[&token, &generation, &applied, &drained_ports],
     )?;
     Ok(())
 }
@@ -205,31 +229,31 @@ mod tests {
             public: true,
             private_hostname: None,
         }];
-        let older = offer(generation, now, &routes)?;
-        let newer = offer(generation, now, &[])?;
-        let rejected = offer(generation, now, &routes)?;
-        let expired = offer(generation, now, &routes)?;
+        let older = offer(generation, now, &routes, &[])?;
+        let newer = offer(generation, now, &[], &[])?;
+        let rejected = offer(generation, now, &routes, &[])?;
+        let expired = offer(generation, now, &routes, &[])?;
         writer.execute(
             "UPDATE vmotter.gateway_offers SET expires_at = clock_timestamp() WHERE token = $1",
             &[&expired],
         )?;
         let mut transaction = writer.transaction()?;
-        acknowledge(&mut transaction, Uuid::new_v4(), generation, true)?;
-        acknowledge(&mut transaction, newer, generation, true)?;
+        acknowledge(&mut transaction, Uuid::new_v4(), generation, true, &[])?;
+        acknowledge(&mut transaction, newer, generation, true, &[])?;
         transaction.commit()?;
         assert_eq!(confirmed(&mut reader, generation)?, Some(BTreeSet::new()));
 
         let mut transaction = writer.transaction()?;
-        acknowledge(&mut transaction, older, generation, true)?;
-        acknowledge(&mut transaction, rejected, generation, false)?;
-        acknowledge(&mut transaction, expired, generation, true)?;
+        acknowledge(&mut transaction, older, generation, true, &[])?;
+        acknowledge(&mut transaction, rejected, generation, false, &[])?;
+        acknowledge(&mut transaction, expired, generation, true, &[])?;
         transaction.commit()?;
         assert_eq!(confirmed(&mut reader, generation)?, Some(BTreeSet::new()));
         assert_eq!(confirmed(&mut reader, generation + 1)?, None);
 
-        let live = offer(generation, now, &routes)?;
+        let live = offer(generation, now, &routes, &[])?;
         let mut transaction = writer.transaction()?;
-        acknowledge(&mut transaction, live, generation, true)?;
+        acknowledge(&mut transaction, live, generation, true, &[])?;
         transaction.commit()?;
         assert_eq!(
             confirmed(&mut reader, generation)?,
