@@ -18,6 +18,7 @@
   "No forwarding rule": "전달 규칙 없음",
   "External connection not tested": "외부 접속 미검사",
   "No eligible VM instances are available.": "연결할 수 있는 일반 인스턴스가 없습니다.",
+  "Select VMs from one VPC or from the shared guest network.": "같은 VPC 또는 공유 게스트 네트워크에 있는 VM을 선택하세요.",
   "Replace {count} unavailable targets when saving.": "저장하면 연결할 수 없는 대상 {count}개를 교체합니다.",
   "{count} targets need replacement.": "교체가 필요한 대상 {count}개",
   "Physical memory": "물리 메모리",

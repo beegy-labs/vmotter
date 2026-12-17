@@ -18,6 +18,7 @@
   "No forwarding rule": "転送ルールなし",
   "External connection not tested": "外部接続は未検証",
   "No eligible VM instances are available.": "接続できる VM インスタンスがありません。",
+  "Select VMs from one VPC or from the shared guest network.": "同じ VPC または共有ゲストネットワークにある VM を選択してください。",
   "Replace {count} unavailable targets when saving.": "保存すると接続できない対象 {count} 件を置き換えます。",
   "{count} targets need replacement.": "{count} 件の対象を置き換える必要があります。",
   "Physical memory": "物理メモリ",

@@ -949,5 +949,32 @@ mod tests {
             nginx.matches("proxy_pass http://vmotter_pool_0;").count(),
             2
         );
+
+        let backend = "172.30.1.2:8080".parse().unwrap();
+        let vpc = Uuid::new_v4();
+        for (index, owner) in [(1, vpc), (2, vpc), (3, Uuid::new_v4())] {
+            let subnet = Uuid::new_v4();
+            config.managed_subnets.insert(subnet, ManagedSubnet {
+                vpc: owner,
+                network: format!("172.30.{index}.0").parse().unwrap(),
+                prefix: 24,
+                interface: format!("vxlan{index}"),
+                internet: false,
+                resolvers: Vec::new(),
+            });
+            if index == 1 {
+                policy.target_subnets.insert(backend, subnet);
+            }
+        }
+        policy.load_balancers[0].targets = vec![backend];
+        policy.validate(&config).unwrap();
+        let nginx = policy.nginx(&config);
+        let private = nginx.lines().find(|line| line.contains("server_name lb-web.private")).unwrap();
+        assert!(private.contains("allow 172.30.1.0/24;"));
+        assert!(private.contains("allow 172.30.2.0/24;"));
+        assert!(private.contains("deny all;"));
+        assert!(!private.contains("172.30.3.0/24"));
+        let public = nginx.lines().find(|line| line.contains("server_name lb-web.example")).unwrap();
+        assert!(!public.contains("deny all;"));
     }
 }

@@ -42,8 +42,8 @@ export const parentPage = {
 
 export function workspaceMenus(surface, readOnly, projectUser = false) {
   if (projectUser) return {
-    manage: [['Instances', 'instances']],
-    monitor: [['Instance metrics', 'instance-metrics']]
+    manage: [['Instances', 'instances'], ['Load balancers', 'load-balancers']],
+    monitor: [['Instance metrics', 'instance-metrics'], ['Load balancer traffic', 'balancer-traffic']]
   };
   if (readOnly) return { monitor: admin.monitor };
   if (surface === 'admin') return admin;

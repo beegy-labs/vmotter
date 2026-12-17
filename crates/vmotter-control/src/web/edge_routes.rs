@@ -63,20 +63,38 @@ fn load_balancer_hostname(config: &Config, name: &str) -> Result<String, ApiErro
     Ok(hostname)
 }
 
-pub(super) async fn load_balancer_traffic() -> Result<Json<Option<vmotter_edge::Traffic>>, ApiError>
-{
-    task::spawn_blocking(edge::load_balancer_traffic)
-        .await
-        .map_err(internal)?
-        .map(Json)
-        .map_err(internal)
+pub(super) async fn load_balancer_options(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    task::spawn_blocking(move || -> Result<_> {
+        let (_, port) = crate::networking::settings::domain_settings()?;
+        Ok(Json(serde_json::json!({
+            "cloudflare_zone": app.config.cloudflare_zone,
+            "private_load_balancers": private_balancer_suffix(&app.config).is_some(),
+            "http_port": port,
+        })))
+    }).await.map_err(internal)?.map_err(internal)
+}
+
+pub(super) async fn load_balancer_traffic(
+    State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+) -> Result<Json<Option<vmotter_edge::Traffic>>, ApiError> {
+    let config = app.config;
+    task::spawn_blocking(move || edge::load_balancer_traffic(&project, private_balancer_suffix(&config)))
+        .await.map_err(internal)?.map(Json).map_err(internal)
+}
+
+pub(super) fn balancer_subnets(config: &Config) -> Vec<Uuid> {
+    config.managed_subnets.iter()
+        .filter_map(|(id, settings)| (settings.overlay_interface.is_some() && config.edge_dhcp_subnets.contains(id)).then_some(*id))
+        .collect()
 }
 
 pub(super) async fn list_load_balancers(
     State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
 ) -> Result<Json<Vec<edge::LoadBalancerView>>, ApiError> {
     let config = app.config;
-    task::spawn_blocking(move || edge::list_load_balancers(private_balancer_suffix(&config)))
+    task::spawn_blocking(move || edge::list_load_balancers(&project, &balancer_subnets(&config), private_balancer_suffix(&config)))
         .await
         .map_err(internal)?
         .map(Json)
@@ -85,19 +103,21 @@ pub(super) async fn list_load_balancers(
 
 pub(super) async fn save_load_balancer(
     State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Path(name): Path<String>,
     Json(input): Json<LoadBalancerRequest>,
 ) -> Result<StatusCode, ApiError> {
-    write_load_balancer(&app, &name, input, false).await?;
+    write_load_balancer(&app, project, &name, input, false).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn create_load_balancer(
     State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Json(input): Json<LoadBalancerRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let (name, _) = crate::dns::new_labels();
-    let hostname = write_load_balancer(&app, &name, input, true).await?;
+    let hostname = write_load_balancer(&app, project, &name, input, true).await?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "hostname": hostname })),
@@ -106,6 +126,7 @@ pub(super) async fn create_load_balancer(
 
 async fn write_load_balancer(
     app: &App,
+    project: String,
     name: &str,
     input: LoadBalancerRequest,
     create: bool,
@@ -126,8 +147,11 @@ async fn write_load_balancer(
             "Choose 1 to 16 different VMs and enter a valid port for each.",
         ));
     }
+    let subnets = balancer_subnets(&app.config);
     task::spawn_blocking(move || {
         edge::save_load_balancer(
+            &project,
+            &subnets,
             stored_hostname,
             input.targets,
             create,
@@ -150,10 +174,11 @@ async fn write_load_balancer(
 
 pub(super) async fn delete_load_balancer(
     State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let hostname = load_balancer_hostname(&app.config, &name)?;
-    task::spawn_blocking(move || edge::delete_load_balancer(&hostname))
+    task::spawn_blocking(move || edge::delete_load_balancer(&hostname, &project))
         .await
         .map_err(internal)?
         .map_err(internal)?;
@@ -231,14 +256,32 @@ pub(super) async fn edge_policy(
         .map_err(internal)?
         .map_err(internal)?;
     }
+    let managed = if supports_gateway && supports_managed_subnets && supports_managed_dhcp {
+        let subnets = balancer_subnets(&app.config);
+        let managed = task::spawn_blocking(move || crate::networking::managed_balancers::active(&subnets))
+            .await.map_err(internal)?.map_err(internal)?;
+        desired.resolve_managed_balancers(&mut policy, &managed, observed_at);
+        managed
+    } else {
+        Default::default()
+    };
     if supports_managed_egress && !policy.managed_dhcp.is_empty() {
         policy.egress_exclusions = app.config.reserved_networks.iter().cloned().collect();
     }
     let route_offer = if supports_route_evidence {
-        let targets: Vec<_> = desired
-            .public_targets()
-            .filter_map(|route| {
-                let address = *addresses.get(&route.vm)?;
+        let offered: std::collections::HashMap<_, _> = policy.load_balancers.iter()
+            .filter(|pool| pool.validity.is_some())
+            .map(|pool| (pool.hostname.as_str(), &pool.targets)).collect();
+        let targets: Vec<_> = desired.public_target_bindings()
+            .filter_map(|(route, project)| {
+                let address = if let Some(project) = project {
+                    let (owner, lease) = managed.get(&route.vm)?;
+                    let socket = std::net::SocketAddrV4::new(lease.address, route.port);
+                    let sockets = offered.get(route.listener.as_str())?;
+                    (owner == project && sockets.contains(&socket)).then_some(lease.address)?
+                } else {
+                    *addresses.get(&route.vm)?
+                };
                 Some(crate::route_evidence::ResolvedTarget { route, address })
             })
             .collect();

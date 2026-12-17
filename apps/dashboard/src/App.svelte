@@ -198,9 +198,10 @@
     const session = await api('/api/session');
     role = session.role;
     if (projectUser) {
-      page = page === 'instance-metrics' ? page : 'instances';
-      instances = await api('/api/instances');
+      page = consolePageFromUrl() ?? 'instances';
+      [instances, domainSettings] = await Promise.all([api('/api/instances'), api('/api/load-balancers/options')]);
       connected = true;
+      loadPage(page);
       return;
     }
     if (role === 'viewer') {
@@ -400,7 +401,7 @@
   function consolePageFromUrl() {
     const params = new URLSearchParams(window.location.search);
     const view = params.get('view');
-    if (projectUser && !['instances', 'instance-metrics'].includes(view)) return null;
+    if (projectUser && !['instances', 'instance-metrics', 'load-balancers', 'balancer-traffic'].includes(view)) return null;
     return consoleArea(view) === params.get('area') ? view : null;
   }
 

@@ -100,8 +100,16 @@ pub(super) async fn project_network_targets(
 
 pub(super) async fn load_balancer_targets(
     State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
 ) -> Result<Json<Vec<JobView>>, ApiError> {
-    job_views(app, edge::list_balancer_targets).await
+    let subnets = super::edge_routes::balancer_subnets(&app.config);
+    job_views(app, move || {
+        let mut targets = crate::networking::managed_balancers::candidates(&project, &subnets)?;
+        if project == jobs::DEFAULT_PROJECT {
+            targets.extend(edge::list_balancer_targets()?);
+        }
+        Ok(targets)
+    }).await
 }
 
 pub(super) async fn instance_metrics(

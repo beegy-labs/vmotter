@@ -553,6 +553,19 @@ pub(super) fn compile_bridge_policy(
                       AND in_rule.port = out_rule.port
                 )
                 ORDER BY source, destination, protocol, port LIMIT 4097
+            ), http_ports AS (
+                SELECT DISTINCT p.interface, (target->>'port')::integer AS port
+                FROM selected p JOIN vmotter.jobs j ON j.network_port_id=p.id
+                JOIN subnet s ON true
+                JOIN vmotter.vpcs v ON v.id=s.vpc_id AND v.project_id=j.project_id
+                CROSS JOIN vmotter.edge_policy e
+                CROSS JOIN LATERAL jsonb_array_elements(coalesce(e.policy->'load_balancers','[]'::jsonb)) AS pool
+                JOIN vmotter.load_balancer_identities identity ON identity.hostname=pool->>'hostname'
+                    AND identity.project_id=j.project_id AND identity.project_id=pool->>'project_id'
+                CROSS JOIN LATERAL jsonb_array_elements(pool->'targets') AS target
+                WHERE $7 AND e.id AND NOT p.remote AND NOT p.vks
+                    AND j.monitoring_slot IS NULL AND j.status='succeeded' AND j.deletion_state IS NULL
+                    AND p.vm_id::text=j.result->>'id' AND target->>'vm'=p.vm_id::text
             )
             SELECT (SELECT count(*) FROM selected), (SELECT count(*) FROM flows),
                 jsonb_build_object(
@@ -578,7 +591,12 @@ pub(super) fn compile_bridge_policy(
                     'flows', (SELECT COALESCE(jsonb_agg(flows ORDER BY source, destination, protocol, port), '[]')
                               FROM flows)
                 ) || CASE WHEN $6::text IS NOT NULL THEN jsonb_build_object('overlay_vni', subnet.vni)
-                          ELSE '{}'::jsonb END FROM subnet",
+                          ELSE '{}'::jsonb END
+                  || (SELECT CASE WHEN count(*)=0 THEN '{}'::jsonb ELSE jsonb_build_object('http_ports',
+                      jsonb_agg(jsonb_build_object('destination', interface, 'port', port,
+                          'until', floor(extract(epoch from statement_timestamp()))::bigint + 60)
+                          ORDER BY interface, port)) END FROM http_ports)
+                  FROM subnet",
             &[&input.subnet_id, &ports, &input.bridge, &input.gateway_mac,&worker,&overlay,&gateway,&node_port],
         ).map_err(internal)?.ok_or((StatusCode::NOT_FOUND, "Subnet not found."))?;
     if row.get::<_, i64>(0) != input.ports.len() as i64 {

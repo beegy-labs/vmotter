@@ -477,6 +477,15 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/instances/{id}/history", get(instance_history::history));
             let project_compute = Router::new()
                 .route("/instance-subnets", get(managed_network::available))
+                .route("/load-balancers", get(list_load_balancers).post(create_load_balancer))
+                .route("/load-balancers/targets", get(load_balancer_targets))
+                .route("/load-balancers/options", get(edge_routes::load_balancer_options))
+                .route("/load-balancers/traffic", get(load_balancer_traffic))
+                .route("/load-balancers/{id}/history", get(load_balancer_history::history))
+                .route(
+                    "/load-balancers/{name}",
+                    axum::routing::put(save_load_balancer).delete(delete_load_balancer),
+                )
                 .route("/jobs", post(create_job))
                 .route("/templates", get(list_enabled_templates))
                 .route("/instances/{id}", axum::routing::delete(delete_instance));
@@ -549,14 +558,6 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/worker-group/upgrade-plan", get(worker_upgrade_plan))
                 .route("/worker-group/rollout", get(get_worker_rollout).post(start_worker_rollout))
                 .route("/worker-group/rollout/{id}/resume", post(resume_worker_rollout))
-                .route("/load-balancers", get(list_load_balancers).post(create_load_balancer))
-                .route("/load-balancers/targets", get(load_balancer_targets))
-                .route("/load-balancers/traffic", get(load_balancer_traffic))
-                .route("/load-balancers/{id}/history", get(load_balancer_history::history))
-                .route(
-                    "/load-balancers/{name}",
-                    axum::routing::put(save_load_balancer).delete(delete_load_balancer),
-                )
                 .route("/account/ssh-keys", get(list_device_keys).post(register_device_key))
                 .route("/account/ssh-keys/{id}", axum::routing::delete(delete_device_key))
                 .route("/instances/{id}/ssh", get(instance_ssh))

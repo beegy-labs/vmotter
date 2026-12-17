@@ -95,6 +95,7 @@ pub(super) async fn flush(app: App) {
 pub(super) async fn history(
     State(app): State<App>,
     Path(id): Path<Uuid>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Query(query): Query<instance_history::HistoryQuery>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let unavailable = (
@@ -108,10 +109,14 @@ pub(super) async fn history(
         .filter(|config| config.load_balancers)
         .ok_or(unavailable)?;
     let hours = query.hours()?;
+    if !crate::identity::project_accounts::valid_slug(&project) {
+        return Err(unavailable);
+    }
+    let owner = project.clone();
     let owned = task::spawn_blocking(move || -> Result<bool> {
         Ok(crate::storage::connect()?.query_opt(
-            "SELECT 1 FROM vmotter.load_balancer_identities WHERE id=$1 AND project_id='default'",
-            &[&id],
+            "SELECT 1 FROM vmotter.load_balancer_identities WHERE id=$1 AND project_id=$2",
+            &[&id, &owner],
         )?.is_some())
     })
     .await
@@ -123,7 +128,7 @@ pub(super) async fn history(
     let query = format!(
         "SELECT hostname, window_start, requests, received_bytes, sent_bytes, errors_5xx
          FROM vmotter.load_balancer_samples FINAL
-         WHERE project_id = 'default' AND load_balancer_id = toUUID('{id}')
+         WHERE project_id = '{project}' AND load_balancer_id = toUUID('{id}')
          AND window_start >= toUnixTimestamp(now() - INTERVAL {hours} HOUR)
          ORDER BY window_start DESC, hostname LIMIT 3000
          SETTINGS output_format_json_quote_64bit_integers = 0 FORMAT JSONEachRow"

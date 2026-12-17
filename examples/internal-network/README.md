@@ -110,3 +110,13 @@ Worker before offering it in Console. The project account must choose a
 subnet in its own project to launch a VM. The project account cannot launch
 onto the shared guest network. Rotating its credentials revokes its sessions. `DELETE /api/settings/project-accounts/{project}`
 revokes access while retaining the project and its resources.
+
+Project accounts can also create HTTP load balancers for ordinary VMs on
+Edge-managed overlay subnets within one VPC. Configure a private or public
+load balancer domain, and run compatible Controller, Edge, and Worker versions.
+VMOtter assigns the hostname and enables each backend after confirming its
+DHCP lease and Worker NIC. Console offers separate VKS service entry points.
+The default project can also use its managed VPCs or the shared guest network.
+Choose one network per load balancer. For managed private endpoints, set the
+Edge private listener to an address the VPC can reach. The listener checks
+the client's source address against the VPC's subnets.

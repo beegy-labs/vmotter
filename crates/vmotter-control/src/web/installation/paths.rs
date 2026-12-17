@@ -141,8 +141,14 @@ fn read(app: &App, input: FlowQuery) -> anyhow::Result<Value> {
         }
         "ingress" => {
             let (generation, policy) = crate::edge::read_policy(&mut db)?;
-            let configured: Vec<_> = policy.public_targets().collect();
+            let configured: Vec<_> = policy.public_target_bindings().collect();
             let addresses = crate::route_evidence::active_addresses(app.config.dns.as_ref());
+            let managed = if configured.iter().any(|(_, project)| project.is_some()) {
+                let subnets = super::super::edge_routes::balancer_subnets(&app.config);
+                crate::networking::managed_balancers::active(&subnets).ok()
+            } else {
+                None
+            };
             let report = crate::route_evidence::latest(&mut db).ok().flatten();
             let edge_state = edge.and_then(|server| observation(server, "edge"));
             let current = edge_state.filter(|obs| obs.state(now, "edge") == "current");
@@ -168,18 +174,22 @@ fn read(app: &App, input: FlowQuery) -> anyhow::Result<Value> {
                     map.entry(row.get(0)).and_modify(|host| *host = None).or_insert_with(|| Some(row.get(1)));
                     map
                 });
-            for route in configured {
+            for (route, project) in configured {
                 let host = targets
                     .get(&route.vm.to_string())
                     .and_then(|name| name.as_deref());
                 let server = host
                     .and_then(|name| servers.iter().find(|server| server["worker_name"] == name));
-                let status = crate::route_evidence::state(
-                    &route,
-                    addresses.as_ref(),
-                    generation,
-                    report.as_ref(),
-                );
+                let status = if let Some(project) = project {
+                    managed.as_ref().map_or("unconfirmed", |managed| {
+                        let address = managed.get(&route.vm)
+                            .filter(|(owner, lease)| owner == project && lease.expires_at > now)
+                            .map(|(_, lease)| lease.address);
+                        crate::route_evidence::state_for_address(&route, address, generation, report.as_ref())
+                    })
+                } else {
+                    crate::route_evidence::state(&route, addresses.as_ref(), generation, report.as_ref())
+                };
                 // The public listener remains opaque to viewers.
                 use std::hash::{Hash, Hasher};
                 let mut hash = std::collections::hash_map::DefaultHasher::new();

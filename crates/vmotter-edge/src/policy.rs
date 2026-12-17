@@ -188,27 +188,20 @@ impl Policy {
                 .public
                 .then_some((config.listen, pool.hostname.as_str(), false));
             for (listen, hostname, private) in public.into_iter().chain(private) {
-                let access = if private && !listen.ip().is_loopback() {
-                    if let Some(subnet) = pool
-                        .targets
-                        .first()
-                        .and_then(|target| self.target_subnets.get(target))
-                        .and_then(|id| config.managed_subnets.get(id))
-                    {
-                        let mut rules = config
-                            .managed_subnets
-                            .values()
-                            .filter(|other| other.vpc == subnet.vpc)
-                            .map(|other| format!("allow {}/{}; ", other.network, other.prefix))
-                            .collect::<String>();
-                        rules.push_str("deny all; ");
-                        rules
-                    } else {
-                        format!(
-                            "allow {}/{}; deny all; ",
-                            config.guest_subnet, config.guest_prefix
-                        )
-                    }
+                let managed = pool.targets.first()
+                    .and_then(|target| self.target_subnets.get(target))
+                    .and_then(|id| config.managed_subnets.get(id));
+                let access = if !private {
+                    String::new()
+                } else if let Some(subnet) = managed {
+                    let mut rules = config.managed_subnets.values()
+                        .filter(|other| other.vpc == subnet.vpc)
+                        .map(|other| format!("allow {}/{}; ", other.network, other.prefix))
+                        .collect::<String>();
+                    rules.push_str("deny all; ");
+                    rules
+                } else if !listen.ip().is_loopback() {
+                    format!("allow {}/{}; deny all; ", config.guest_subnet, config.guest_prefix)
                 } else {
                     String::new()
                 };

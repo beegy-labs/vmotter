@@ -212,8 +212,8 @@ BEGIN
     SELECT project_id, 'load_balancer', id, 'removed' FROM removed;
 
     WITH added AS (
-        INSERT INTO vmotter.load_balancer_identities (hostname)
-        SELECT pool->>'hostname'
+        INSERT INTO vmotter.load_balancer_identities (hostname, project_id)
+        SELECT pool->>'hostname', COALESCE(pool->>'project_id', 'default')
         FROM jsonb_array_elements(COALESCE(NEW.policy->'load_balancers', '[]'::jsonb)) AS pool
         ON CONFLICT (hostname) DO NOTHING
         RETURNING id, project_id

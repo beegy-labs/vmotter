@@ -24,6 +24,8 @@ struct BridgePolicy {
     #[serde(default)]
     gateway_ports: Vec<GatewayPort>,
     #[serde(default)]
+    http_ports: Vec<GatewayPort>,
+    #[serde(default)]
     dhcp: Option<Dhcp>,
 }
 
@@ -106,8 +108,8 @@ impl BridgePolicy {
                     self.overlay.is_some() && (1..=16_777_215).contains(&vni)
                 })
                 && (!self.gateway_via_overlay || (self.overlay.is_some() && self.dhcp.is_some()))
-                && self.gateway_ports.len() <= 256
-                && (self.gateway_ports.is_empty() || self.gateway_via_overlay),
+                && self.gateway_ports.len() + self.http_ports.len() <= 256
+                && ((self.gateway_ports.is_empty() && self.http_ports.is_empty()) || self.gateway_via_overlay),
             "invalid bridge overlay policy"
         );
         let service_port = self.service_port();
@@ -302,21 +304,21 @@ impl BridgePolicy {
     }
 
     fn gateway_rules(&self, rules: &mut String) -> Result<()> {
-        if self.gateway_ports.is_empty() {
+        if self.gateway_ports.is_empty() && self.http_ports.is_empty() {
             return Ok(());
         }
         let gateway = self.dhcp.as_ref().context("gateway identity is missing")?;
         let service = self.service_port();
-        for entry in &self.gateway_ports {
-            ensure!(
-                (30000..=32767).contains(&entry.port),
-                "use the allocated Kubernetes NodePort"
-            );
+        for (entry, vks) in self.gateway_ports.iter().map(|entry| (entry, true))
+            .chain(self.http_ports.iter().map(|entry| (entry, false)))
+        {
+            ensure!(entry.port != 0 && (!vks || (30000..=32767).contains(&entry.port)),
+                "invalid Edge backend port");
             let destination = self
                 .ports
                 .iter()
-                .find(|port| port.interface == entry.destination && !port.remote)
-                .context("the NodePort must belong to a local reserved NIC")?;
+                .find(|port| port.interface == entry.destination && !port.remote && port.vks == vks)
+                .context("the Edge backend must belong to a local reserved NIC of the expected kind")?;
             writeln!(
                 rules,
                 "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" iifname \"{service}\" oifname \"{tap}\" ether saddr {edge_mac} ether daddr {mac} ip saddr {edge} ip daddr {ip} tcp dport {port} ct direction original ct state new oifname . tcp dport @gateway_lease accept",
@@ -350,22 +352,24 @@ impl BridgePolicy {
                 ip = destination.address,
                 port = entry.port,
             )?;
-            writeln!(
-                rules,
-                "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" oifname \"{tap}\" tcp dport {port} drop",
+            if vks {
+                writeln!(
+                    rules,
+                    "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" oifname \"{tap}\" tcp dport {port} drop",
                 bridge = self.bridge,
                 tap = destination.interface,
-                port = entry.port,
-            )?;
+                    port = entry.port,
+                )?;
+            }
         }
         Ok(())
     }
 
     fn gateway_set(&self, rules: &mut String) -> Result<()> {
-        if self.gateway_ports.is_empty() { return Ok(()); }
+        if self.gateway_ports.is_empty() && self.http_ports.is_empty() { return Ok(()); }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
         let mut elements = std::collections::BTreeMap::new();
-        for entry in &self.gateway_ports {
+        for entry in self.gateway_ports.iter().chain(&self.http_ports) {
             ensure!(safe_interface(&entry.destination), "invalid gateway interface");
             if let Some(seconds) = entry.until.checked_sub(now).filter(|seconds| (1..=65).contains(seconds)) {
                 elements.insert((&entry.destination, entry.port), seconds);

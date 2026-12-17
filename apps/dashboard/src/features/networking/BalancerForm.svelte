@@ -1,6 +1,6 @@
 <script>
   let { t, busy, domainSettings, closeBalancerForm, saveBalancer, addBalancerTarget, balancerGuests, maxBalancerTargets, balancer = $bindable() } = $props();
-  let eligibleGuests = $derived(balancerGuests.filter(job => !balancer.public || !job.internal_only));
+  let eligibleGuests = $derived(balancerGuests.filter(job => !balancer.public || !job.internal_only || job.network_port_id));
 </script>
 
 <header class="page-title">
@@ -31,6 +31,9 @@
         </label>
       {/if}
       {#if !eligibleGuests.length}<p class="muted">{t('No eligible VM instances are available.')}</p>{/if}
+      {#if eligibleGuests.some(job => job.network_port_id)}
+        <p class="muted">{t('Select VMs from one VPC or from the shared guest network.')}</p>
+      {/if}
       <div class="balancer-targets">
         {#each balancer.targets as target (target.key)}
           <div class="balancer-target">

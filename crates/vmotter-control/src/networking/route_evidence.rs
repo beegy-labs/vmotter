@@ -117,13 +117,22 @@ pub(crate) fn state(
     let Some(addresses) = addresses else {
         return "unconfirmed";
     };
-    let Some(address) = addresses.get(&target.vm) else {
+    state_for_address(target, addresses.get(&target.vm).copied(), generation, report)
+}
+
+pub(crate) fn state_for_address(
+    target: &Target,
+    address: Option<Ipv4Addr>,
+    generation: i64,
+    report: Option<&Confirmation>,
+) -> &'static str {
+    let Some(address) = address else {
         return "waiting_for_address";
     };
     let Some(report) = report else {
         return "unconfirmed";
     };
-    if report.generation != generation || report.targets.get(target) != Some(address) {
+    if report.generation != generation || report.targets.get(target) != Some(&address) {
         return "waiting_for_application";
     }
     if report.applied { "applied" } else { "failed" }

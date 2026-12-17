@@ -48,8 +48,8 @@ test('scoped admin routes restore the filters encoded by navigation', async () =
   assert.equal(managementPage('vks'), null);
 });
 
-test('project account navigation includes only project inventory and metrics', () => {
+test('project account navigation exposes VM and load balancer pages', () => {
   const menu = workspaceMenus('console', false, true);
-  assert.deepEqual(menu.manage.map(group => group[1]), ['instances']);
-  assert.deepEqual(menu.monitor.map(group => group[1]), ['instance-metrics']);
+  assert.deepEqual(menu.manage.map(group => group[1]), ['instances', 'load-balancers']);
+  assert.deepEqual(menu.monitor.map(group => group[1]), ['instance-metrics', 'balancer-traffic']);
 });
