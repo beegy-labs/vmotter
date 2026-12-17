@@ -1,4 +1,7 @@
 {
+  "No eligible VM instances are available.": "没有可连接的普通虚拟机实例。",
+  "Replace {count} unavailable targets when saving.": "保存时替换 {count} 个不可用目标。",
+  "{count} targets need replacement.": "需要替换 {count} 个目标。",
   "Physical memory": "物理内存",
   "Master load": "主节点负载",
   "Live samples from this view, up to 10 minutes. Rates require two samples.": "显示打开页面后最多10分钟的趋势。传输速率需要两个样本。",

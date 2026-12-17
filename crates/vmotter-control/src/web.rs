@@ -19,7 +19,8 @@ use capacity::{
 };
 mod instances;
 use instances::{
-    instance_metrics, instance_uuid, list_instances, list_jobs, network_targets, sample_instance,
+    instance_metrics, instance_uuid, list_instances, list_jobs, load_balancer_targets,
+    network_targets, sample_instance,
 };
 mod vks;
 use vks::{
@@ -521,6 +522,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/worker-group/rollout", get(get_worker_rollout).post(start_worker_rollout))
                 .route("/worker-group/rollout/{id}/resume", post(resume_worker_rollout))
                 .route("/load-balancers", get(list_load_balancers).post(create_load_balancer))
+                .route("/load-balancers/targets", get(load_balancer_targets))
                 .route("/load-balancers/traffic", get(load_balancer_traffic))
                 .route("/load-balancers/{id}/history", get(load_balancer_history::history))
                 .route(

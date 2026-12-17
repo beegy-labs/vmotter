@@ -1,4 +1,7 @@
 {
+  "No eligible VM instances are available.": "연결할 수 있는 일반 인스턴스가 없습니다.",
+  "Replace {count} unavailable targets when saving.": "저장하면 연결할 수 없는 대상 {count}개를 교체합니다.",
+  "{count} targets need replacement.": "교체가 필요한 대상 {count}개",
   "Physical memory": "물리 메모리",
   "Master load": "마스터 부하",
   "Live samples from this view, up to 10 minutes. Rates require two samples.": "화면을 연 뒤 최대 10분간의 추이를 표시합니다. 초당 전송량은 두 번째 표본부터 계산합니다.",

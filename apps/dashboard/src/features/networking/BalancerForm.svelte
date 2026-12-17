@@ -1,5 +1,6 @@
 <script>
   let { t, busy, domainSettings, closeBalancerForm, saveBalancer, addBalancerTarget, balancerGuests, maxBalancerTargets, balancer = $bindable() } = $props();
+  let eligibleGuests = $derived(balancerGuests.filter(job => !balancer.public || !job.internal_only));
 </script>
 
 <header class="page-title">
@@ -23,13 +24,20 @@
         {/if}
         {#if balancer.editing && balancer.public}<p>{t('Public HTTPS')} <strong>{balancer.hostname}</strong></p>{/if}
       {/if}
+      {#if balancer.unavailableTargets}
+        <label class="checkbox-label">
+          <input type="checkbox" bind:checked={balancer.replaceUnavailable} disabled={busy} required />
+          {t('Replace {count} unavailable targets when saving.', { count: balancer.unavailableTargets })}
+        </label>
+      {/if}
+      {#if !eligibleGuests.length}<p class="muted">{t('No eligible VM instances are available.')}</p>{/if}
       <div class="balancer-targets">
         {#each balancer.targets as target (target.key)}
           <div class="balancer-target">
             <label>{t('Target VM')}
               <select bind:value={target.vm} required disabled={busy}>
                 <option value="" disabled>{t('Select a VM')}</option>
-                {#each balancerGuests as job (job.id)}
+                {#each eligibleGuests as job (job.id)}
                   <option value={job.result.id} disabled={balancer.targets.some((other) => other.key !== target.key && other.vm === job.result.id)}>
                     {job.name} · {job.host}
                   </option>
@@ -44,9 +52,9 @@
         {/each}
       </div>
       <div class="inline-form">
-        <button class="secondary" type="button" onclick={addBalancerTarget} disabled={busy || balancer.targets.length >= Math.min(maxBalancerTargets, balancerGuests.length)}>{t('Add target')}</button>
+        <button class="secondary" type="button" onclick={addBalancerTarget} disabled={busy || balancer.targets.length >= Math.min(maxBalancerTargets, eligibleGuests.length)}>{t('Add target')}</button>
         <button class="secondary" type="button" onclick={closeBalancerForm} disabled={busy}>{t('Cancel')}</button>
-        <button class="primary" type="submit" disabled={busy || !balancerGuests.length}>{t(balancer.editing ? 'Save' : 'Create load balancer')}</button>
+        <button class="primary" type="submit" disabled={busy || !eligibleGuests.length || balancer.targets.some(target => !eligibleGuests.some(job => job.result.id === target.vm)) || (balancer.unavailableTargets && !balancer.replaceUnavailable)}>{t(balancer.editing ? 'Save' : 'Create load balancer')}</button>
       </div>
     </form>
   </section>

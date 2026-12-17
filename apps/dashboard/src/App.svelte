@@ -68,6 +68,7 @@
   let jobs = $state([]);
   let instances = $state([]);
   let networkTargets = $state([]);
+  let balancerGuests = $state([]);
   let instanceSearch = $state('');
   let instanceStatus = $state('');
   let networkInstanceId = $state(null);
@@ -150,7 +151,6 @@
         .some((value) => value?.toLowerCase().includes(query));
   }));
   let eligibleGuests = $derived(networkTargets.filter((job) => !job.deletion_state && job.private_ip && job.result?.id));
-  let balancerGuests = $derived(networkTargets.filter((job) => !job.deletion_state && job.result?.private_mac));
 
   function showDetails(job) {
     networkInstanceId = job.id;
@@ -168,6 +168,7 @@
       jobs = [];
       instances = [];
       networkTargets = [];
+      balancerGuests = [];
     });
   }
 
@@ -231,6 +232,7 @@
       jobs = [];
       instances = [];
       networkTargets = [];
+      balancerGuests = [];
       workers = [];
       currentPassword = '';
       newPassword = '';
@@ -280,8 +282,10 @@
     if (!connected || refreshInFlight || busy) return;
     const view = page;
     const isInstances = ['instances', 'instance-detail', 'instance-metrics'].includes(view);
-    const isNetwork = ['access', 'load-balancers', 'balancer-form', 'ssh-keys'].includes(view);
+    const isBalancer = ['load-balancers', 'balancer-form', 'balancer-traffic'].includes(view);
+    const isNetwork = ['access', 'ssh-keys'].includes(view);
     const path = isInstances ? '/api/instances?include_launches=true'
+      : isBalancer ? '/api/load-balancers/targets'
       : isNetwork ? '/api/network-targets'
       : view === 'jobs' ? '/api/jobs' : null;
     if (!path) return;
@@ -295,6 +299,7 @@
       const rows = await api(path, { signal: AbortSignal.timeout(15000), cache: 'no-store' });
       if (!connected) return;
       if (isInstances) instances = rows;
+      else if (isBalancer) balancerGuests = rows;
       else if (isNetwork) networkTargets = rows;
       else jobs = rows;
     } catch (failure) {

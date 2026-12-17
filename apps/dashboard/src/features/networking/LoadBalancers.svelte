@@ -27,9 +27,12 @@
               <td>
                 {#each pool.targets as target (target.vm)}
                   {@const guest = balancerGuests.find((job) => job.result.id === target.vm)}
-                  <strong>{guest?.name ?? target.vm}</strong>
-                  <small>{guest?.private_ip ?? t('Waiting for DHCP')} · TCP {target.port}</small>
+                  {#if guest}
+                    <strong>{guest.name}</strong>
+                    <small>{guest.private_ip ?? t('Waiting for DHCP')} · TCP {target.port}</small>
+                  {/if}
                 {:else}<small>{t('No targets')}</small>{/each}
+                {#if pool.unavailable_targets}<small>{t('{count} targets need replacement.', { count: pool.unavailable_targets })}</small>{/if}
               </td>
               <td>
                 {#each [[pool.public ?? true, pool.hostname, 'Public HTTPS'], [Boolean(privateHost), privateHost, 'Private HTTP']] as [enabled, endpoint, label] (label)}

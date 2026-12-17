@@ -45,6 +45,44 @@ pub(crate) struct BalancerTarget {
     port: u16,
 }
 
+// Console currently grants access to the default project only.
+const CONSOLE_PROJECT: &str = "default";
+const BALANCER_TARGET: &str = "project_id = $1 AND worker_group_id IS NULL
+    AND worker_release_id IS NULL AND monitoring_slot IS NULL AND status = 'succeeded'
+    AND deletion_state IS NULL AND result->>'id' IS NOT NULL AND result->>'private_mac' <> ''";
+
+pub(crate) fn list_balancer_targets() -> Result<Vec<crate::jobs::Job>> {
+    Ok(crate::storage::connect()?
+        .query(
+            &format!("SELECT * FROM vmotter.jobs WHERE {BALANCER_TARGET} ORDER BY created_at DESC, id DESC"),
+            &[&CONSOLE_PROJECT],
+        )?
+        .into_iter()
+        .map(crate::jobs::Job::from)
+        .collect())
+}
+
+fn usable_targets(
+    db: &mut impl postgres::GenericClient,
+    project: &str,
+    targets: &[BalancerTarget],
+    public: bool,
+) -> Result<BTreeSet<String>> {
+    let ids: Vec<_> = targets.iter().map(|target| target.vm.to_string()).collect();
+    Ok(db
+        .query(
+            &format!(
+                "SELECT result->>'id' FROM vmotter.jobs WHERE {BALANCER_TARGET}
+                  AND result->>'id' = ANY($2) AND (NOT $3 OR NOT internal_only)
+                  GROUP BY result->>'id' HAVING count(*) = 1"
+            ),
+            &[&project, &ids, &public],
+        )?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
 pub(crate) fn valid_balancer_targets(targets: &[BalancerTarget]) -> bool {
     let mut guests = BTreeSet::new();
     targets.len() <= MAX_BALANCER_TARGETS
@@ -235,12 +273,14 @@ pub(crate) struct LoadBalancerView {
     id: Uuid,
     private_hostname: Option<String>,
     project_id: String,
+    unavailable_targets: usize,
     #[serde(flatten)]
     configuration: LoadBalancer,
 }
 
 pub(crate) fn list_load_balancers(private_suffix: Option<&str>) -> Result<Vec<LoadBalancerView>> {
-    let rows = crate::storage::connect()?.query(
+    let mut db = crate::storage::connect()?;
+    let rows = db.query(
         "SELECT identity.id, identity.project_id, pool.configuration
          FROM vmotter.edge_policy AS edge
          CROSS JOIN LATERAL jsonb_array_elements(
@@ -248,18 +288,30 @@ pub(crate) fn list_load_balancers(private_suffix: Option<&str>) -> Result<Vec<Lo
          ) AS pool(configuration)
          JOIN vmotter.load_balancer_identities AS identity
              ON identity.hostname = pool.configuration->>'hostname'
-         WHERE edge.id
+         WHERE edge.id AND identity.project_id = $1
          ORDER BY identity.hostname",
-        &[],
+        &[&CONSOLE_PROJECT],
     )?;
     rows.into_iter()
         .map(|row| {
-            let configuration: LoadBalancer = serde_json::from_value(row.get(2))?;
+            let mut configuration: LoadBalancer = serde_json::from_value(row.get(2))?;
+            let project_id: String = row.get(1);
+            let eligible = usable_targets(
+                &mut db,
+                &project_id,
+                &configuration.targets,
+                configuration.public,
+            )?;
+            let total = configuration.targets.len();
+            configuration
+                .targets
+                .retain(|target| eligible.contains(&target.vm.to_string()));
             Ok(LoadBalancerView {
                 id: row.get(0),
                 private_hostname: private_suffix
                     .map(|suffix| private_load_balancer_name(&configuration.hostname, suffix)),
-                project_id: row.get(1),
+                project_id,
+                unavailable_targets: total - configuration.targets.len(),
                 configuration,
             })
         })
@@ -300,22 +352,49 @@ pub(crate) fn save(mut desired: Desired) -> Result<()> {
         );
     }
     check_route_budget(&mut tx, &desired, None, 0)?;
+    let existing_http: BTreeSet<_> = current
+        .http
+        .iter()
+        .filter(|rule| !rule.managed)
+        .map(|rule| (rule.hostname.as_str(), rule.vm, rule.port))
+        .collect();
+    let existing_tcp: BTreeSet<_> = current
+        .tcp
+        .iter()
+        .map(|rule| (rule.public, rule.vm, rule.port))
+        .collect();
+    let new_targets: Vec<_> = desired
+        .http
+        .iter()
+        .filter(|rule| {
+            !rule.managed && !existing_http.contains(&(rule.hostname.as_str(), rule.vm, rule.port))
+        })
+        .map(|rule| BalancerTarget {
+            vm: rule.vm,
+            port: rule.port,
+        })
+        .chain(
+            desired
+                .tcp
+                .iter()
+                .filter(|rule| !existing_tcp.contains(&(rule.public, rule.vm, rule.port)))
+                .map(|rule| BalancerTarget {
+                    vm: rule.vm,
+                    port: rule.port,
+                }),
+        )
+        .collect();
+    let allowed = usable_targets(&mut tx, CONSOLE_PROJECT, &new_targets, true)?;
+    for target in &new_targets {
+        ensure!(
+            allowed.contains(&target.vm.to_string()),
+            "an access rule points to a VM that is unavailable or being deleted"
+        );
+    }
     desired
         .http
         .extend(current.http.into_iter().filter(|route| route.managed));
     desired.validate()?;
-    let local: BTreeSet<_> = desired
-        .http
-        .iter()
-        .map(|route| route.vm)
-        .chain(desired.tcp.iter().map(|route| route.vm))
-        .collect();
-    for vm in local {
-        ensure!(tx.query_opt(
-            "SELECT id FROM vmotter.jobs WHERE monitoring_slot IS NULL AND NOT internal_only AND result->>'id' = $1 AND status = 'succeeded' AND deletion_state IS NULL",
-            &[&vm.to_string()],
-        )?.is_some(), "an access rule points to a VM that is unavailable or being deleted");
-    }
     store_policy(&mut tx, desired)?;
     tx.commit()?;
     Ok(())
@@ -327,18 +406,33 @@ pub(crate) fn save_load_balancer(
     create_only: bool,
     public: bool,
     private_enabled: bool,
+    replace_unavailable_targets: bool,
 ) -> Result<()> {
     let mut client = crate::storage::connect()?;
     let mut tx = client.transaction()?;
     let mut desired = locked_policy(&mut tx)?;
-    let exists = desired
+    let previous = desired
         .load_balancers
         .iter()
-        .any(|pool| pool.hostname == hostname);
+        .find(|pool| pool.hostname == hostname);
     if create_only {
-        ensure!(!exists, "a load balancer already uses this hostname");
+        ensure!(
+            previous.is_none(),
+            "a load balancer already uses this hostname"
+        );
     } else {
-        ensure!(exists, "the load balancer no longer exists");
+        let previous = previous.context("the load balancer no longer exists")?;
+        ensure!(tx.query_opt(
+            "SELECT id FROM vmotter.load_balancer_identities WHERE hostname=$1 AND project_id=$2",
+            &[&hostname, &CONSOLE_PROJECT],
+        )?.is_some(), "the load balancer no longer exists");
+        ensure!(
+            replace_unavailable_targets
+                || usable_targets(&mut tx, CONSOLE_PROJECT, &previous.targets, previous.public)?
+                    .len()
+                    == previous.targets.len(),
+            "replacing unavailable targets requires explicit confirmation"
+        );
     }
     ensure!(tx.query_opt(
         "SELECT id FROM vmotter.jobs WHERE public_hostname = $1 AND deletion_state IS DISTINCT FROM 'deleted'",
@@ -351,17 +445,10 @@ pub(crate) fn save_load_balancer(
             &[&label],
         )?.is_none(), "the private hostname is reserved by an instance");
     }
-    for target in &targets {
-        ensure!(
-            tx.query_opt(
-                "SELECT id FROM vmotter.jobs WHERE monitoring_slot IS NULL AND result->>'id' = $1 AND status = 'succeeded'
-             AND deletion_state IS NULL AND result ? 'private_mac' AND (NOT $2 OR NOT internal_only)",
-                &[&target.vm.to_string(), &public],
-            )?
-            .is_some(),
-            "a load balancer target has no available private NIC"
-        );
-    }
+    ensure!(
+        usable_targets(&mut tx, CONSOLE_PROJECT, &targets, public)?.len() == targets.len(),
+        "a load balancer target is not an eligible instance"
+    );
     desired
         .load_balancers
         .retain(|pool| pool.hostname != hostname);
@@ -384,6 +471,15 @@ pub(crate) fn delete_load_balancer(hostname: &str) -> Result<()> {
     let mut client = crate::storage::connect()?;
     let mut tx = client.transaction()?;
     let mut desired = locked_policy(&mut tx)?;
+    if tx
+        .query_opt(
+            "SELECT id FROM vmotter.load_balancer_identities WHERE hostname=$1 AND project_id=$2",
+            &[&hostname, &CONSOLE_PROJECT],
+        )?
+        .is_none()
+    {
+        return Ok(());
+    }
     let before = desired.load_balancers.len();
     desired
         .load_balancers
@@ -681,7 +777,6 @@ pub(crate) fn report(status: Status, archive: bool, private_suffix: Option<&str>
     Ok(updated == 1)
 }
 
-
 pub(crate) fn observed_edge_bytes(db: &mut postgres::Client) -> Result<Option<Value>> {
     Ok(db.query_opt(
         "SELECT status->'edge_bytes' || jsonb_build_object('reported_at',extract(epoch from reported_at)::bigint)
@@ -689,4 +784,80 @@ pub(crate) fn observed_edge_bytes(db: &mut postgres::Client) -> Result<Option<Va
          AND reported_at >= now() - interval '90 seconds'
          AND (status->>'generation')::bigint=generation", &[],
     )?.and_then(|row| row.get(0)))
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn load_balancer_targets_deny_managed_workers_and_preserve_legacy_routes() -> Result<()> {
+        crate::storage::initialize()?;
+        let mut db = crate::storage::connect()?;
+        db.execute(
+            "INSERT INTO vmotter.worker_releases (id,spec) VALUES ('fixture','{}')",
+            &[],
+        )?;
+        db.execute(
+            "INSERT INTO vmotter.worker_group (id,release_id,desired_count)
+                    VALUES ('default','fixture',2)",
+            &[],
+        )?;
+        let vm = Uuid::new_v4();
+        let release_worker = Uuid::new_v4();
+        let group_worker = Uuid::new_v4();
+        let monitor = Uuid::new_v4();
+        let deleting = Uuid::new_v4();
+        for (uuid, release, group, slot, deletion) in [
+            (vm, None, None, None, None),
+            (release_worker, Some("fixture"), None, None, None),
+            (group_worker, None, Some("default"), None, None),
+            (monitor, None, None, Some(1_i32), None),
+            (deleting, None, None, None, Some("queued")),
+        ] {
+            let result = json!({"id":uuid,"private_mac":"52:54:00:00:00:20"});
+            db.execute(
+                "INSERT INTO vmotter.jobs
+                 (id,request_id,host,name,image,status,result,worker_release_id,worker_group_id,monitoring_slot,deletion_state,private_dns_label,public_dns_label)
+                 VALUES (gen_random_uuid(),gen_random_uuid(),'host','vm','image','succeeded',$1,$2,$3,$4,$5,gen_random_uuid()::text,gen_random_uuid()::text)",
+                &[&result,&release,&group,&slot,&deletion],
+            )?;
+        }
+        let candidates = list_balancer_targets()?;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].result.as_ref().unwrap()["id"], vm.to_string());
+        let hostname = "lb-example.example.com";
+        let targets = |vm| vec![BalancerTarget { vm, port: 80 }];
+        for blocked in [release_worker, group_worker, monitor, deleting] {
+            assert!(
+                save_load_balancer(hostname.into(), targets(blocked), true, true, false, false)
+                    .is_err()
+            );
+        }
+        let legacy = json!({"http":[],"tcp":[],"load_balancers":[
+            {"hostname":hostname,"public":true,"targets":[{"vm":group_worker,"port":80}]}
+        ]});
+        db.execute(
+            "UPDATE vmotter.edge_policy SET policy=$1 WHERE id",
+            &[&legacy],
+        )?;
+        let view = serde_json::to_value(list_load_balancers(None)?)?;
+        assert_eq!(view[0]["unavailable_targets"], 1);
+        assert_eq!(view[0]["targets"], json!([]));
+        assert!(!view.to_string().contains(&group_worker.to_string()));
+        assert!(
+            save_load_balancer(hostname.into(), targets(vm), false, true, false, false).is_err()
+        );
+        assert_eq!(state()?["policy"], legacy);
+        save_load_balancer(hostname.into(), targets(vm), false, true, false, true)?;
+        assert_eq!(
+            state()?["policy"]["load_balancers"][0]["targets"][0]["vm"],
+            vm.to_string()
+        );
+        let invalid = json!({"http":[{"hostname":"direct.example.com","vm":group_worker,"port":80}],"tcp":[]});
+        assert!(save(serde_json::from_value(invalid)?).is_err());
+        Ok(())
+    }
 }

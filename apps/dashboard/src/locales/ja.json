@@ -1,4 +1,7 @@
 {
+  "No eligible VM instances are available.": "接続できる VM インスタンスがありません。",
+  "Replace {count} unavailable targets when saving.": "保存すると接続できない対象 {count} 件を置き換えます。",
+  "{count} targets need replacement.": "{count} 件の対象を置き換える必要があります。",
   "Physical memory": "物理メモリ",
   "Master load": "マスター負荷",
   "Live samples from this view, up to 10 minutes. Rates require two samples.": "表示中の最大10分間の推移です。転送速度は2回目の計測から表示します。",

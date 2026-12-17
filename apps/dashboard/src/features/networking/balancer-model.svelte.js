@@ -59,6 +59,8 @@ export function createBalancerModel(api, navigate, refresh, workspace) {
       name: balancerName(pool.hostname), editing: true,
       hostname: pool.hostname, privateHostname: balancerPrivateHostname(pool),
       public: pool.public ?? true,
+      unavailableTargets: pool.unavailable_targets ?? 0,
+      replaceUnavailable: false,
       targets: pool.targets.map((target) => ({ ...target, key: crypto.randomUUID() }))
     } : { name: '', editing: false, public: Boolean(workspace.domainSettings.cloudflare_zone), targets: [] };
     if (!balancer.targets.length) addBalancerTarget();
@@ -87,7 +89,10 @@ export function createBalancerModel(api, navigate, refresh, workspace) {
       const result = await api(editing ? `/api/load-balancers/${encodeURIComponent(balancer.name)}` : '/api/load-balancers', {
         method: editing ? 'PUT' : 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targets, public: balancer.public })
+        body: JSON.stringify({
+          targets, public: balancer.public,
+          ...(balancer.replaceUnavailable ? { replace_unavailable_targets: true } : {})
+        })
       });
       closeBalancerForm();
       if (result?.hostname) selectedPool = result.hostname;

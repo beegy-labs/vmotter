@@ -49,6 +49,12 @@ pub(super) async fn network_targets(
     job_views(app, jobs::list_instances).await
 }
 
+pub(super) async fn load_balancer_targets(
+    State(app): State<App>,
+) -> Result<Json<Vec<JobView>>, ApiError> {
+    job_views(app, edge::list_balancer_targets).await
+}
+
 pub(super) async fn instance_metrics(
     State(app): State<App>,
     Path(id): Path<Uuid>,

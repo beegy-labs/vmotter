@@ -41,6 +41,8 @@ pub(super) async fn save_edge_policy(
 #[serde(deny_unknown_fields)]
 pub(super) struct LoadBalancerRequest {
     targets: Vec<edge::BalancerTarget>,
+    #[serde(default)]
+    replace_unavailable_targets: bool,
     #[serde(default = "edge::enabled")]
     public: bool,
 }
@@ -131,6 +133,7 @@ async fn write_load_balancer(
             create,
             input.public,
             private_enabled,
+            input.replace_unavailable_targets,
         )
     })
     .await
