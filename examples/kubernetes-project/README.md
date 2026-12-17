@@ -4,6 +4,10 @@ This example prepares the default personal project. The controller downloads a s
 
 Install [access.yaml](access.yaml) through the cluster's configuration workflow. Use server-side apply for an isolated test cluster because the namespace controller also creates the default ServiceAccount. A managed worker must already carry the label `vmotter.io/worker-group=default`.
 
+For a new Kubernetes v1.38.0 cluster, provision an explicit v1.38.0 worker release and select its template before creating workers. The VMOtter pilot verified Cilium 1.19.4, OpenYurt 1.7.0 and Gateway API 1.4.1 together on amd64 KVM. This is a tested deployment combination. Check upstream support and repeat the integration checks for other combinations.
+
+Keep the API server's advertised address and certificate name aligned with the API entry point. For Cilium VXLAN, configure each kubelet's node IP to an address that the other nodes can reach. A control plane can advertise the API on a local address while using a reachable private address as its node IP. From a worker pod, check cluster DNS and connect to a Service on the Service port before opening public routes.
+
 Give the controller a separate client kubeconfig for the Kubernetes user `vmotter-project-token-issuer`. Issue that credential through the cluster's certificate workflow. The example RoleBinding grants only TokenRequest on the named deployer account in this namespace. Keep the issuer credential on the controller and rotate it through the site's existing credential workflow.
 
 Add these fields to the controller configuration. Keep the existing worker_cluster settings and choose a server name present in the API server certificate.

@@ -156,6 +156,11 @@ A kubeconfig alone does not provide this report. See the [cluster configuration]
 and [report validation](../crates/vmotter-control/src/web/admin_fleet.rs).
 [Project access](../examples/kubernetes-project/README.md) is configured separately.
 
+Set the optional `worker_template_release` to a key in `worker_releases` to select
+the image for the initial worker template. Existing templates and worker group
+release selections are preserved. Select the intended release when creating a
+worker group.
+
 ## Troubleshooting and upgrades
 
 | Symptom | Check |

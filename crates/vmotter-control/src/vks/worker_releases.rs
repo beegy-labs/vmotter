@@ -18,6 +18,19 @@ pub(crate) struct Release {
 }
 pub(crate) type Catalog = BTreeMap<String, Release>;
 
+pub(crate) fn template_release<'a>(
+    catalog: &'a Catalog,
+    configured: Option<&str>,
+) -> Result<Option<&'a Release>> {
+    match configured {
+        Some(id) => catalog
+            .get(id)
+            .map(Some)
+            .with_context(|| format!("worker template release {id} is not in worker_releases")),
+        None => Ok(catalog.values().next()),
+    }
+}
+
 impl Release {
     pub(crate) fn supports_server(&self, server: &str) -> bool {
         let upstream = server
@@ -149,6 +162,29 @@ mod tests {
             "kubernetes": version, "openyurt": "1.7.0", "containerd": "2.1.0", "cni": "1.0"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn selects_the_explicit_release_for_a_new_worker_template() {
+        let catalog = Catalog::from([
+            ("legacy".to_owned(), release("1.34.9")),
+            ("vks-1-38-0".to_owned(), release("1.38.0")),
+        ]);
+        let selected = template_release(&catalog, Some("vks-1-38-0"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.kubernetes, "1.38.0");
+        assert!(selected.supports_server("v1.38.0"));
+        assert!(!selected.supports_server("v1.37.3"));
+        assert!(template_release(&catalog, Some("missing")).is_err());
+        assert_eq!(
+            template_release(&catalog, None)
+                .unwrap()
+                .unwrap()
+                .kubernetes,
+            "1.34.9"
+        );
+        assert!(template_release(&Catalog::new(), None).unwrap().is_none());
     }
 
     #[test]

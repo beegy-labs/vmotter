@@ -215,6 +215,17 @@ async fn reconcile_worker_membership(
         return Ok(member);
     }
 
+    if member.is_none() {
+        let release = job
+            .worker_release_id
+            .as_ref()
+            .and_then(|id| app.config.worker_releases.get(id))
+            .context("worker release is unavailable")?;
+        ensure!(
+            release.supports_server(version),
+            "waiting for a compatible Kubernetes API version"
+        );
+    }
     let worker = app
         .config
         .workers
@@ -226,15 +237,6 @@ async fn reconcile_worker_membership(
         access.configure_worker_boot(&target).await?;
         return Ok(member);
     }
-    let release = job
-        .worker_release_id
-        .as_ref()
-        .and_then(|id| app.config.worker_releases.get(id))
-        .context("worker release is unavailable")?;
-    ensure!(
-        release.supports_server(version),
-        "waiting for a compatible Kubernetes API version"
-    );
     let (target, access, _permit) = worker_ssh_session(app, job.id, vm).await?;
     let node_ip = if let Some(tailnet) = cluster.tailnet() {
         let ip = match access.worker_tailnet_ip(&target).await? {

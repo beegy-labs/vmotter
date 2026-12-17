@@ -2,7 +2,12 @@
 
 The platform operator creates one shared Gateway. The project deployer creates HTTPRoutes for assigned hostnames and points them at Services in its namespace. The Gateway Service uses a Kubernetes-assigned NodePort in the platform namespace. The project keeps its existing limit of zero NodePort Services.
 
-Use Kubernetes 1.34, [Gateway API 1.4.1 standard CRDs](https://github.com/kubernetes-sigs/gateway-api/releases/tag/v1.4.1), and Cilium 1.19.4 with kube-proxy replacement, L7 proxy, and Gateway API enabled. Verify that `ciliumgatewayclassconfigs.cilium.io` is registered. If the cluster does not include it, use the [CRD shipped with Cilium 1.19.4](https://github.com/cilium/cilium/blob/v1.19.4/pkg/k8s/apis/cilium.io/client/crds/v2alpha1/ciliumgatewayclassconfigs.yaml). Use the cluster's established provisioning workflow for an existing installation.
+The original pilot used Kubernetes 1.34, [Gateway API 1.4.1 standard CRDs](https://github.com/kubernetes-sigs/gateway-api/releases/tag/v1.4.1), and Cilium 1.19.4 with kube-proxy replacement, L7 proxy, and Gateway API enabled. Verify that `ciliumgatewayclassconfigs.cilium.io` is registered. If the cluster does not include it, use the [CRD shipped with Cilium 1.19.4](https://github.com/cilium/cilium/blob/v1.19.4/pkg/k8s/apis/cilium.io/client/crds/v2alpha1/ciliumgatewayclassconfigs.yaml). Use the cluster's established provisioning workflow for an existing installation.
+
+Kubernetes 1.34 has reached end of life. For a new installation, run the pilot
+on a supported Kubernetes release using versions of Cilium and Gateway API
+verified against that release. Test Gateway admission, the assigned NodePort
+and the response through Edge before publishing a hostname.
 
 In an isolated cluster, apply the project access manifest, platform gateway, and route permissions.
 

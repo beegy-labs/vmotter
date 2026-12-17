@@ -177,6 +177,10 @@ VM만 실행한다면 클러스터 설정은 생략한다. 관리 대상은 `wor
 [보고서 검증 코드](../crates/vmotter-control/src/web/admin_fleet.rs)를 참고한다.
 [프로젝트 접근](../examples/kubernetes-project/README.md)은 별도 설정이다.
 
+`worker_template_release`에 `worker_releases`의 릴리스 ID를 지정하면 최초 워커
+템플릿의 이미지를 선택할 수 있다. 기존 템플릿과 워커 그룹의 릴리스는 유지된다.
+워커 그룹을 만들 때 사용할 릴리스를 선택한다.
+
 ## 문제 해결과 업데이트
 
 | 증상 | 확인할 사항 |

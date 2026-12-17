@@ -357,6 +357,17 @@ impl Access {
             target,
             r#"sudo -n flock -w 5 /run/vmotter-worker-boot.lock /bin/sh -c '
                 set -eu
+                # OpenYurt parses crictl output as JSON. An explicit endpoint
+                # suppresses the default endpoint discovery warnings.
+                if ! test -e /etc/crictl.yaml && ! test -L /etc/crictl.yaml; then
+                    (
+                        f=$(mktemp /etc/.vmotter-crictl.XXXXXX)
+                        trap "rm -f -- $f" EXIT
+                        printf "runtime-endpoint: unix:///run/containerd/containerd.sock\nimage-endpoint: unix:///run/containerd/containerd.sock\n" > "$f"
+                        chmod 0644 "$f"
+                        ln -- "$f" /etc/crictl.yaml
+                    )
+                fi
                 dir=/etc/systemd/system/kubelet.service.d
                 file=$dir/90-vmotter-yurthub.conf
                 if ! printf "[Unit]\nWants=yurthub.service\n" | cmp -s - "$file"; then

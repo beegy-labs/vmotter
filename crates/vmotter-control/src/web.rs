@@ -152,6 +152,7 @@ struct Config {
     workers: BTreeMap<String, Worker>,
     #[serde(default)]
     worker_releases: worker_releases::Catalog,
+    worker_template_release: Option<String>,
     #[serde(default)]
     worker_cluster: Option<worker_cluster::Cluster>,
     #[serde(default)]
@@ -267,6 +268,10 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         managed_ssh,
     } = load_startup(config, dashboard)?;
     let config_loaded_at = crate::clock::epoch_seconds()?;
+    let template_release = worker_releases::template_release(
+        &config.worker_releases,
+        config.worker_template_release.as_deref(),
+    )?;
     crate::storage::initialize()?;
     fleet_registry::sync_configured(&config)?;
     worker_releases::register(&config.worker_releases, |image| {
@@ -284,7 +289,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
     {
         templates::seed(image)?;
     }
-    if let Some(release) = config.worker_releases.values().next() {
+    if let Some(release) = template_release {
         templates::seed_worker(&release.image)?;
     }
     let cloudflare = cloudflare::Integration::from_env()?.map(Arc::new);
