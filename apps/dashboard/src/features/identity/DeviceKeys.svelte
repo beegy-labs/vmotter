@@ -1,4 +1,5 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { onMount } from 'svelte';
   import { normalizePublicKey, publicKeyFromText } from './ssh-key-file.js';
 
@@ -125,7 +126,7 @@
 </script>
 
 {#if !embedded}
-  <header class="page-title"><h1>{t('SSH keys')}</h1></header>
+  <PageHeader><h1>{t('SSH keys')}</h1></PageHeader>
 {/if}
 {#if settings?.enabled && settings.keys.length && instances.length}
   <section class="panel">
@@ -206,7 +207,6 @@
 {/if}
 
 <style>
-  .page-title { margin-bottom: 1rem; }
   h1 { font-size: clamp(1.65rem, 4vw, 2.4rem); letter-spacing: -.035em; }
   h1, h2, p, ul { margin: 0; }
   p { color: #53695e; }

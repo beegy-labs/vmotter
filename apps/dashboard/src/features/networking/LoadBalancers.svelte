@@ -1,4 +1,5 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   let { t, api, ui, pool, loadBalancers, balancerPrivateHostname, balancerTraffic, busy, domainSettings, editBalancer, deleteBalancer, refreshLoadBalancers, balancerGuests, selectedPool = $bindable() } = $props();
   import LoadBalancerHistory from './LoadBalancerHistory.svelte';
   import { formatBytes } from '../../shared/format/format-metrics.js';
@@ -7,9 +8,9 @@
 
 {#if pool}
   {@const privateHost = balancerPrivateHostname(pool)}
-  <header class="page-title"><h1>{balancerName(pool.hostname)}</h1>
+  <PageHeader><h1>{balancerName(pool.hostname)}</h1>
     <button class="secondary" onclick={() => { selectedPool = ''; }}>{t('Back to load balancers')}</button>
-  </header>
+  </PageHeader>
   <section class="panel">
     <div class="panel-heading"><h2>{t('Load balancer configuration')}</h2><button class="secondary" onclick={refreshLoadBalancers}>{t('Refresh')}</button></div>
       <div class="table-scroll"><table>
@@ -56,10 +57,10 @@
     {#if pool.id}<LoadBalancerHistory windows={ui?.history_windows_hours} id={pool.id} {api} {t} />{/if}
   </section>
 {:else}
-<header class="page-title">
+<PageHeader>
   <div><h1>{t('Load balancers')}</h1><p class="muted">{t('Distribute HTTPS traffic across multiple VMs.')}</p></div>
   <button class="primary" type="button" onclick={() => editBalancer()} disabled={busy || (!domainSettings?.cloudflare_zone && !domainSettings?.private_load_balancers) || !loadBalancers}>{t('Create load balancer')}</button>
-</header>
+</PageHeader>
 {#if !domainSettings?.cloudflare_zone && !domainSettings?.private_load_balancers}
   <p class="muted">{t('Configure a load balancer domain in the infrastructure dashboard.')}</p>
 {/if}

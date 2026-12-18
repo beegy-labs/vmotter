@@ -1,4 +1,5 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   let { allowSsh = true, api, t, ui, networkInstance, networkInstanceId, navigate, refresh, openSsh, askDelete, busy, sshAccessInstanceId = $bindable() } = $props();
   import InstanceInternet from './InstanceInternet.svelte';
   import InstanceMetrics from '../../shared/observability/InstanceMetrics.svelte';
@@ -24,10 +25,10 @@
   }
 </script>
 
-<header class="page-title">
+<PageHeader>
   <h1>{networkInstance?.name ?? t('Instance unavailable')}</h1>
   <button class="secondary" onclick={() => navigate('instances', refresh)}>{t('Back to instances')}</button>
-</header>
+</PageHeader>
 {#if networkInstance}
   <section class="panel instance-detail">
     <div class="panel-heading">

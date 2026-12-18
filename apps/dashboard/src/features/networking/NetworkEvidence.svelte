@@ -1,4 +1,5 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { previousPageOffset, observationOptions, observationRefreshMs } from "../../shared/observability/observation.js";
   import { onMount, tick } from 'svelte';
 
@@ -228,14 +229,14 @@
 </script>
 
 {#if !manage}
-  <header class="page-title">
+  <PageHeader>
     <div>
       <h1>{t('VPCs and network ports')}</h1>
       {#if scopeLabel}<p class="muted">{scopeLabel}</p>{/if}
       {#if data && level !== 'policy'}<p class="muted">{t('Last NIC verification')} · {when(data.last_confirmed_at)}</p>{/if}
     </div>
     <button class="secondary" type="button" onclick={() => load(offset)} disabled={busy}>{t('Refresh')}</button>
-  </header>
+  </PageHeader>
   {#if !hostId}
   <div class="evidence-tabs" aria-label={t('Network views')}>
     <button type="button" class="secondary" aria-pressed={level === 'vpcs'} onclick={() => choose('vpcs', '')}>{t('VPCs')}</button>

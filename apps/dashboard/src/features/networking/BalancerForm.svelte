@@ -1,12 +1,13 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   let { t, busy, domainSettings, closeBalancerForm, saveBalancer, addBalancerTarget, balancerGuests, maxBalancerTargets, balancer = $bindable() } = $props();
   let eligibleGuests = $derived(balancerGuests.filter(job => !balancer.public || !job.internal_only || job.network_port_id));
 </script>
 
-<header class="page-title">
+<PageHeader>
   <h1>{t(balancer.editing ? 'Edit load balancer' : 'Create load balancer')}</h1>
   <button type="button" class="secondary" onclick={closeBalancerForm} disabled={busy}>{t('Back to load balancers')}</button>
-</header>
+</PageHeader>
   <section class="panel">
     <div class="panel-heading"><h2>{t('Load balancer configuration')}</h2></div>
     <form class="create-form balancer-form" onsubmit={saveBalancer}>
@@ -54,6 +55,10 @@
           </div>
         {/each}
       </div>
+      <p class="muted">
+        {t(balancer.public ? 'Public HTTPS' : 'Private HTTP')} →
+        {t('Targets')} · {balancer.targets.filter(target => eligibleGuests.some(job => job.result.id === target.vm)).length} / {balancer.targets.length}
+      </p>
       <div class="inline-form">
         <button class="secondary" type="button" onclick={addBalancerTarget} disabled={busy || balancer.targets.length >= Math.min(maxBalancerTargets, eligibleGuests.length)}>{t('Add target')}</button>
         <button class="secondary" type="button" onclick={closeBalancerForm} disabled={busy}>{t('Cancel')}</button>

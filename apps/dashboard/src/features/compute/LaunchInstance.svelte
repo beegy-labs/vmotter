@@ -1,11 +1,12 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   let { managedOnly = false, t, busy, create, vmNameMax, vmNamePattern, templates, error, loadTemplates, launchKeySettings, openLaunchKeys, domainSettings, selectedTemplate, dnsNamespace, subnets, subnetId = $bindable(), page = $bindable(), requestId = $bindable(), name = $bindable(), templateId = $bindable(), internalOnly = $bindable(), publishHttp = $bindable(), publicHttpPort = $bindable() } = $props();
 </script>
 
-<header class="page-title">
+<PageHeader>
   <h1>{t('Launch instance')}</h1>
   <button type="button" class="secondary" onclick={() => (page = 'instances')}>{t("Back to instances")}</button>
-</header>
+</PageHeader>
 <form class="launch-layout" onsubmit={create} oninput={() => (requestId = '')}>
   <section class="panel">
     <div class="panel-heading"><h2>{t('New virtual machine')}</h2></div>
@@ -82,6 +83,10 @@
   <section class="panel launch-summary">
     <div class="panel-heading"><h2>{t('Instance configuration')}</h2></div>
     <dl class="detail-list">
+      <div><dt>{t('VM name')}</dt><dd>{name || '—'}</dd></div>
+      {#if publishHttp && !managedOnly && !subnetId && !internalOnly && domainSettings?.cloudflare_enabled && domainSettings.public_vm_https}
+        <div><dt>{t('Public HTTPS')}</dt><dd>HTTPS → TCP {publicHttpPort ?? '—'}</dd></div>
+      {/if}
       {#if selectedTemplate}
         <div><dt>{t('VM template')}</dt><dd>{t(selectedTemplate.name)}</dd></div>
         <div><dt>{t('Size')}</dt><dd>{selectedTemplate.vcpus} vCPU · {selectedTemplate.memory_mib / 1024} GiB</dd></div>

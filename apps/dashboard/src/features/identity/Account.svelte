@@ -1,8 +1,9 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   let { t, changePassword, passwordMax, passwordMin, busy, currentPassword = $bindable(), newPassword = $bindable(), confirmPassword = $bindable() } = $props();
 </script>
 
-<header class="page-title"><div><h1>{t("Account")}</h1><p class="muted">{t("Administrator account")}</p></div></header>
+<PageHeader><div><h1>{t("Account")}</h1><p class="muted">{t("Administrator account")}</p></div></PageHeader>
 <section class="panel account-panel">
   <div class="panel-heading"><h2>{t("Change password")}</h2></div>
   <form class="create-form account-form" onsubmit={changePassword}>

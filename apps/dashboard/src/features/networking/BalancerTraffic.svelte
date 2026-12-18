@@ -1,4 +1,6 @@
 <script>
+  import MetricStrip from '../../shared/ui/MetricStrip.svelte';
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
   let { settings, trafficFailed, refreshedAt, t, api, ui, pool, loadBalancers, balancerPrivateHostname, balancerTraffic, selectedPool = $bindable() } = $props();
   import LoadBalancerHistory from './LoadBalancerHistory.svelte';
@@ -13,7 +15,7 @@
   let sample = $derived(balancerTraffic?.endpoints?.[endpoint]);
 </script>
 
-<header class="page-title"><h1>{t(pageTitles['balancer-traffic'])}</h1>
+<PageHeader><h1>{t(pageTitles['balancer-traffic'])}</h1>
   {#if currentPool}
     <label>{t('Load balancer name')}
       <select value={currentPool.hostname} onchange={e => selectedPool = e.currentTarget.value}>
@@ -21,7 +23,7 @@
       </select>
     </label>
   {/if}
-</header>
+</PageHeader>
 {#if currentPool}
   <section class="panel">
     <div class="panel-heading">
@@ -39,20 +41,21 @@
       {#if refreshedAt && !trafficFailed}<small>{t('Last refreshed')} · {refreshedAt.toLocaleTimeString()}</small>{/if}
     </div>
     {#if balancerTraffic?.truncated}<p role="status">{t('Partial sample')}</p>{/if}
-    {#if !sample}
+    {#if !sample || trafficFailed}
       <p role="status">{t(trafficFailed ? 'Collection failed' : balancerTraffic ? 'No endpoint sample' : 'Loading…')}</p>
     {/if}
-    <dl class="traffic-summary">
+    <MetricStrip inset>
       <div><dt>{t('Requests')}</dt><dd>{sample?.requests ?? '—'}</dd></div>
       <div><dt>{t('5xx responses')}</dt><dd>{sample?.errors_5xx ?? '—'}</dd></div>
       <div><dt>{t('Received bytes')}</dt><dd>{formatBytes(sample?.received_bytes)}</dd></div>
       <div><dt>{t('Sent bytes')}</dt><dd>{formatBytes(sample?.sent_bytes)}</dd></div>
-    </dl>
+    </MetricStrip>
     {#if currentPool.id && endpoint}
       {#key currentPool.id}
         <LoadBalancerHistory windows={ui?.history_windows_hours} id={currentPool.id} {endpoint} {api} {t} expanded />
       {/key}
     {/if}
+    {#if hosts.length > 1}
     <div class="table-scroll"><table>
       <thead><tr><th>{t('Endpoint')}</th><th>{t('Requests')}</th><th>{t('5xx responses')}</th><th>RX</th><th>TX</th></tr></thead>
       <tbody>
@@ -63,12 +66,10 @@
         {/each}
       </tbody>
     </table></div>
+    {/if}
   </section>
 {:else if loadBalancers}<p class="empty muted">{t('No load balancers yet.')}</p>{/if}
 <style>
   .panel-heading label { display:grid; gap:.5rem; width:min(100%,32rem); }
   .endpoint-picker { min-width:0; width:100%; text-overflow:ellipsis; }
-  .traffic-summary { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr)); gap:1rem; margin:1rem; }
-  .traffic-summary div { padding:1rem; border:1px solid var(--line); border-radius:.75rem; }
-  dd { margin:.5rem 0 0; font-weight:700; font-size:1.4rem; }
 </style>

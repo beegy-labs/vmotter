@@ -1,4 +1,5 @@
 <script>
+  import CapacityMeter from '../../shared/ui/CapacityMeter.svelte';
   import { observationOptions, observationRefreshMs } from "../../shared/observability/observation.js";
   import { onMount } from 'svelte';
   import { formatBytes } from '../../shared/format/format-metrics.js';
@@ -7,10 +8,11 @@
   let report = $state(null);
   let busy = $state(false);
   let error = $state('');
+  let denied = $state(false);
   let controller;
 
   async function refresh() {
-    if (busy) return;
+    if (busy || denied) return;
     controller = new AbortController();
     const request = controller;
     busy = true;
@@ -18,7 +20,10 @@
       report = await api('/api/monitor/log-storage', observationOptions(request.signal));
       error = '';
     } catch (failure) {
-      if (!request.signal.aborted) error = failure.message;
+      if (request.signal.aborted) return;
+      denied = failure.status === 403;
+      if (denied) report = null;
+      error = denied ? 'You do not have permission to view this resource.' : failure.message;
     } finally {
       busy = false;
     }
@@ -48,22 +53,29 @@
 
 <section class="panel" aria-busy={busy}>
   <div class="panel-heading">
-    <h2>{t('Log storage status')}</h2>
-    <button type="button" class="secondary" onclick={refresh} disabled={busy}>{t('Refresh')}</button>
+    <h2>{t('ClickHouse disk capacity')}</h2>
+    {#if !denied}
+      <button type="button" class="secondary" onclick={refresh} disabled={busy}>{t(error ? 'Retry' : 'Refresh')}</button>
+    {/if}
   </div>
+  {#if busy && !report}<p class="storage-caption" role="status">{t('Loading…')}</p>{/if}
   {#if error}<p class="storage-caption" role="alert">{t(error)}</p>{/if}
+  {#if error && report}<p class="storage-caption muted">{t('Showing the last available sample.')}</p>{/if}
   {#if report?.configured}
     <div class="storage-caption">
-      <h3>{t('ClickHouse disk capacity')}</h3>
       {@render freshness(report.disks)}
     </div>
     {#if report.disks.data?.length}
       <div class="table-scroll">
-        <table>
-          <thead><tr><th>{t('Disk')}</th><th>{t('Free space')}</th><th>{t('Total')}</th><th>{t('Stored log parts')}</th></tr></thead>
+        <table class="admin-table" role={'table'}>
+          <thead><tr><th>{t('Disk')}</th><th>{t('Free space')}</th><th>{t('Total capacity')}</th><th>{t('Stored log parts')}</th></tr></thead>
           <tbody>
             {#each report.disks.data as disk (disk.name)}
-              <tr><th>{disk.name}</th><td>{formatBytes(disk.free_bytes)}</td><td>{formatBytes(disk.total_bytes)}</td><td>{formatBytes(disk.log_bytes)}</td></tr>
+              <tr><th scope="row">{disk.name}</th>
+                <td data-label={t('Free space')}>{formatBytes(disk.free_bytes)}
+                  <CapacityMeter label={t('Free space')} value={disk.free_bytes} total={disk.total_bytes} />
+                </td><td data-label={t('Total capacity')}>{formatBytes(disk.total_bytes)}</td>
+                <td data-label={t('Stored log parts')}>{formatBytes(disk.log_bytes)}</td></tr>
             {/each}
           </tbody>
         </table>

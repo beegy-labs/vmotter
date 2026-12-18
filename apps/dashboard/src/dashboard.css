@@ -44,9 +44,7 @@ dialog form { display: grid; gap: 1rem; }
 .language-picker { font-size: .78rem; }
 .auth-form .language-picker { justify-self: end; min-width: 8rem; }
 .workspace { width: min(100%, 88rem); margin-inline: auto; padding: clamp(1rem, 3vw, 2.5rem) clamp(1rem, 4vw, 3.5rem); }
-.page-title, .panel-heading, .form-footer { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
-.page-title { margin-bottom: 1.7rem; }
-.page-title p { margin-top: .52rem; }
+.panel-heading, .form-footer { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
 .panel-heading { padding: .95rem 1.2rem; border-bottom: 1px solid #e5ece5; }
 .create-form { padding: 1.15rem 1.2rem; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem 1rem; }
@@ -60,10 +58,6 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 .checkbox-label input { width: 1rem; min-height: auto; accent-color: #286245; }
 .node-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1rem; }
 .node-form { display: grid; gap: 1rem; }
-.node-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem; margin: 0; }
-.node-stats div { border-radius: .45rem; background: #f3f7f1; padding: .55rem .7rem; }
-.node-stats dt { color: var(--muted); font-size: .77rem; }
-.node-stats dd { font-size: 1.05rem; font-weight: 700; margin: 0; }
 .node-form input { max-width: 10rem; }
 .pill { display: inline-flex; align-items: center; gap: .42rem; padding: .2rem .52rem; border-radius: 1rem; background: #eef2f0; color: #465a51; font-size: .75rem; font-weight: 650; white-space: nowrap; }
 .pill.green { background: #e6f4df; color: #24523b; }
@@ -103,11 +97,6 @@ td .secondary { min-height: 1.95rem; padding: .2rem .5rem; }
 .text-button { display: inline; padding: 0; min-height: auto; border: 0; color: var(--accent); font-size: .95rem; font-weight: 730; white-space: normal; text-align: left; }
 .text-button:hover { text-decoration: underline; }
 .action-list { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
-.instance-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; margin: 0 0 1.3rem; }
-.instance-stats div { background: #fff; padding: .9rem 1.15rem; }
-.instance-stats dt { color: var(--muted); font-size: .84rem; font-weight: 650; }
-.instance-stats dd { margin: .2rem 0 0; font-size: 1.7rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
-.instance-stats div:nth-child(2) dd { color: var(--accent); }
 .list-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; padding: 1rem; border-bottom: 1px solid var(--line); }
 .list-toolbar .instance-search { width: min(100%, 22rem); }
 .list-toolbar select { width: auto; max-width: 100%; }
@@ -157,7 +146,6 @@ tbody tr:hover { background: #f8fbf9; }
 }
 @media (max-width: 630px) {
 
-  .instance-stats div { padding: .65rem; }
   .instance-table { display: block; }
   .instance-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .instance-table tbody { display: grid; }
@@ -178,7 +166,6 @@ tbody tr:hover { background: #f8fbf9; }
   .admin-table td[data-label]::before { display: block; content: attr(data-label); margin-bottom: .15rem; color: var(--muted); font-size: .73rem; }
 
   .list-toolbar .instance-search { width: 100%; }
-  .page-title { flex-wrap: wrap; gap: .7rem; }
   .form-footer { flex-wrap: wrap; }
 }
 @media (max-width: 420px) {
@@ -186,12 +173,10 @@ tbody tr:hover { background: #f8fbf9; }
 }
 
 /* Infrastructure administration */
-.workspace-layout .page-title { align-items: start; margin-bottom: 1.25rem; }
-.workspace-layout .page-title h1 { font-size: clamp(1.6rem, 3vw, 2.35rem); letter-spacing: -.04em; }
 .workspace-layout .panel { box-shadow: 0 1px 2px #112a2208; }
 .workspace-layout .panel-heading { min-height: 3.15rem; padding: .75rem 1rem; flex-wrap: wrap; }
-.workspace-layout :is(th, td) { padding: .65rem .85rem; }
-.workspace-layout .admin-table tbody th[scope="row"] { background: transparent; color: var(--ink); font-size: inherit; }
+.workspace-layout :is(th, td) { padding: .75rem 1rem; }
+.workspace-layout tbody th[scope="row"] { background: transparent; color: var(--ink); font-size: inherit; }
 .workspace-layout .create-form { padding: 1rem; }
 .admin-skip { position: fixed; z-index: 10; inset: .75rem auto auto .75rem; transform: translateY(-200%); background: white; padding: .65rem; }
 .admin-skip:focus { transform: none; }
@@ -206,11 +191,29 @@ tbody tr:hover { background: #f8fbf9; }
 }
 .workspace-layout input[type="range"] { accent-color: var(--accent); }
 
-.workspace :is(.page-title, .panel-heading) { flex-wrap: wrap; gap: 1rem; }
-.workspace :is(.page-title, .panel-heading) > * { min-width: 0; max-width: 100%; }
+.workspace .panel-heading { flex-wrap: wrap; gap: 1rem; }
+.workspace .panel-heading > * { min-width: 0; max-width: 100%; }
 .workspace :is(h1, h2, dt, button) { word-break: keep-all; }
 .workspace :is(dd, td, .panel strong, .panel b) { font-variant-numeric: tabular-nums; }
 .workspace .resource-id { display: block; overflow-wrap: anywhere; user-select: all; }
 .workspace .resource-image { display: block; margin-top: .5rem; overflow-wrap: anywhere; }
 .workspace .resource-spec { display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
 .workspace .resource-spec span { white-space: nowrap; }
+
+.workspace-layout tbody th[scope="row"] { border-bottom: 1px solid #edf2ec; white-space: normal; }
+.workspace-layout thead th { font-size: .78rem; }
+.workspace-layout small { color: var(--muted); }
+.workspace-layout .form-footer { flex-wrap: wrap; gap: .75rem; }
+.workspace-layout .inline-form { flex-wrap: wrap; gap: .75rem; }
+.workspace-layout :is(label, input, select, textarea) { min-width: 0; max-width: 100%; }
+.workspace-layout summary { cursor: pointer; font-weight: 600; }
+.workspace-layout summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Long translated actions must stay within narrow toolbars and forms. */
+.workspace :is(.page-title, .create-form, .dialog-actions, .action-list) button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.workspace .launch-form { grid-template-columns: minmax(0, 1fr); }
+.dialog-actions { flex-wrap: wrap; }

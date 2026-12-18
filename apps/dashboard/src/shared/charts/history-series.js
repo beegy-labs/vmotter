@@ -70,3 +70,12 @@ export function periodResponseRate(rows) {
   }
   return requests > 0 ? errors / requests * 100 : null;
 }
+
+// The traffic API timestamps the start of each one-minute bucket.
+export function trafficWindow(rows, end) {
+  const latest = rows.reduce((time, row) => Number.isFinite(row.window_start)
+    ? Math.max(time, row.window_start * 1000) : time, -Infinity);
+  return Number.isFinite(latest)
+    ? { latest, missing: end - latest > 2 * EDGE_BUCKET_MS }
+    : null;
+}

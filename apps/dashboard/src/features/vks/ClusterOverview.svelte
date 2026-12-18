@@ -1,8 +1,9 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { counterRate } from '../../shared/charts/history-series.js';
   import { observationOptions, observationRefreshMs } from "../../shared/observability/observation.js";
   import { onMount } from 'svelte';
-  import { formatBytes, formatByteRate as rate } from '../../shared/format/format-metrics.js';
+  import { sumMeasurements as sum, formatBytes, formatByteRate as rate } from '../../shared/format/format-metrics.js';
   import { isWorker, nodeRoles } from '../../shared/observability/node-roles.js';
   let { api, t, cluster = '', region = '' } = $props();
   let data = $state(null);
@@ -50,8 +51,6 @@
     view = 'pods';
     if (name) document.getElementById('cluster-lists')?.scrollIntoView({block: 'start'});
   }
-  const sum = (rows, key) => rows.length && rows.every(row => Number.isFinite(row[key]))
-    ? rows.reduce((total, row) => total + row[key], 0) : null;
   const cpu = value => value == null ? '—' : (value / 1e9).toFixed(2);
 
   async function refresh() {
@@ -92,13 +91,13 @@
   });
 </script>
 
-<header class="page-title">
+<PageHeader>
   <div>
     <h1>Kubernetes{cluster ? ' · ' + cluster : ''}</h1>
     <p class="muted">{[region === 'unassigned' ? t('Unassigned region') : data?.region_name, timestamp, t('Refresh every 30 seconds')].filter(Boolean).join(' · ')}</p>
   </div>
   <button class="secondary" disabled={busy} onclick={refresh}>{t('Refresh')}</button>
-</header>
+</PageHeader>
 {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
 {#if data?.collection_state === 'failed' || data?.collection_state === 'stale'}
   <p class="muted" role="status">{t(data.collection_state === 'failed' ? 'Kubernetes collection failed.' : 'Kubernetes data is stale.')}</p>
@@ -159,7 +158,7 @@
             <tr><td colspan="6" class="empty">{t('No matching nodes')}</td></tr>
           {/each}
         </tbody>
-        {#if role === 'all' && !nodeQuery}<tfoot><tr><th>{t('Total')}</th><td>{pods.length} / {sum(nodes,'slots')}</td><td>{cpu(sum(nodes,'usedCpu'))} / {sum(nodes,'cpu')}</td>
+        {#if role === 'all' && !nodeQuery}<tfoot><tr><th>{t('Node totals')}</th><td>{pods.length} / {sum(nodes,'slots')}</td><td>{cpu(sum(nodes,'usedCpu'))} / {sum(nodes,'cpu')}</td>
           <td>{formatBytes(sum(nodes,'usedMemory'))} / {formatBytes(sum(nodes,'memory'))}</td>
           <td>{rate(sum(nodes,'rxRate'))}</td><td>{rate(sum(nodes,'txRate'))}</td></tr></tfoot>{/if}
       </table>

@@ -1,4 +1,13 @@
 {
+  "You do not have permission to view this resource.": "您没有权限查看此资源。",
+  "Node totals": "节点合计",
+  "Below target": "未达目标",
+  "Total capacity": "总容量",
+  "Communication paths": "通信路径",
+  "No observation time": "无观测时间",
+  "Configured paths do not confirm traffic.": "已配置的路径不能证明实际通信。",
+  "Clear role filter": "清除角色筛选",
+  "Waiting for the next sample.": "正在等待下一个样本。",
   "Choose a worker group name and a VKS subnet in this project.": "请输入工作组名称并选择本项目的 VKS 子网。",
   "Verify the VKS data subnet and the project policies before provisioning workers.": "配置工作节点前，请验证 VKS 数据子网和项目策略。",
   "Waiting for Edge to route traffic to the replacement worker": "正在等待 Edge 将流量转发到替换工作节点",

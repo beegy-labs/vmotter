@@ -5,6 +5,8 @@
   let busy = $state(false);
   let error = $state('');
   let access = $state(null);
+  let loadError = $state('');
+  let denied = $state(false);
   let vpc = $state('');
   const selection = $derived(access?.vpcs.find(item => item.id === vpc));
   onMount(() => {
@@ -12,16 +14,24 @@
     let active = true;
     let loading = false;
     async function refresh() {
-      if (loading) return;
+      if (loading || denied) return;
       loading = true;
       try {
         const result = await api('/api/kubernetes/project/vpcs');
         if (!active) return;
         access = result;
+        loadError = '';
         if (vpc && !result.vpcs.some(item => item.id === vpc)) vpc = '';
         if (result.vpcs.length === 1) vpc = result.vpcs[0].id;
       } catch (failure) {
-        if (active && !access) error = failure.message;
+        if (!active) return;
+        denied = failure.status === 403;
+        loadError = denied ? 'You do not have permission to view this resource.' : failure.message;
+        if (denied) {
+          error = '';
+          access = null;
+          vpc = '';
+        }
       } finally {
         loading = false;
       }
@@ -31,6 +41,7 @@
     return () => { active = false; clearInterval(timer); };
   });
   async function download(project = false) {
+    if (busy || (vpcAccess && (!selection || loadError))) return;
     busy = true;
     error = '';
     try {
@@ -70,6 +81,11 @@
   <div class="panel-heading"><h2>kubectl</h2></div>
   <div class="create-form launch-form">
     {#if vpcAccess}
+      {#if loadError}
+        <p class="error" role="alert">{t(loadError)}</p>
+      {:else if !access}
+        <p role="status">{t('Loading…')}</p>
+      {/if}
       {#if access?.vpcs.length}
         <div>{t('Endpoint')} <code>https://{access.endpoint}</code></div>
         <label>{t('VPC')}
@@ -95,7 +111,7 @@
           <div><button onclick={downloadRoute}>{t('Download HTTPRoute example')}</button></div>
         {/if}
         <p>{t('This credential grants deployment access in the project namespace for 15 minutes.')}</p>
-        <div><button class="primary" disabled={busy || !selection} onclick={() => download(true)}>{t('Download project kubeconfig')}</button></div>
+        <div><button class="primary" disabled={busy || !selection || !!loadError} onclick={() => download(true)}>{t('Download project kubeconfig')}</button></div>
         <code>kubectl --kubeconfig ./vmotter-project.kubeconfig get deployments</code>
       {:else if access}
         <p class="muted">{t('No VPC is configured for VKS access.')}</p>

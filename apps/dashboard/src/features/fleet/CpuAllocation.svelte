@@ -1,4 +1,7 @@
 <script>
+  import CapacityMeter from '../../shared/ui/CapacityMeter.svelte';
+  import MetricStrip from '../../shared/ui/MetricStrip.svelte';
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   let { t, api, ui, management, error = $bindable() } = $props();
   let minCpuAllocation = $derived(ui?.min_cpu_allocation_percent ?? 100);
   let maxCpuAllocation = $derived(ui?.max_cpu_allocation_percent ?? 200);
@@ -78,10 +81,10 @@
   });
 </script>
 
-<header class="page-title">
+<PageHeader>
   <div><h1>{t('vCPU allocation')}</h1><p class="muted">{t("Set the total vCPU allocation for each worker.")}</p></div>
   <button type="button" class="secondary" onclick={loadCapacity}>{t("Refresh")}</button>
-</header>
+</PageHeader>
 <label class="inline-form">
   <span>{t('Search nodes')}</span>
   <input type="search" bind:value={capacityQuery} oninput={() => { capacityOffset = 0; }} />
@@ -101,14 +104,17 @@
           </p>
         {/if}
         {#if worker.capacity}
-          <dl class="node-stats">
+          <MetricStrip>
             <div><dt>{t("Logical CPUs")}</dt><dd>{worker.capacity.total_vcpus}</dd></div>
             <div><dt>{t("VM vCPU budget")}</dt><dd>{worker.capacity.allocatable_vcpus}</dd></div>
             <div><dt>{t("Assigned vCPUs")}</dt><dd>{worker.capacity.allocated_vcpus}</dd></div>
             <div><dt>{t("Available vCPUs")}</dt><dd>{worker.capacity.available_vcpus}</dd></div>
-          </dl>
+          </MetricStrip>
+          <CapacityMeter value={worker.capacity.allocated_vcpus} total={worker.capacity.allocatable_vcpus}
+            label={t('Assigned vCPUs') + ' / ' + t('VM vCPU budget')} />
         {/if}
         <div class="inline-form">
+          <span class="muted">{t('Saved value')} · {worker.cpu_allocation_percent}%</span>
           <label>{t("vCPU allocation (%)")}
             <input type="number" min={minCpuAllocation} max={maxCpuAllocation} step="1" required disabled={nodeCpuUpdates[worker.name]?.saving}
               value={Object.hasOwn(nodeCpuDrafts, worker.name) ? nodeCpuDrafts[worker.name] ?? '' : worker.cpu_allocation_percent}

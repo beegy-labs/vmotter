@@ -1,4 +1,6 @@
 <script>
+  import MetricStrip from '../../shared/ui/MetricStrip.svelte';
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
   import { observationOptions, observationRefreshMs } from "../../shared/observability/observation.js";
   import WorkerGroupCapacityTable from "../../shared/ui/WorkerGroupCapacityTable.svelte";
@@ -6,7 +8,7 @@
   import { onMount } from 'svelte';
   import HistoryChart from '../../shared/charts/HistoryChart.svelte';
   import SiteInventory from './SiteInventory.svelte';
-  import { formatMebibytes, formatMetricNumber, formatNullableNumber as number, formatByteRate as rate } from '../../shared/format/format-metrics.js';
+  import { sumMeasurements as sum, formatMebibytes, formatMetricNumber, formatNullableNumber as number, formatByteRate as rate } from '../../shared/format/format-metrics.js';
 
   let { api, t, section, open, canManage, localNavigation = true, embedded = false } = $props();
   let summary = $state(null);
@@ -46,7 +48,6 @@
   let capacities = $derived((summary?.site_inventory?.servers ?? [])
     .filter(server => server.observation?.state === 'current' && server.observation.capacity)
     .map(server => server.observation.capacity));
-  const sum = (rows, field) => rows.length ? rows.reduce((total, row) => total + row[field], 0) : null;
 
   let assigned = $derived(sum(capacities, 'allocated_vcpus'));
   let budget = $derived(sum(capacities, 'allocatable_vcpus'));
@@ -99,13 +100,13 @@
     {#if updated}<small>{t('Last refreshed')} · {updated.toLocaleTimeString()}</small>{/if}
   </header>
 {:else}
-<header class="page-title">
+<PageHeader>
   <div>
     <h1>{t(headings[section])}</h1>
     {#if updated}<small class="muted">{t('Last refreshed')} · {updated.toLocaleTimeString()}</small>{/if}
   </div>
   <button class="secondary" type="button" onclick={refresh} disabled={!!request}>{t('Refresh')}</button>
-</header>
+</PageHeader>
 {/if}
 
 {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
@@ -154,7 +155,7 @@
           {@render stat('Available vCPUs', number(sum(capacities, 'available_vcpus')), 'vCPU')}
           {@render stat('Available memory', capacities.length ? formatMebibytes(sum(capacities, 'available_memory_mib')) : '—')}
         </dl>
-        {#if budget > 0}
+        {#if budget > 0 && assigned != null}
           <div class="capacity-bar">
             <span>{t('Assigned vCPUs')} · {number(assigned)} / {number(budget)}</span>
             <meter aria-label={t('Assigned vCPUs')} min="0" max={budget} value={Math.min(assigned, budget)}>{number(assigned)}</meter>
@@ -221,11 +222,11 @@
 {:else}
   {#if summary.managed_vks}
     {@const service = summary.vks_global}
-    <dl class="instance-stats">
+    <MetricStrip>
       {@render stat('Ready VKS masters / total', number(service?.masters?.ready) + ' / ' + number(service?.masters?.total))}
       {@render stat('VKS worker groups', service ? number(groups.length) : '—')}
       {@render stat('Running pods', number(summary.counts?.running_pods))}
-    </dl>
+    </MetricStrip>
     {#if !error}<MasterLoad {api} {t} {updated} clusters={summary.clusters ?? []} />{/if}
 
       <section class="panel">

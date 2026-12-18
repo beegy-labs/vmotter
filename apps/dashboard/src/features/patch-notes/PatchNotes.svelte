@@ -1,4 +1,5 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
   import { onMount } from 'svelte';
   let { api, t } = $props();
@@ -69,10 +70,10 @@
   }
 </script>
 
-<header class="page-title">
+<PageHeader>
   <h1>{t(pageTitles['patch-notes'])}</h1>
   <button class="primary" type="button" disabled={busy || editing !== null} onclick={startDraft}>{t('New patch note')}</button>
-</header>
+</PageHeader>
 
 {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
 {#if notice}<p class="notice" role="status">{t(notice)}</p>{/if}
@@ -105,7 +106,7 @@
       <thead><tr><th>{t('Date')}</th><th>{t('Title')}</th><th>{t('Status')}</th><th>{t('Actions')}</th></tr></thead>
       <tbody>
         {#each notes as note (note.id)}
-          <tr><td>{note.release_date}</td><td>{note.title}</td><td>{t(note.is_published ? 'Published' : 'Draft')}</td>
+          <tr><td>{note.release_date}</td><td>{note.title}</td><td><span class="pill" class:green={note.is_published}>{t(note.is_published ? 'Published' : 'Draft')}</span></td>
             <td><button class="secondary" type="button" disabled={busy || editing !== null} onclick={() => edit(note)}>{t('Edit')}</button></td></tr>
         {:else}
           <tr><td colspan="4">{t(busy ? 'Loading…' : 'No patch notes.')}</td></tr>

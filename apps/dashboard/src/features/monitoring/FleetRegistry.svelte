@@ -1,4 +1,5 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
   import { previousPageOffset, observationLabels, observationOptions } from "../../shared/observability/observation.js";
   import HostCapacity from './HostCapacity.svelte';
@@ -253,13 +254,13 @@
   });
 </script>
 
-<header class="page-title">
+<PageHeader>
   <div>
     <h1>{t(mode === 'events' ? pageTitles['fleet-events'] : mode === 'manage' ? 'Host registration' : 'Nodes')}</h1>
     {#if region && list}<p class="muted">{region === 'unassigned' ? t('Unassigned region') : list.region_name ?? region}</p>{/if}
   </div>
   <button type="button" class="secondary" disabled={busy} onclick={() => refresh(offset)}>{t('Refresh')}</button>
-</header>
+</PageHeader>
 
 {#if error}<p role="alert" class="error">{t(error)}</p>{/if}
 <section class="panel" aria-busy={busy}>

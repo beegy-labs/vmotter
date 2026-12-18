@@ -1,4 +1,6 @@
 <script>
+  import MetricPicker from '../charts/MetricPicker.svelte';
+  import SampleDetails from '../charts/SampleDetails.svelte';
   import HistoryPeriod from '../charts/HistoryPeriod.svelte';
   import { onMount, untrack } from 'svelte';
   import { formatBytes, formatMetricNumber } from '../format/format-metrics.js';
@@ -12,11 +14,11 @@
   let historyEnd = $state(0);
   let loadedHistoryHours = $state(untrack(() => windows[0]));
   let historyLoading = $state(false);
-  let historyOpen = $state(false);
-  onMount(() => { historyOpen = standalone; });
+  let retry = $state(0);
   let historyRows = $state(null);
   let historyStatus = $state('');
   let cpuPercent = $state(null);
+  let waiting = $state(true);
   let unavailable = $state(false);
   const counters = [
     ['network_rx_bytes', 'Network RX'],
@@ -46,6 +48,7 @@
             ? values.sampled_at_ms - previous.values.sampled_at_ms
             : time - previous?.time;
           if (previous == null || elapsed > 0) {
+            waiting = !previous || elapsed > instancePlotGap;
             cpuPercent = cpuUtilization(values, previous?.values, elapsed, instancePlotGap);
             rates = Object.fromEntries(counters.map(([key]) => [
               key, counterRate(values[key], previous?.values[key], elapsed, instancePlotGap)
@@ -70,7 +73,7 @@
   $effect(() => {
     const instance = id;
     const hours = historyHours;
-    if (!historyOpen) return;
+    void retry;
     if (!hours) {
       historyStatus = 'Instance history is not enabled.';
       return;
@@ -81,7 +84,7 @@
     historyStatus = '';
     api(`/api/instances/${instance}/history?hours=${hours}`, {
       cache: 'no-store',
-      signal: cancellation.signal
+      signal: AbortSignal.any([cancellation.signal, AbortSignal.timeout(15000)])
     }).then((rows) => {
       if (!cancellation.signal.aborted) {
         historyEnd = Date.now();
@@ -96,53 +99,63 @@
     return () => cancellation.abort();
   });
 
+  function liveValue(key, operations) {
+    if (key === 'cpu') return cpuPercent == null ? '—' : formatMetricNumber(cpuPercent) + '%';
+    return rates[key] == null ? '—' : format(rates[key], operations) + '/s';
+  }
+
   function format(value, operations) {
     if (value == null) return '—';
     return operations ? formatMetricNumber(value) : formatBytes(value);
   }
 </script>
 
-<section class="instance-metrics" class:panel={standalone} class:standalone aria-label={t('Instance metrics')}>
+<section class="instance-metrics" class:panel={standalone} aria-label={t('Instance metrics')}>
   {#if !standalone}<h3>{t('Instance metrics')}</h3>{/if}
-  <div class="metrics-summary">
-    <p>{t('CPU usage')} · {cpuPercent == null ? '—' : formatMetricNumber(cpuPercent) + '%'}</p>
+  {#if unavailable || !current}
     <p class="muted" role="status">
-      {#if unavailable}
-        {t(current ? 'Showing the last available sample.' : 'Instance metrics are temporarily unavailable.')}
-      {:else if !current}
-        {t('Reading instance metrics…')}
-      {/if}
+      {t(unavailable ? (current ? 'Showing the last available sample.' : 'Instance metrics are temporarily unavailable.') : 'Reading instance metrics…')}
     </p>
-  </div>
-  {#if !standalone}{@render countersTable()}{/if}
-  <details class="history-filters" bind:open={historyOpen}>
-    <summary>{t('Usage history')}</summary>
-    <HistoryPeriod {t} {windows} bind:hours={historyHours} />
-    <p class="muted history-status" role="status">
-      {#if historyLoading}{t('Loading history…')}{:else if historyStatus}{t(historyStatus)}{/if}
-    </p>
-    {#if historyRows?.length}
+  {/if}
+  {#if current?.sampled_at_ms}
+    <small>{t('Latest sample')} · {new Date(current.sampled_at_ms).toLocaleString()}</small>
+  {/if}
+  {#if current && !unavailable && waiting}
+    <small role="status">{t('Waiting for the next sample.')}</small>
+  {/if}
+  <MetricPicker label={t('History metric')} bind:selected={historyMetric} disabled={!historyHours}
+    items={[['cpu', 'CPU usage'], ...counters].map(([key, name, operations]) => ({
+      key, label: t(name), value: liveValue(key, operations)
+    }))} />
+  <div class="history-filters">
+    {#if historyHours}
+      <div class="filter-row">
+        <HistoryPeriod {t} {windows} bind:hours={historyHours} />
+        <button type="button" class="secondary" disabled={historyLoading} onclick={() => retry++}>{t('Refresh')}</button>
+      </div>
+    {/if}
+    {#if historyLoading}
+      <p role="status">{t('Loading history…')}</p>
+    {:else if historyStatus}
+      <p role="status">{t(historyStatus)}</p>
+    {:else if historyRows?.length}
       {@const metric = counters.find(([key]) => key === historyMetric)}
       {@const label = t(metric?.[1] ?? 'CPU usage')}
       {@const latest = historyRows.at(-1).sampled_at_ms}
-      <p>{t('Latest sample')} · <time datetime={new Date(latest).toISOString()}>{new Date(latest).toLocaleString()}</time></p>
+      <div class="chart-title">
+        <strong>{label} · {historyMetric === 'cpu' ? '%' : t('Per second')}</strong>
+        <small>{t('Usage history')} · {t('Latest sample')} · <time datetime={new Date(latest).toISOString()}>{new Date(latest).toLocaleString()}</time></small>
+      </div>
       {#if historyEnd - latest > instancePlotGap}
         <p class="muted" role="status">{t('Recent samples are missing.')}</p>
       {/if}
-      <label>
-        {t('History metric')}
-        <select bind:value={historyMetric}>
-          <option value="cpu">{t('CPU usage')}</option>
-          {#each counters as [key, label]}<option value={key}>{t(label)}</option>{/each}
-        </select>
-      </label>
       {#key historyMetric}
         <HistoryChart points={instanceHistoryPoints(historyRows, historyMetric)} hours={loadedHistoryHours}
           end={historyEnd} {label} {t} maximumGap={instancePlotGap}
           format={(value) => historyMetric === 'cpu' ? formatMetricNumber(value) + '%' : format(value, metric?.[2]) + '/s'} />
       {/key}
-      <p>{t('Recorded samples')} · {historyRows.length} <small>({t('Latest 12 shown')})</small></p>
-      <div class="table-scroll"><table>
+      <SampleDetails {t} count={historyRows.length}>
+        <table>
         <thead><tr>
           <th scope="col">{t('Sample time')}</th>
           {#each counters as [, label]}<th scope="col">{t(label)}</th>{/each}
@@ -155,17 +168,21 @@
             </tr>
           {/each}
         </tbody>
-      </table></div>
+      </table>
+      </SampleDetails>
     {:else if historyRows && !historyLoading && !historyStatus}
       <p role="status">{t('No samples in this period.')}</p>
     {/if}
+  </div>
+  <details>
+    <summary>{t('Total')} · {t('Per second')}</summary>
+    {@render countersTable()}
   </details>
-  {#if standalone}{@render countersTable()}{/if}
 </section>
 
 {#snippet countersTable()}
   <div class="table-scroll"><table>
-    <thead><tr><th>{t('Metric')}</th><th>{t('Total')}</th><th>{t('Per second')}</th></tr></thead>
+    <thead><tr><th>{t('Metric')}</th><th class="numeric">{t('Total')}</th><th class="numeric">{t('Per second')}</th></tr></thead>
     <tbody>
       {#each counters as [key, label, operations] (key)}
         <tr><th scope="row">{t(label)}</th><td>{format(current?.[key], operations)}</td><td>{format(rates[key], operations)}</td></tr>
@@ -175,13 +192,14 @@
 {/snippet}
 
 <style>
-  .instance-metrics { padding: 1rem 1.2rem; border-top: 1px solid var(--line); }
-  .standalone { display: flex; flex-direction: column; }
-  .standalone details { margin: 0 0 1rem; }
-  .metrics-summary { margin-bottom: .55rem; font-variant-numeric: tabular-nums; }
-  .metrics-summary .muted, .history-status { min-height: 1.55em; }
-  td { width: 26%; font-variant-numeric: tabular-nums; }
-  details { margin-top: 1rem; }
-  summary { cursor: pointer; font-weight: 600; }
-  h3 { margin: 0 0 .5rem; }
+  .instance-metrics { padding: 1rem; min-width: 0; container-type: inline-size; background: white; }
+  .filter-row { margin: .75rem 0; align-items: end; }
+  .filter-row :global(label) { flex: 1; max-width: 15rem; grid-template-columns: minmax(0,1fr); }
+  .history-filters .filter-row :global(select) { width: 100%; }
+  .instance-metrics .filter-row button { min-height: 2.55rem; padding: .45rem .7rem; }
+  .chart-title { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem; }
+  details { border-top: 1px solid var(--line); }
+  summary { padding: .75rem 0; }
+  td, .numeric { text-align: end; font-variant-numeric: tabular-nums; }
+  h3 { margin: 0 0 .75rem; }
 </style>

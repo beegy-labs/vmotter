@@ -1,4 +1,5 @@
 <script>
+  import MetricPicker from '../../shared/charts/MetricPicker.svelte';
   import { observationLabels, observationOptions } from "../../shared/observability/observation.js";
   import { masterSample } from './master-load.js';
   import { formatBytes, formatMetricNumber, formatByteRate as speed } from '../../shared/format/format-metrics.js';
@@ -76,23 +77,20 @@
           <span class:error={!node.ready}>{t(node.ready ? 'Ready' : 'Unavailable')}</span>
           <small>{sample ? new Date(sample.time).toLocaleString() : t('Waiting for observation')}</small>
         </div>
-        <div class="metrics">
-          {#each metrics as key}
-            <button class="secondary" aria-pressed={metric === key} onclick={() => metric = key}>
-              <span>{label(key)}</span>
-              <strong>{format(key)(sample?.[key])}</strong>
-              <small>
-                {#if key === 'cpu'}
-                  {sample?.cpu != null ? (node.usedCpu / 1e9).toFixed(2) : '—'} / {node.cpu} CPU
-                {:else if key === 'memory'}
-                  {sample?.memory != null ? formatBytes(node.usedMemory) : '—'} / {formatBytes(node.memory)}
-                {:else}
-                  {t('Total')} · {formatBytes(sample?.[key === 'rxRate' ? 'rx' : 'tx'])}
-                {/if}
-              </small>
-            </button>
-          {/each}
-        </div>
+        <MetricPicker label={t('History metric')} bind:selected={metric}
+          items={metrics.map(key => ({ key, label: label(key), value: format(key)(sample?.[key]) }))}>
+          {#snippet detail(key)}
+            <small>
+              {#if key === 'cpu'}
+                {sample?.cpu != null ? (node.usedCpu / 1e9).toFixed(2) : '—'} / {node.cpu} CPU
+              {:else if key === 'memory'}
+                {sample?.memory != null ? formatBytes(node.usedMemory) : '—'} / {formatBytes(node.memory)}
+              {:else}
+                {t('Total')} · {formatBytes(sample?.[key === 'rxRate' ? 'rx' : 'tx'])}
+              {/if}
+            </small>
+          {/snippet}
+        </MetricPicker>
         {#if points.length > 1}
           {#key metric}
             <HistoryChart {points} hours={1/6} end={Math.max(updated.getTime(),points.at(-1).time)}
@@ -110,9 +108,6 @@
   article + article { border-top:1px solid var(--line) }
   .identity { display:flex; gap:.5rem 1rem; flex-wrap:wrap; align-items:baseline }
   .identity small { margin-left:auto }
-  .metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(12rem,100%),1fr)); gap:.6rem; margin:.8rem 0 }
-  .metrics button { display:grid; text-align:left; justify-content:start; gap:.3rem; padding:.8rem; white-space:normal }
-  button[aria-pressed=true] { background:#edf7f5; border-color:#176552; color:#145648 }
   strong { font-size:1.1rem; font-variant-numeric:tabular-nums }
   small { color:#526271; font-weight:400 }
   select { width:auto; max-width:50% }

@@ -1,4 +1,13 @@
 {
+  "You do not have permission to view this resource.": "このリソースを表示する権限がありません。",
+  "Node totals": "ノード合計",
+  "Below target": "目標未達",
+  "Total capacity": "総容量",
+  "Communication paths": "通信経路",
+  "No observation time": "観測時刻なし",
+  "Configured paths do not confirm traffic.": "設定された経路だけでは実際の通信は確認できません。",
+  "Clear role filter": "ロールの絞り込みを解除",
+  "Waiting for the next sample.": "次のサンプルを待っています。",
   "Choose a worker group name and a VKS subnet in this project.": "ワーカーグループ名を入力し、このプロジェクトの VKS サブネットを選択してください。",
   "Verify the VKS data subnet and the project policies before provisioning workers.": "ワーカーをプロビジョニングする前に、VKS データサブネットとプロジェクトポリシーを確認してください。",
   "Waiting for Edge to route traffic to the replacement worker": "Edge が交換先のワーカーにトラフィックを転送するまで待機中",

@@ -7,6 +7,7 @@
   let { instance, t, close } = $props();
   let dialog;
   let viewport;
+  let closeButton;
   let status = $state('Connecting');
 
   onMount(() => {
@@ -20,7 +21,16 @@
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(viewport);
+    // Keep Escape available to terminal programs while providing a keyboard exit.
+    terminal.attachCustomKeyEventHandler(event => {
+      if (event.type !== 'keydown' || !event.ctrlKey || !event.shiftKey || event.key !== 'F6') return true;
+      event.preventDefault();
+      closeButton.focus();
+      return false;
+    });
     fit.fit();
+    const resize = new ResizeObserver(() => fit.fit());
+    resize.observe(viewport);
     const url = new URL(`/api/instances/${instance.id}/ssh`, location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     url.searchParams.set('rows', terminal.rows);
@@ -47,6 +57,7 @@
     });
     return () => {
       socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+      resize.disconnect();
       socket.close();
       terminal.dispose();
     };
@@ -59,14 +70,15 @@
       <h2 id="ssh-title">SSH · {instance.name}</h2>
       <p role="status">{t(status)}</p>
     </div>
-    <button class="secondary" type="button" onclick={() => dialog.close()}>{t('Close terminal')}</button>
+    <button bind:this={closeButton} class="secondary" type="button" aria-keyshortcuts="Control+Shift+F6" title="Ctrl + Shift + F6" onclick={() => dialog.close()}>{t('Close terminal')}</button>
   </header>
   <div class="viewport" bind:this={viewport}></div>
 </dialog>
 
 <style>
   dialog { width: min(1000px, calc(100vw - 2rem)); max-width: none; padding: 1rem; }
-  header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: 1rem; }
+  header { display: flex; flex-wrap: wrap; overflow-wrap: anywhere; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: 1rem; }
+  header > div { min-width: 0; }
   h2, p { margin: 0; }
   p { margin-top: 0.25rem; }
   .viewport { height: min(60vh, 640px); padding: 0.75rem; background: #11251e; border-radius: 0.5rem; }

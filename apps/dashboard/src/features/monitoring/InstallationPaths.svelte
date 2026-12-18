@@ -61,25 +61,28 @@
       TX {rate(data.edge_bytes.tx_bytes)}
       · {new Date(data.edge_bytes.observed_at * 1000).toLocaleString()}</p>
   {/if}
-  {#if data.coverage !== 'complete'}
-    <p class="muted">{t(data.coverage === 'partial' ? 'Some links have no observations.' : 'Connection data is unavailable.')}</p>
+  {#if data.coverage === 'partial'}
+    <p class="muted">{t(data.rows.some(row => row.evidence === 'configured')
+      ? 'Configured paths do not confirm traffic.' : 'Some links have no observations.')}</p>
+  {:else if data.coverage !== 'complete'}
+    <p class="muted">{t('Connection data is unavailable.')}</p>
   {/if}
   <ul class="installation-paths">
     {#each data.rows as row (row.id)}
-      <li><button type="button" class="secondary" aria-pressed={selected?.id === row.id} onclick={() => { selected = row; }}>
-        {endpoint(row.source)} <span aria-hidden="true">{row.evidence === 'observed' ? '→' : '⇢'}</span> {endpoint(row.target)}
-        <small>{row.protocol} · {t(states[row.evidence])}</small>
-      </button></li>
+      <li>
+        <button type="button" aria-expanded={selected?.id === row.id}
+          onclick={() => { selected = selected?.id === row.id ? null : row; }}>
+          <span class="route">{endpoint(row.source)} → {endpoint(row.target)}</span>
+          <span>{row.protocol}</span>
+          <span class:observed={row.evidence === 'observed'}>{t(states[row.evidence])}</span>
+          <span aria-hidden="true">{selected?.id === row.id ? '−' : '+'}</span>
+        </button>
+        {#if selected?.id === row.id}
+          <p class="muted">{row.observed_at ? t('Latest sample') + ' · ' + new Date(row.observed_at * 1000).toLocaleString() : t('No observation time')}</p>
+        {/if}
+      </li>
     {:else}<li>{t('No matching paths')}</li>{/each}
   </ul>
-  {#if selected}
-    <div aria-live="polite">
-      <strong>{endpoint(selected.source)} → {endpoint(selected.target)}</strong>
-      <p>{t(states[selected.evidence])} · {selected.protocol}
-        {#if selected.observed_at} · {new Date(selected.observed_at * 1000).toLocaleString()}{/if}
-      </p>
-    </div>
-  {/if}
   {#if data.previous_offset != null || data.next_offset != null}
     <button class="secondary" type="button" disabled={data.previous_offset == null || busy}
       onclick={() => refresh(data.previous_offset)}>{t('Previous')}</button>
@@ -89,7 +92,18 @@
 {:else if !error}<p role="status">{t('Loading…')}</p>{/if}
 
 <style>
-  .installation-paths{list-style:none;padding:0;display:grid;gap:.45rem}
-  .installation-paths button{width:100%;text-align:start;overflow-wrap:anywhere}
-  small{display:block}
+  .installation-paths { container-type:inline-size; list-style:none; padding:0; margin:.75rem 0 0; }
+  li { border-top:1px solid var(--line); }
+  .installation-paths button {
+    display:grid; grid-template-columns:minmax(0,1fr) 4.5rem 8.375rem 1.125rem;
+    gap:.5rem; align-items:center; width:100%; text-align:start; padding:.75rem 0;
+    border:0; border-radius:0; overflow-wrap:anywhere; white-space:normal;
+  }
+  button[aria-expanded=true],button:hover { background:var(--canvas); }
+  .observed { color:var(--accent); font-weight:650; }
+  li p { padding:.5rem 0; }
+  @container (max-width:36rem) {
+    .installation-paths button { grid-template-columns:4.5rem 1fr 1.125rem; }
+    .route { grid-column:1/-1; }
+  }
 </style>

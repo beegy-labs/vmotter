@@ -1,4 +1,6 @@
 <script>
+  import MetricStrip from './shared/ui/MetricStrip.svelte';
+  import PageHeader from './shared/ui/PageHeader.svelte';
   import InstanceDetails from './features/compute/InstanceDetails.svelte';
   import { instanceState } from './features/compute/instance-state.js';
   import InstanceTable from './features/compute/InstanceTable.svelte';
@@ -158,6 +160,9 @@
       connected = false;
       role = null;
       launchKeyDialog?.close();
+      deleteDialog?.close();
+      selectedInstance = null;
+      confirmation = '';
       networkInstanceId = null;
       sshInstance = null;
       jobs = [];
@@ -355,7 +360,7 @@
   async function openSsh(instance) {
     try {
       SshTerminal ??= (await import('./features/identity/SshTerminal.svelte')).default;
-      sshInstance = instance;
+      if (connected && !projectUser && !readOnly) sshInstance = instance;
     } catch (failure) {
       error = failure.message;
     }
@@ -682,15 +687,15 @@
   <Workspace surface={ui.surface} {readOnly} {projectUser} {page} titles={pageTitles} select={selectWorkspacePage} {t} {signOut} {busy} {languagePicker}>
       {#if error}<p class="error" role="alert">{t(error, { min: passwordMin, max: passwordMax })}</p>{/if}
       {#if page === 'instances'}
-        <header class="page-title">
+        <PageHeader>
           <h1>{t('Instances')}</h1>
           <button type="button" class="primary" onclick={launch.launch}>{t("Launch instance")}</button>
-        </header>
-        <dl class="instance-stats">
+        </PageHeader>
+        <MetricStrip>
           <div><dt>{t('All instances')}</dt><dd>{standalone.length}</dd></div>
           <div><dt>{t('Ready')}</dt><dd>{readyCount}</dd></div>
           <div><dt>{t('Provisioning')}</dt><dd>{provisioningCount}</dd></div>
-        </dl>
+        </MetricStrip>
         <section class="panel" aria-label={t('All instances')}>
           <div class="list-toolbar">
             <input class="instance-search" type="search" aria-label={t('Search instances')} placeholder={t('Search by name or address')} bind:value={instanceSearch} />
@@ -703,7 +708,10 @@
           <InstanceTable rows={visibleInstances} manage allowSsh={!projectUser} {t} {adminSurface} {showDetails} {openSsh} {askDelete} {retry} {busy} {standalone} bind:instanceSearch bind:instanceStatus />
         </section>
       {:else if page === 'instance-metrics' && computing}
-        <header class="page-title"><h1>{t(pageTitles['instance-metrics'])}</h1>
+        <PageHeader>
+          <div><h1>{t(pageTitles['instance-metrics'])}</h1>
+            {#if chosenMetricVM}<p class="muted">{chosenMetricVM.name}</p>{/if}
+          </div>
           {#if chosenMetricVM}
             <label>{t('Virtual machine')}
               <select value={chosenMetricVM.id} onchange={e => metricId = e.currentTarget.value}>
@@ -711,7 +719,7 @@
               </select>
             </label>
           {/if}
-        </header>
+        </PageHeader>
         {#if chosenMetricVM}
           {#key chosenMetricVM.id}<InstanceMetrics windows={ui?.history_windows_hours} id={chosenMetricVM.id} {api} {t} standalone />{/key}
         {:else}<p class="empty muted">{t('No instances yet.')}</p>{/if}
@@ -724,7 +732,7 @@
       {:else if page === 'vks-access'}
         <WorkerGroup {api} {t} scoped historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
       {:else if page === 'log-storage-status' && observing}
-        <header class="page-title"><h1>{t('Log storage status')}</h1></header>
+        <PageHeader><h1>{t('Log storage status')}</h1></PageHeader>
         <LogStorageStatus {api} {t} />
       {:else if page === 'monitoring' && management}
         <Monitoring {api} {t} />
@@ -771,16 +779,16 @@
           })}
         {/key}
       {:else if page === 'jobs'}
-        <header class="page-title">
+        <PageHeader>
           <div><h1>{t(pageTitles.jobs)}</h1><p class="muted">{t("Track instance creation and deletion.")}</p></div>
           <button type="button" class="secondary" onclick={() => refresh(true)} disabled={refreshing}>{t("Refresh")}</button>
-        </header>
+        </PageHeader>
         <section class="panel">
           <div class="list-toolbar">
             <label>{t('Search tasks')}<input type="search" bind:value={taskSearch} /></label>
             <label>{t('Status')}<select bind:value={taskStatus}>
               <option value="">{t('All')}</option>
-              {#each taskStatuses as status (status)}<option value={status}>{t(status)}</option>{/each}
+              {#each taskStatuses as status (status)}<option value={status}>{t(status)} · {jobs.filter(job => instanceState(job) === status).length}</option>{/each}
             </select></label>
             <small>{filteredTasks.length} / {jobs.length}</small>
           </div>
@@ -803,7 +811,7 @@
       {:else if page === 'balancer-form' && balancers.balancer}
         <BalancerForm {t} {busy} {domainSettings} closeBalancerForm={balancers.closeBalancerForm} saveBalancer={balancers.saveBalancer} addBalancerTarget={balancers.addBalancerTarget} {balancerGuests} {maxBalancerTargets} bind:balancer={balancers.balancer} />
       {:else if page === 'domains'}
-        <header class="page-title"><div><h1>{t("Domains")}</h1><p class="muted">{t("Default names for new instances.")}</p></div></header>
+        <PageHeader><div><h1>{t("Domains")}</h1><p class="muted">{t("Default names for new instances.")}</p></div></PageHeader>
         <section class="panel">
           <div class="panel-heading"><h2>{t("Instance DNS")}</h2></div>
           <form class="create-form domain-form" onsubmit={saveDomainSettings}>
@@ -833,11 +841,11 @@
         </section>
         <CloudflareDns {api} {t} defaultRegion={domainSettings?.default_dns_region} changed={async () => { domainSettings = await api('/api/settings/domains'); }} />
       {:else if page === 'network-settings' && management}
-        <header class="page-title"><h1>{t('Network settings')}</h1></header>
+        <PageHeader><h1>{t('Network settings')}</h1></PageHeader>
         {#if !managedVpc}<GuestNetwork {api} {t} />{/if}
         {#key managedVpc}<InternalNetwork {api} {t} initialVpc={managedVpc} />{/key}
       {:else if page === 'port-verification' && management}
-        <header class="page-title"><h1>{t('Port verification')}</h1></header>
+        <PageHeader><h1>{t('Port verification')}</h1></PageHeader>
         <NetworkEvidence {api} {t} manage />
       {:else if page === 'ssh-keys'}
         <SshAccess {api} {t} instances={networkTargets} managedOnly={projectUser} bind:id={sshAccessInstanceId} />
@@ -846,10 +854,10 @@
       {:else if page === 'account'}
         <Account {t} {changePassword} {passwordMax} {passwordMin} {busy} bind:currentPassword bind:newPassword bind:confirmPassword />
       {:else}
-        <header class="page-title">
+        <PageHeader>
           <div><h1>{t("Access rules")}</h1><p class="muted">{t("Connect to VMs through a web hostname or a public TCP endpoint.")}</p></div>
           <button type="button" class="secondary" onclick={openEdge}>{t("Refresh status")}</button>
-        </header>
+        </PageHeader>
         {#if edge}
           {#if edge.ssh_ingress && edge.ssh_ports?.length}
             <section class="panel">
@@ -862,6 +870,9 @@
                   </select></label>
                   <label>TCP<select bind:value={sshPort}>{#each edge.ssh_ports as port}<option value={port}>{port} → 22</option>{/each}</select></label>
                 </div>
+                {#if sshVm}
+                  <p class="muted">{edge.ssh_ingress}:{sshPort} → {eligibleGuests.find(guest => guest.result.id === sshVm)?.name ?? sshVm}:22</p>
+                {/if}
                 <div><button class="primary" disabled={busy || !sshVm || edge.policy.tcp.some(rule => rule.public === edge.ssh_ingress + ':' + sshPort)}>{t('Add route')}</button></div>
               </form>
             </section>

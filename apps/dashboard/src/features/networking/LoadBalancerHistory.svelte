@@ -1,9 +1,10 @@
 <script>
+  import SampleDetails from '../../shared/charts/SampleDetails.svelte';
   import HistoryPeriod from '../../shared/charts/HistoryPeriod.svelte';
   import { onMount, untrack } from 'svelte';
   import { formatBytes, formatMetricNumber } from '../../shared/format/format-metrics.js';
   import HistoryChart from '../../shared/charts/HistoryChart.svelte';
-  import { periodResponseRate, legacyHistoryWindows, trafficHistoryPoints, trafficPlotGap } from '../../shared/charts/history-series.js';
+  import { trafficWindow, periodResponseRate, legacyHistoryWindows, trafficHistoryPoints, trafficPlotGap } from '../../shared/charts/history-series.js';
   let { api, id, t, windows = legacyHistoryWindows, endpoint = null, expanded = false } = $props();
   let open = $state(false);
   onMount(() => { open = expanded; });
@@ -69,6 +70,11 @@
       </label>
     {/if}
     {#if samples.length}
+      {@const period = trafficWindow(samples, end)}
+      {#if period}
+        <small>{t('Latest sample')} · {new Date(period.latest).toLocaleString()}</small>
+        {#if period.missing}<p role="status">{t('Recent samples are missing.')}</p>{/if}
+      {/if}
       <p>{t('Observed minutes')} · {t('5xx rate')} · {rate == null ? '—' : formatMetricNumber(rate) + '%'}
         {#if samples.every(row => row.requests === 0)}({t('No requests')}){/if}
       </p>
@@ -82,15 +88,16 @@
         <HistoryChart points={trafficHistoryPoints(rows, selectedHost, metric)} {hours} {end}
           label={t(labels[metric])} {t} {format} maximumGap={trafficPlotGap} />
       {/key}
-      <p>{t('Recorded samples')} · {samples.length} <small>({t('Latest 12 shown')})</small></p>
-      <div class="table-scroll"><table>
+      <SampleDetails {t} count={samples.length}>
+        <table>
         <thead><tr><th scope="col">{t('Sample time')}</th><th scope="col">{t('Hostname')}</th><th scope="col">{t('Requests')}</th><th scope="col">5xx</th><th scope="col">RX</th><th scope="col">TX</th></tr></thead>
         <tbody>
-          {#each samples.slice(0, 12) as row (`${row.window_start}:${row.hostname}`)}
+          {#each [...samples].sort((a, b) => b.window_start - a.window_start).slice(0, 12) as row (`${row.window_start}:${row.hostname}`)}
             <tr><td>{new Date(row.window_start * 1000).toLocaleString()}</td><td>{row.hostname}</td><td>{row.requests}</td><td>{row.errors_5xx}</td><td>{formatBytes(row.received_bytes)}</td><td>{formatBytes(row.sent_bytes)}</td></tr>
           {/each}
         </tbody>
-      </table></div>
+      </table>
+      </SampleDetails>
     {:else}
       <p role="status">{t('No observed traffic in this period.')}</p>
     {/if}

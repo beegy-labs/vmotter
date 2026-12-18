@@ -1,14 +1,19 @@
 <script>
+  import { onMount } from 'svelte';
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import LogStorageStatus from './LogStorageStatus.svelte';
   let { api, t } = $props();
   let overview = $state(null);
   let count = $state(0);
   let enabled = $state(true);
   let days = $state(3);
+  let loading = $state(false);
   let saving = $state(false);
   let error = $state('');
 
   async function load() {
+    if (loading || saving) return;
+    loading = true;
     try {
       const next = await api('/api/monitoring');
       if (!overview || count === overview.vm_count) count = next.vm_count;
@@ -20,11 +25,14 @@
       error = '';
     } catch (failure) {
       error = failure.message;
+    } finally {
+      loading = false;
     }
   }
 
   async function saveLogs(event) {
     event.preventDefault();
+    if (saving || loading) return;
     if (!overview.applied_logs || !enabled || days < overview.applied_logs.days) {
       if (!window.confirm(t('Logs discarded or expired under this policy cannot be recovered. Continue?'))) return;
     }
@@ -45,6 +53,7 @@
 
   async function save(event) {
     event.preventDefault();
+    if (saving || loading) return;
     saving = true;
     error = '';
     try {
@@ -61,18 +70,16 @@
     }
   }
 
-  $effect(() => {
-    void load();
-  });
+  onMount(() => { void load(); });
 </script>
 
-<header class="page-title">
+<PageHeader>
   <div><h1>{t('Log storage & gateways')}</h1></div>
-  <button type="button" class="secondary" onclick={load} disabled={saving}>{t('Refresh')}</button>
-</header>
+  <button type="button" class="secondary" onclick={load} disabled={saving || loading}>{t('Refresh')}</button>
+</PageHeader>
 
 <LogStorageStatus {api} {t} />
-{#if error}<p role="alert">{error}</p>{/if}
+{#if error}<p class="error" role="alert">{t(error)}</p>{/if}
 {#if overview}
   {#if overview.deployment_error}<p role="alert">{t(overview.deployment_error)}</p>{/if}
   <section class="panel policy">
@@ -90,9 +97,9 @@
         {/if}
       </div>
       <form class="log-controls" onsubmit={saveLogs}>
-        <label>{t('Store incoming logs')} <input type="checkbox" role="switch" bind:checked={enabled} disabled={saving} /> {t(enabled ? 'On' : 'Off')}</label>
-        <label>{t('Retention in days')} <input type="number" min="1" max="30" step="1" required bind:value={days} disabled={saving} /></label>
-        <button class="primary" disabled={saving || (overview.log_policy_requested && enabled === overview.logs.enabled && days === overview.logs.days)}>{t('Save')}</button>
+        <label>{t('Store incoming logs')} <input type="checkbox" role="switch" bind:checked={enabled} disabled={saving || loading} /> {t(enabled ? 'On' : 'Off')}</label>
+        <label>{t('Retention in days')} <input type="number" min="1" max="30" step="1" required bind:value={days} disabled={saving || loading} /></label>
+        <button class="primary" disabled={saving || loading || (overview.log_policy_requested && enabled === overview.logs.enabled && days === overview.logs.days)}>{t('Save')}</button>
       </form>
       <p class="muted">{t('After deployment, active gateways discard new logs when off. Existing logs expire in the background. Traces are unchanged.')}</p>
     {:else}
@@ -107,16 +114,16 @@
       <label>
         {t('Managed monitoring VMs')}
         <input type="number" min="0" max={overview.max_vms} step="1" required
-          bind:value={count} disabled={saving || !overview.region || !overview.max_vms} />
+          bind:value={count} disabled={saving || loading || !overview.region || !overview.max_vms} />
       </label>
       <p class="muted">{t('Set the count to zero to use the existing configuration. Previously provisioned VMs are retained.')}</p>
       <button type="submit" class="primary"
-        disabled={saving || !overview.region || !overview.max_vms || count === overview.vm_count}>{t('Save')}</button>
+        disabled={saving || loading || !overview.region || !overview.max_vms || count === overview.vm_count}>{t('Save')}</button>
     </form>
   </section>
   {#if overview.machines.length}
     <section class="panel">
-      <table>
+      <div class="table-scroll"><table>
         <thead><tr><th>{t('Role')}</th><th>{t('Node')}</th><th>{t('Status')}</th><th>{t('Private DNS')}</th></tr></thead>
         <tbody>
           {#each overview.machines as machine (machine.slot)}
@@ -128,13 +135,13 @@
             </tr>
           {/each}
         </tbody>
-      </table>
+      </table></div>
     </section>
   {/if}
 {/if}
 
 <style>
-  .policy { padding: 1.3rem; display:grid; gap:1rem }
+  .policy { padding: 1rem; display:grid; gap:1rem }
   .applied { display:flex; flex-wrap:wrap; gap:.65rem; align-items:center; color:var(--muted) }
   .log-controls { padding:1rem; background:var(--canvas); border-radius:.65rem }
   .log-controls button { margin-left:auto }

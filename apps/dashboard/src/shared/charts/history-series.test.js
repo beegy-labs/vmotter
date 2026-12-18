@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { periodResponseRate, instanceHistoryPoints, instancePlotGap, splitHistory, trafficHistoryPoints, trafficPlotGap } from './history-series.js';
+import { trafficWindow, periodResponseRate, instanceHistoryPoints, instancePlotGap, splitHistory, trafficHistoryPoints, trafficPlotGap } from './history-series.js';
 
 test('VM history distinguishes idle, resets, duplicate timestamps, and missing samples', () => {
   const sample = (time, bytes) => ({ sampled_at_ms: time, network_rx_bytes: bytes });
@@ -44,4 +44,11 @@ test('period 5xx rate weights observed minutes by request count', () => {
   assert.equal(periodResponseRate([minute(0, 0)]), null);
   assert.equal(periodResponseRate([minute(1, null)]), null);
   assert.equal(periodResponseRate([]), null);
+});
+
+test('traffic freshness allows the current and last completed minute, regardless of order', () => {
+  const rows = [{ window_start: 30 }, { window_start: 60 }, { window_start: null }];
+  assert.equal(trafficWindow([], 180000), null);
+  assert.deepEqual(trafficWindow(rows, 180000), { latest: 60000, missing: false });
+  assert.equal(trafficWindow(rows.reverse(), 180001).missing, true);
 });

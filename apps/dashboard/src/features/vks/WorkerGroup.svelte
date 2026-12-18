@@ -1,11 +1,13 @@
 <script>
+  import { sumMeasurements } from '../../shared/format/format-metrics.js';
+  import MetricStrip from '../../shared/ui/MetricStrip.svelte';
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import KubectlAccess from './KubectlAccess.svelte';
   import InstanceMetrics from '../../shared/observability/InstanceMetrics.svelte';
 
   let monitoredNode = $state(null);
-  let view = $state('groups');
   let groups = $state([]);
   let groupName = $state('default');
   let newName = $state('');
@@ -27,6 +29,7 @@
   let title = $state(null);
 
   let { api, t, scoped = false, historyWindows, maxDesired = 2147483647 } = $props();
+  let view = $state(untrack(() => scoped ? 'access' : 'groups'));
   let state = $state(null);
   let update = $state(null);
   let upgradeTarget = $state('');
@@ -89,6 +92,7 @@
       upgradeStages = null;
     }
     view = next;
+    if (next === 'groups' && !state) void refresh();
     await tick();
     title?.focus();
   }
@@ -121,8 +125,8 @@
   }
 
   onMount(() => {
-    void refresh();
-    const timer = setInterval(() => { if (!busy) void refresh(); }, 10000);
+    if (view !== 'access') void refresh();
+    const timer = setInterval(() => { if (!busy && view !== 'access') void refresh(); }, 10000);
     return () => clearInterval(timer);
   });
 
@@ -221,9 +225,9 @@
   }
 </script>
 
-<header class="page-title">
+<PageHeader>
   <h1 bind:this={title} tabindex="-1">{t({
-    groups: pageTitles['worker-group'], access: 'kubectl', overview: 'Worker group', create: 'Create worker group', scale: 'Add workers', update: 'Update workers'
+    groups: pageTitles['worker-group'], access: scoped ? pageTitles['vks-access'] : 'kubectl', overview: 'Worker group', create: 'Create worker group', scale: 'Add workers', update: 'Update workers'
   }[view])}</h1>
   {#if view === 'groups'}
     <div class="action-list">
@@ -234,7 +238,7 @@
       <button class="primary" disabled={!canConfigure || !availableReleases.length || refreshing} onclick={() => open('create')}>{t('Create worker group')}</button>
     </div>
   {:else if view !== 'overview'}
-    <button class="secondary" type="button" disabled={busy} onclick={() => open(['create','access'].includes(view) ? 'groups' : 'overview')}>{t('Back to workers')}</button>
+    <button class="secondary" type="button" disabled={busy} onclick={() => open(['create','access'].includes(view) ? 'groups' : 'overview')}>{t(scoped && view === 'access' ? 'Worker groups' : 'Back to workers')}</button>
   {:else if state}
     <div class="action-list">
       <button class="secondary" onclick={() => open('groups')}>{t('Worker groups')}</button>
@@ -251,35 +255,48 @@
       {/if}
     </div>
   {/if}
-</header>
+</PageHeader>
 
-{#if error || refreshError}<p class="error" role="alert">{t(error || refreshError)}</p>{/if}
-{#if !state}
+{#if view !== 'access' && (error || refreshError)}<p class="error" role="alert">{t(error || refreshError)}</p>{/if}
+{#if view === 'access'}
+  <KubectlAccess {api} {t} endpoint={cluster?.endpoint} projectAccess={cluster?.project_access} vpcAccess={scoped} />
+{:else if !state}
   {#if refreshError}
     <button class="secondary" type="button" disabled={refreshing} onclick={refresh}>{t('Refresh')}</button>
   {:else}
     <p class="muted" role="status">{t('Loading workers…')}</p>
   {/if}
-{:else if view === 'access'}
-  <KubectlAccess {api} {t} endpoint={cluster?.endpoint} projectAccess={cluster?.project_access} vpcAccess={scoped} />
 {:else if view === 'groups'}
-  <dl class="worker-overview">
+  <MetricStrip>
     {#if !scoped}
       <div><dt>NodePool</dt><dd>{cluster?.node_pool ?? '—'}</dd></div>
       <div><dt>{t('Control plane version')}</dt><dd>{cluster?.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
     {/if}
     <div><dt>{t('Worker groups')}</dt><dd>{groups.length}</dd></div>
-    <div><dt>{t('Workers ready')}</dt><dd>{cluster?.reachable ? groups.reduce((n,g) => n+g.ready,0) : '—'} / {groups.reduce((n,g) => n+g.desired,0)}</dd></div>
-  </dl>
+    <div><dt>{t('Workers ready')}</dt><dd>{cluster?.reachable ? (groups.length ? sumMeasurements(groups, 'ready') ?? '—' : 0) : '—'} / {groups.length ? sumMeasurements(groups, 'desired') ?? '—' : 0}</dd></div>
+  </MetricStrip>
   <section class="panel">
     <div class="panel-heading"><h2>{t('Worker groups')}</h2><button class="secondary" disabled={refreshing} onclick={refresh}>{t('Refresh')}</button></div>
     {#each groups as entry (entry.id ?? entry.name)}
+      {@const observed = cluster?.reachable && Number.isInteger(entry.ready)}
+      {@const complete = observed && entry.desired > 0 && entry.ready === entry.desired}
       <button class="group-entry" disabled={refreshing} onclick={() => selectGroup(entry.name)}>
         <strong>{qualifiedName(entry)}</strong>
         <span>Kubernetes {releases[entry.release_id]?.kubernetes ?? entry.release_id}</span>
         <span>{entry.vcpus ?? '—'} vCPU · {entry.memory_mib ? entry.memory_mib / 1024 : '—'} GiB</span>
-        <span class="pill status-pill" class:green={entry.desired > 0 && cluster?.reachable && entry.ready === entry.desired}>
-          {#if entry.retiring}{t('Worker cleanup in progress')}{:else if entry.desired === 0}{t('No workers requested')}{:else}{t('Ready')} {cluster?.reachable ? entry.ready : '—'} / {entry.desired}{/if}
+        <span class="pill status-pill" class:green={complete && !entry.retiring}
+          class:below={!entry.retiring && observed && entry.ready < entry.desired}>
+          {#if entry.retiring}
+            {t('Worker cleanup in progress')}
+          {:else if !Number.isInteger(entry.desired)}
+            {t('Unverified')} {observed ? entry.ready : '—'} / —
+          {:else if entry.desired === 0}
+            {t('No workers requested')}
+          {:else if !observed}
+            {t('Unverified')} — / {entry.desired}
+          {:else}
+            {t(complete ? 'Ready' : entry.ready < entry.desired ? 'Below target' : 'Workers ready')} {entry.ready} / {entry.desired}
+          {/if}
         </span>
         <span aria-hidden="true">›</span>
       </button>
@@ -413,7 +430,7 @@
     <p role="status">{t(group.retirement_error ?? 'Worker cleanup in progress')}</p>
   {/if}
   {#if cluster?.configured}
-    <dl class="worker-overview">
+    <MetricStrip>
       {#if !scoped}
         <div><dt>NodePool</dt><dd>{cluster.node_pool}</dd></div>
         <div><dt>{t('Control plane version')}</dt><dd>{cluster.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
@@ -423,7 +440,7 @@
         <div><dt>{t('Workers ready')}</dt><dd>{cluster.reachable ? ready : '—'} / {group.desired_count}</dd></div>
         <div><dt>{t('Worker data network')}</dt><dd>{group.subnet_id ? (subnets.find((subnet) => subnet.id === group.subnet_id)?.name ?? group.subnet_id) : t('Default VKS network')}</dd></div>
       {/if}
-    </dl>
+    </MetricStrip>
   {/if}
   {#if update && group?.template_id}
     {@const total = update.releases.length}
@@ -470,7 +487,7 @@
               </tr>
               {#if monitoredNode === node.id && !node.deletion_state}
                 <!-- svelte-ignore a11y_no_redundant_roles -->
-                <tr class="worker-metrics" role="row"><td role="cell" colspan="6"><InstanceMetrics windows={historyWindows} id={node.id} {api} {t} /></td></tr>
+                <tr class="worker-metrics" role="row"><td role="cell" colspan={scoped ? 5 : 6}><InstanceMetrics windows={historyWindows} id={node.id} {api} {t} /></td></tr>
               {/if}
             {/each}
           </tbody>
@@ -496,27 +513,23 @@
 <style>
   .group-title { margin-bottom: .7rem; }
   .group-entry { display: grid; align-items: center; text-align: left; grid-template-columns: 1.2fr 1fr 1fr auto auto; gap: 1rem; padding: 1.2rem; width: 100%; border: 0; border-radius: 0; border-bottom: 1px solid var(--line); white-space: normal; font-weight: 500; }
+  .group-entry .below { color: #804400; background: #fff2d9; }
+  .group-entry .pill { white-space: normal; justify-self: start; }
   .group-entry:hover { background: #f5fbf7; }
   .group-entry strong { color: var(--accent); font-size: 1rem; overflow-wrap: anywhere; }
   @media(max-width: 850px) {
     .group-entry { grid-template-columns: 1fr auto; gap: .6rem; }
     .group-entry span:last-child { display: none; }
   }
-  h1:focus { outline: none; }
-  .worker-overview {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
-    margin: 0 0 1rem;
-    border: 1px solid var(--line);
-    border-radius: var(--radius);
-    background: #fff;
+  @media(max-width: 480px) {
+    .group-entry { grid-template-columns: minmax(0,1fr); gap: .35rem; padding: 1rem; }
   }
-  .worker-overview div { padding: .85rem 1rem; }
-  .worker-overview dt { font-size: .78rem; color: var(--muted); }
-  .worker-overview dd { margin: .2rem 0 0; font-size: 1rem; font-weight: 700; }
+  h1:focus { outline: none; }
   .worker-update { padding: .75rem 1rem; }
   .worker-update small { display: block; }
   .worker-count { max-width: 11rem; }
+  .worker-metrics > td { padding: 0; background: var(--canvas); }
+  .worker-actions button[aria-expanded=true] { border-color: var(--accent); color: var(--accent); }
   .worker-name { min-width: 10rem; overflow-wrap: anywhere; }
   .mobile-label { display: none; }
 

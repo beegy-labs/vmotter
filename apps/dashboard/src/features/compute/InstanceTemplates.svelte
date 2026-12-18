@@ -1,4 +1,5 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
   import { onMount, tick } from 'svelte';
 
@@ -72,7 +73,7 @@
   }
 </script>
 
-<header class="page-title">
+<PageHeader>
   <div>
     <h1>{t(draft ? (draft.id ? 'Edit template' : 'New template') : pageTitles['templates'])}</h1>
     {#if !draft}<p class="muted">{t('Set the images and sizes available when launching an instance.')}</p>{/if}
@@ -82,7 +83,7 @@
   {:else}
     <button type="button" class="primary" disabled={busy || !images.length} onclick={() => edit()}>{t('New template')}</button>
   {/if}
-</header>
+</PageHeader>
 
 {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
 {#if notice}<p class="notice" role="status">{t(notice)}</p>{/if}

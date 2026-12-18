@@ -1,4 +1,5 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { previousPageOffset, observationLabels, observationOptions } from "../../shared/observability/observation.js";
   import WorkerGroupCapacityTable from "../../shared/ui/WorkerGroupCapacityTable.svelte";
   import SiteInventory from './SiteInventory.svelte';
@@ -364,7 +365,7 @@
   });
 </script>
 
-<header class="page-title">
+<PageHeader>
   <div>
     <h1>{t('Fleet overview')}</h1>
     {#if summary?.observed_at}
@@ -391,7 +392,7 @@
     {/if}
     <button class="secondary" type="button" onclick={refresh} disabled={busy}>{t('Refresh')}</button>
   </div>
-</header>
+</PageHeader>
 
 {#if summaryError}<p role="alert" class="error">{t(summaryError)}</p>{/if}
 {#if summary && states[summary.cluster_state]}

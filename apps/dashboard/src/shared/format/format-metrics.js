@@ -2,7 +2,7 @@ const formatter = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
 const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
 
 export function formatBytes(bytes) {
-  if (bytes == null) return '—';
+  if (!Number.isFinite(bytes)) return '—';
   let unit = 0;
   while (bytes >= 1024 && unit < units.length - 1) {
     bytes /= 1024;
@@ -12,17 +12,22 @@ export function formatBytes(bytes) {
 }
 
 export function formatMetricNumber(value) {
-  return formatter.format(value);
+  return Number.isFinite(value) ? formatter.format(value) : '—';
 }
 
 export function formatNullableNumber(value) {
-  return value == null ? '—' : value.toLocaleString();
+  return !Number.isFinite(value) ? '—' : value.toLocaleString();
 }
 
 export function formatByteRate(value) {
-  return value == null ? '—' : formatBytes(value) + '/s';
+  return !Number.isFinite(value) ? '—' : formatBytes(value) + '/s';
 }
 
 export function formatMebibytes(value) {
   return formatBytes(value == null ? null : value * 1048576);
+}
+
+export function sumMeasurements(rows, key) {
+  if (!rows.length || !rows.every(row => Number.isFinite(row[key]))) return null;
+  return rows.reduce((total, row) => total + row[key], 0);
 }

@@ -1,4 +1,5 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
   import DeviceKeys from './DeviceKeys.svelte';
   let { api, t, instances, managedOnly = false, id = $bindable('') } = $props();
@@ -37,10 +38,10 @@
     }
   }
 </script>
-<header class="page-title"><h1>{t(pageTitles['ssh-keys'])}</h1></header>
+<PageHeader><h1>{t(pageTitles['ssh-keys'])}</h1></PageHeader>
 {#if !managedOnly}
 <section class="panel">
-  <div class="panel-heading"><h2>{t('SSH authentication')}</h2></div>
+  <div class="panel-heading"><h2>{t(mode === 'key' ? 'SSH keys' : 'One-time password')}</h2></div>
   <form class="create-form launch-form" onsubmit={save}>
     <label>{t('Target VM')}
       <select required bind:value={id} onchange={reset} disabled={busy}>

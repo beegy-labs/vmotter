@@ -1,4 +1,5 @@
 <script>
+  import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
   import { onMount } from 'svelte';
   let { api, t } = $props();
@@ -54,10 +55,10 @@
   });
 </script>
 
-<header class="page-title">
+<PageHeader>
   <div><h1>{t(pageTitles['connectivity'])}</h1></div>
   <button class="secondary" onclick={refresh} disabled={loading}>{t('Refresh')}</button>
-</header>
+</PageHeader>
 
 {#if error}
   <p class="error" role="alert">{t(error)}</p>
