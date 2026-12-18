@@ -12,7 +12,7 @@ use rustls::{
 use serde::Deserialize;
 use std::{fs::File, io::BufReader, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Semaphore};
-use tokio_rustls::TlsAcceptor;
+pub use tokio_rustls::TlsAcceptor as Acceptor;
 
 #[derive(Clone)]
 pub struct VerifiedCertificate(pub [u8; 32]);
@@ -25,7 +25,7 @@ pub struct TlsSettings {
     private_key: PathBuf,
 }
 
-pub fn acceptor(settings: TlsSettings) -> Result<TlsAcceptor> {
+pub fn acceptor(settings: TlsSettings) -> Result<Acceptor> {
     let provider = Arc::new(default_provider());
     let mut ca = BufReader::new(File::open(settings.ca_certificate).context("open management CA")?);
     let mut roots = RootCertStore::empty();
@@ -44,10 +44,10 @@ pub fn acceptor(settings: TlsSettings) -> Result<TlsAcceptor> {
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(chain, key)?;
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    Ok(Acceptor::from(Arc::new(config)))
 }
 
-pub async fn serve(listener: TcpListener, router: Router, tls: TlsAcceptor) -> std::io::Result<()> {
+pub async fn serve(listener: TcpListener, router: Router, tls: Acceptor) -> std::io::Result<()> {
     let connections = Arc::new(Semaphore::new(128));
     loop {
         let (stream, _) = listener.accept().await?;

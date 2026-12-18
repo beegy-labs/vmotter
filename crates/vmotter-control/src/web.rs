@@ -1,6 +1,7 @@
 mod installation;
 mod patch_notes;
 mod startup;
+mod observation_policy;
 use startup::{Startup, load_startup};
 mod edge_routes;
 use edge_routes::{
@@ -163,6 +164,7 @@ struct Config {
     #[serde(default)]
     shared_observations: bool,
     monitoring: Option<monitoring::Settings>,
+    observation_master: Option<observation_policy::Settings>,
     #[serde(default)]
     ssh_config: Option<PathBuf>,
     workers: BTreeMap<String, Worker>,
@@ -228,6 +230,7 @@ struct App {
     managed_ssh: Option<Arc<ssh::Access>>,
     cloudflare: Option<Arc<cloudflare::Integration>>,
     auth: Arc<Auth>,
+    observation_master: Option<Arc<observation_policy::Master>>,
 }
 
 impl App {
@@ -280,7 +283,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         "bind the dashboard to loopback and use an SSH tunnel or an HTTPS proxy"
     );
     let Startup {
-        config,
+        mut config,
         config_path,
         edge_token,
         managed_ssh,
@@ -320,6 +323,8 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         "Gateway DNS publication requires the Cloudflare credential key"
     );
     let auth = Arc::new(Auth::from_env(config.shared_observations)?);
+    let observation_master = config.observation_master.take()
+        .map(|settings| settings.prepare(auth.viewer_fingerprint())).transpose()?;
     let app = App {
         log_storage: Arc::default(),
         fleet: Arc::default(),
@@ -345,6 +350,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         managed_ssh,
         cloudflare,
         auth: auth.clone(),
+        observation_master: observation_master.as_ref().map(|(master, _, _)| master.clone()),
     };
     let telemetry = telemetry::provider();
     let tracer = telemetry
@@ -616,6 +622,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                         .merge(observation.clone())
                 };
                 let api = if surface == "admin" { api } else { api.merge(project_compute.clone()) };
+                let api = api.route("/monitor-token", post(observation_policy::issue_token));
                 let api = match &tracer {
                     Some(tracer) => api.route_layer(from_fn_with_state(tracer.clone(), telemetry::trace_request)),
                     None => api,
@@ -663,7 +670,15 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             let listener = TcpListener::bind(bind).await?;
             eprintln!("VMOtter listening on {bind}");
             task::spawn(installation::master_loop(app));
-            axum::serve(listener, router).await?;
+            if let Some((master, address, tls)) = observation_master {
+                let management = TcpListener::bind(address).await?;
+                tokio::select! {
+                    result = observation_policy::serve(master, management, tls) => result?,
+                    result = axum::serve(listener, router) => result?,
+                }
+            } else {
+                axum::serve(listener, router).await?;
+            }
             Ok(())
         })
 }

@@ -1,7 +1,4 @@
-use crate::{
-    sync::{Policy, PolicySync, now_ms},
-    tls::VerifiedCertificate,
-};
+use crate::sync::{Policy, PolicySync, now_ms};
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State, rejection::JsonRejection},
@@ -14,6 +11,7 @@ use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 use vmotter_monitor::storage::{MetricSeries, MetricsStore, StorageError};
+use vmotter_observation::tls::VerifiedCertificate;
 use vmotter_observation::{
     Ingest, MAX_BODY_BYTES, Sample,
     history::{Window, bucket},

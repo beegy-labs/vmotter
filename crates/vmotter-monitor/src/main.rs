@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 use vmotter_monitor::storage::{ConnectionSettings, MetricsStore};
 mod api;
 mod sync;
-mod tls;
+use vmotter_observation::tls;
 
 use vmotter_observation::{MAX_BODY_BYTES, MAX_RECORDS, VERSION};
 

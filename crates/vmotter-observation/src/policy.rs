@@ -52,6 +52,8 @@ pub struct SessionGrant {
     pub valid_until_ms: u64,
     pub installation: BTreeSet<Scope>,
     pub projects: HashMap<Uuid, BTreeSet<Scope>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub all_projects: BTreeSet<Scope>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -158,7 +160,9 @@ impl Snapshot {
             .ok_or(Denied::Identity)?;
         let grants = match (claims.scope_type, claims.project_id) {
             (ScopeType::Installation, None) => Some(&grant.installation),
-            (ScopeType::Project, Some(project)) => grant.projects.get(&project),
+            (ScopeType::Project, Some(project)) => {
+                grant.projects.get(&project).or(Some(&grant.all_projects))
+            }
             _ => None,
         };
         if !claims.scopes.contains(&scope) || !grants.is_some_and(|scopes| scopes.contains(&scope))
@@ -194,6 +198,7 @@ mod tests {
                     permission_version: 1,
                     valid_until_ms: 61_000,
                     installation: BTreeSet::new(),
+                    all_projects: BTreeSet::new(),
                     projects: HashMap::from([(project, [Scope::Metrics].into())]),
                 },
             )]),
@@ -244,4 +249,37 @@ mod tests {
             Err(Denied::Identity)
         );
     }
+}
+
+/// Complete policy response from Master to a registered Monitor.
+#[derive(Serialize, Deserialize)]
+pub struct Policy {
+    #[serde(flatten)]
+    pub snapshot: Snapshot,
+    pub keys: HashMap<String, [u8; 32]>,
+    pub metrics_access: HashMap<Uuid, MetricsAccess>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MetricsAccess {
+    pub metrics: bool,
+    pub history: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Lease {
+    pub issued_at_ms: u64,
+    pub valid_until_ms: u64,
+    pub source_id: String,
+    pub monitor_origins: Vec<String>,
+    pub collection_interval_ms: u64,
+    pub instances: Vec<Resource>,
+    pub host: Option<Resource>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Resource {
+    pub resource_id: Uuid,
+    pub generation: u64,
+    pub store_metrics: bool,
 }

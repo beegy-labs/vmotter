@@ -26,3 +26,5 @@ opentelemetry-otlp = { version = "0.33.1", default-features = false, features = 
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
 vmotter-worker = { path = "../vmotter-worker" }
 vmotter-edge = { path = "../vmotter-edge" }
+ring = "0.17"
+vmotter-observation = { path = "../vmotter-observation", features = ["management-tls"] }

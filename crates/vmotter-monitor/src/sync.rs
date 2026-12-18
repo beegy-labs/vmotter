@@ -1,10 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use reqwest::{Certificate, Client, Identity, Url};
 use serde::Deserialize;
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 use uuid::Uuid;
-use vmotter_observation::policy::Snapshot;
+pub use vmotter_observation::policy::Policy;
 
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -16,20 +16,6 @@ pub struct MasterSettings {
     identity: PathBuf,
     issuer: String,
     installation_id: Uuid,
-}
-
-#[derive(Deserialize)]
-pub struct Policy {
-    #[serde(flatten)]
-    pub snapshot: Snapshot,
-    pub keys: HashMap<String, [u8; 32]>,
-    pub metrics_access: HashMap<Uuid, MetricsAccess>,
-}
-
-#[derive(Deserialize)]
-pub struct MetricsAccess {
-    pub metrics: bool,
-    pub history: bool,
 }
 
 pub struct PolicySync {

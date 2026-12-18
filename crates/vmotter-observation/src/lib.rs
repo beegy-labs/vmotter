@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 pub mod policy;
+#[cfg(feature = "management-tls")]
+pub mod tls;
 pub mod token;
 
 pub const VERSION: u16 = 1;

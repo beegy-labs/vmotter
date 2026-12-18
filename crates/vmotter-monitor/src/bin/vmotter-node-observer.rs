@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use reqwest::{Certificate, Client, Identity, StatusCode, Url};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -11,6 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 use vmotter_observation::{
     Accepted, Batch, Counters, Ingest, Kind, MAX_BODY_BYTES, MAX_RECORDS, Sample, VERSION,
+    policy::Lease,
     queue::{DEFAULT_LIMIT_BYTES, Spool},
 };
 
@@ -26,25 +27,12 @@ struct Settings {
     state_directory: PathBuf,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-struct Lease {
-    issued_at_ms: u64,
-    valid_until_ms: u64,
-    source_id: String,
-    monitor_origins: Vec<String>,
-    collection_interval_ms: u64,
-    instances: Vec<Resource>,
-    host: Option<Resource>,
+trait LeaseChecks {
+    fn valid(&self, now: u64) -> bool;
+    fn permits(&self, batch: &Batch) -> bool;
 }
 
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-struct Resource {
-    resource_id: Uuid,
-    generation: u64,
-    store_metrics: bool,
-}
-
-impl Lease {
+impl LeaseChecks for Lease {
     fn valid(&self, now: u64) -> bool {
         self.issued_at_ms <= now
             && now < self.valid_until_ms

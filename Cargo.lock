@@ -2565,6 +2565,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "postgres",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2575,6 +2576,7 @@ dependencies = [
  "tower-http",
  "uuid",
  "vmotter-edge",
+ "vmotter-observation",
  "vmotter-worker",
 ]
 
@@ -2597,16 +2599,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "hyper",
- "hyper-util",
  "reqwest",
  "ring",
- "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "tokio",
- "tokio-rustls",
  "tower",
  "uuid",
  "vmotter-observation",
@@ -2616,11 +2613,19 @@ dependencies = [
 name = "vmotter-observation"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "axum",
  "base64 0.22.1",
+ "hyper",
+ "hyper-util",
  "ring",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tokio-rustls",
  "uuid",
 ]
 

@@ -23,7 +23,7 @@ const COOKIE: &str = "__Host-vmotter_session";
 const SESSION_SECONDS: u64 = 8 * 60 * 60;
 type SessionHash = [u8; 32];
 
-fn session_hash(session: Uuid) -> SessionHash {
+pub(crate) fn session_hash(session: Uuid) -> SessionHash {
     Sha256::digest(session.as_bytes()).into()
 }
 
@@ -151,6 +151,10 @@ impl Auth {
         })
     }
 
+    pub(crate) fn viewer_fingerprint(&self) -> Option<[u8; 32]> {
+        self.viewer_fingerprint
+    }
+
     fn accepts_bearer(&self, headers: &HeaderMap) -> bool {
         matches_bearer(headers, &self.token)
     }
@@ -253,7 +257,7 @@ fn verify_argon2(password: &str, hash: &str) -> bool {
     })
 }
 
-fn session_cookie(headers: &HeaderMap) -> Option<Uuid> {
+pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<Uuid> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -330,7 +334,9 @@ pub(crate) async fn authenticate(
             }
         };
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
-            if role == Role::Viewer {
+            // Token issuance narrows a live read-only session and still requires same-origin.
+            let read_token = request.method() == Method::POST && request.uri().path() == "/monitor-token";
+            if role == Role::Viewer && !read_token {
                 return (StatusCode::FORBIDDEN, "This account has read-only access.").into_response();
             }
             if !same_origin(request.headers()) {
