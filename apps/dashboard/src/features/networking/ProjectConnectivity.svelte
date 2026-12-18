@@ -1,4 +1,5 @@
 <script>
+  import { pageTitles } from '../../app/admin-navigation.js';
   import { onMount } from 'svelte';
   let { api, t } = $props();
   let report = $state(null);
@@ -54,7 +55,7 @@
 </script>
 
 <header class="page-title">
-  <div><h1>{t('Connectivity')}</h1></div>
+  <div><h1>{t(pageTitles['connectivity'])}</h1></div>
   <button class="secondary" onclick={refresh} disabled={loading}>{t('Refresh')}</button>
 </header>
 

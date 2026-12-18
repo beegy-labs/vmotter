@@ -6,6 +6,8 @@ export function createBalancerModel(api, navigate, refresh, workspace) {
   let balancer = $state(null);
   let loadBalancers = $state(null);
   let balancerTraffic = $state(null);
+  let trafficFailed = $state(false);
+  let refreshedAt = $state(null);
 
   $effect(() => {
     if (!['load-balancers', 'balancer-traffic'].includes(workspace.page) || !workspace.connected) return;
@@ -13,11 +15,14 @@ export function createBalancerModel(api, navigate, refresh, workspace) {
     let timer;
     async function refreshTraffic() {
       try {
-        const result = await api('/api/load-balancers/traffic', { signal: controller.signal, cache: 'no-store' });
+        const result = await api('/api/load-balancers/traffic', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]), cache: 'no-store' });
         if (controller.signal.aborted) return;
+        trafficFailed = !result;
+        refreshedAt = new Date();
         balancerTraffic = result;
       } catch {
         if (controller.signal.aborted) return;
+        trafficFailed = true;
         balancerTraffic = null;
       }
       timer = setTimeout(refreshTraffic, 15000);
@@ -26,15 +31,22 @@ export function createBalancerModel(api, navigate, refresh, workspace) {
     return () => {
       controller.abort();
       clearTimeout(timer);
+      trafficFailed = false;
+      refreshedAt = null;
       balancerTraffic = null;
     };
   });
 
+  let listRequest;
   async function refreshLoadBalancers() {
+    listRequest?.abort();
+    const request = new AbortController();
+    listRequest = request;
     try {
-      loadBalancers = await api('/api/load-balancers', { cache: 'no-store' });
+      const result = await api('/api/load-balancers', { cache: 'no-store', signal: request.signal });
+      if (!request.signal.aborted) loadBalancers = result;
     } catch (failure) {
-      workspace.error = failure.message;
+      if (!request.signal.aborted) workspace.error = failure.message;
     }
   }
 
@@ -123,6 +135,8 @@ export function createBalancerModel(api, navigate, refresh, workspace) {
   return {
     get pool() { return pool; },
     get loadBalancers() { return loadBalancers; },
+    get trafficFailed() { return trafficFailed; },
+    get refreshedAt() { return refreshedAt; },
     get balancerTraffic() { return balancerTraffic; },
     get selectedPool() { return selectedPool; },
     set selectedPool(value) { selectedPool = value; },

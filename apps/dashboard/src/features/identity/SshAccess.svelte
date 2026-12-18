@@ -1,4 +1,5 @@
 <script>
+  import { pageTitles } from '../../app/admin-navigation.js';
   import DeviceKeys from './DeviceKeys.svelte';
   let { api, t, instances, managedOnly = false, id = $bindable('') } = $props();
   let guests = $derived(instances.filter(vm => vm.managed_ssh && vm.private_ip && !vm.deletion_state));
@@ -36,7 +37,7 @@
     }
   }
 </script>
-<header class="page-title"><h1>{t('SSH access')}</h1></header>
+<header class="page-title"><h1>{t(pageTitles['ssh-keys'])}</h1></header>
 {#if !managedOnly}
 <section class="panel">
   <div class="panel-heading"><h2>{t('SSH authentication')}</h2></div>

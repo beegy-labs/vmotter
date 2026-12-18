@@ -99,3 +99,22 @@ select { cursor: pointer; max-width: 100%; text-overflow: ellipsis; }
     option:disabled { color: var(--muted); }
   }
 }
+
+.workspace :is(.page-title, .install-toolbar, .history-filters) label {
+  display: grid;
+  gap: .5rem;
+  min-width: 0;
+  max-width: 100%;
+  word-break: keep-all;
+}
+.workspace :is(.page-title, .install-toolbar, .history-filters) :is(input[type=search], select) {
+  width: clamp(12rem, 23vw, 24rem);
+  max-width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+@media (max-width: 640px) {
+  .workspace :is(.page-title, .install-toolbar, .history-filters) :is(label, input[type=search], select) {
+    width: 100%;
+  }
+}

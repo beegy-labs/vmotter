@@ -205,3 +205,12 @@ tbody tr:hover { background: #f8fbf9; }
   .admin-location { column-gap: .4rem; }
 }
 .workspace-layout input[type="range"] { accent-color: var(--accent); }
+
+.workspace :is(.page-title, .panel-heading) { flex-wrap: wrap; gap: 1rem; }
+.workspace :is(.page-title, .panel-heading) > * { min-width: 0; max-width: 100%; }
+.workspace :is(h1, h2, dt, button) { word-break: keep-all; }
+.workspace :is(dd, td, .panel strong, .panel b) { font-variant-numeric: tabular-nums; }
+.workspace .resource-id { display: block; overflow-wrap: anywhere; user-select: all; }
+.workspace .resource-image { display: block; margin-top: .5rem; overflow-wrap: anywhere; }
+.workspace .resource-spec { display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
+.workspace .resource-spec span { white-space: nowrap; }

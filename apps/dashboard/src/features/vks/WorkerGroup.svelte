@@ -1,4 +1,5 @@
 <script>
+  import { pageTitles } from '../../app/admin-navigation.js';
   import { onMount, tick } from 'svelte';
   import KubectlAccess from './KubectlAccess.svelte';
   import InstanceMetrics from '../../shared/observability/InstanceMetrics.svelte';
@@ -193,7 +194,7 @@
 
 <header class="page-title">
   <h1 bind:this={title} tabindex="-1">{t({
-    groups: 'VKS', access: 'kubectl', overview: 'Worker group', create: 'Create worker group', scale: 'Add workers', update: 'Update workers'
+    groups: pageTitles['worker-group'], access: 'kubectl', overview: 'Worker group', create: 'Create worker group', scale: 'Add workers', update: 'Update workers'
   }[view])}</h1>
   {#if view === 'groups'}
     <div class="action-list">
@@ -303,8 +304,8 @@
           <div><dt>{t('Placement')}</dt><dd>{t('Spread across hosts')}</dd></div>
         {/if}
         {#if selectedSize}
-          <div><dt>{t('Size per worker')}</dt><dd>{selectedSize.vcpus} vCPU · {selectedSize.memory_mib / 1024} GiB</dd></div>
-          <div><dt>{t('Storage')}</dt><dd>{t('Root disk')} {selectedSize.root_disk_gib} GiB · {t('Data disk')} {selectedSize.data_disk_gib} GiB</dd></div>
+          <div><dt>{t('Size per worker')}</dt><dd><span class="resource-spec"><span>{selectedSize.vcpus} vCPU</span><span>{selectedSize.memory_mib / 1024} GiB</span></span></dd></div>
+          <div><dt>{t('Storage')}</dt><dd><span class="resource-spec"><span>{t('Root disk')} {selectedSize.root_disk_gib} GiB</span><span>{t('Data disk')} {selectedSize.data_disk_gib} GiB</span></span></dd></div>
         {/if}
       </dl>
       <div class="summary-footer">
@@ -405,7 +406,7 @@
                 <td class="worker-name" role="cell"><strong>{node.name}</strong></td>
                 {#if !scoped}<td class="worker-host" role="cell"><span class="mobile-label">{t('Node')} </span>{node.host === 'auto' ? t('Automatic placement') : node.host}</td>{/if}
                 <td class="worker-release" role="cell"><span class="mobile-label">{t('Worker release')} </span>{releases[node.worker_release_id]?.kubernetes ?? node.worker_release_id}</td>
-                <td class="worker-size" role="cell">{node.vcpus} vCPU · {node.memory_mib / 1024} GiB<small>{t('Root disk')} {node.root_disk_gib} GiB · {t('Data disk')} {node.data_disk_gib} GiB</small></td>
+                <td class="worker-size" role="cell"><span class="resource-spec"><span>{node.vcpus} vCPU</span><span>{node.memory_mib / 1024} GiB</span></span><small><span class="resource-spec"><span>{t('Root disk')} {node.root_disk_gib} GiB</span><span>{t('Data disk')} {node.data_disk_gib} GiB</span></span></small></td>
                 <td class="worker-status" role="cell">
                   <span class="pill status-pill" class:green={status === 'Ready'} class:failed={['Failed', 'Deletion failed', 'Not ready', 'Kubernetes join blocked'].includes(status)}>{t(status)}</span>
                   {#if node.deletion_error || node.error || node.worker_node_error}

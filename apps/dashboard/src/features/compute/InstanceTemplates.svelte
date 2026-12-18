@@ -1,4 +1,5 @@
 <script>
+  import { pageTitles } from '../../app/admin-navigation.js';
   import { onMount, tick } from 'svelte';
 
   let { api, images, t, limits } = $props();
@@ -73,7 +74,7 @@
 
 <header class="page-title">
   <div>
-    <h1>{t(draft ? (draft.id ? 'Edit template' : 'New template') : 'VM templates')}</h1>
+    <h1>{t(draft ? (draft.id ? 'Edit template' : 'New template') : pageTitles['templates'])}</h1>
     {#if !draft}<p class="muted">{t('Set the images and sizes available when launching an instance.')}</p>{/if}
   </div>
   {#if draft}
@@ -112,7 +113,7 @@
     </form>
   </section>
 {:else}
-  <section class="panel" aria-label={t('VM templates')}>
+  <section class="panel" aria-label={t(pageTitles['templates'])}>
     {#if templates?.length}
       <div class="table-scroll">
         <table>

@@ -1,4 +1,5 @@
 <script>
+  import { pageTitles } from '../../app/admin-navigation.js';
   import { onMount } from 'svelte';
   let { api, t } = $props();
 
@@ -69,7 +70,7 @@
 </script>
 
 <header class="page-title">
-  <h1>{t('Patch notes')}</h1>
+  <h1>{t(pageTitles['patch-notes'])}</h1>
   <button class="primary" type="button" disabled={busy || editing !== null} onclick={startDraft}>{t('New patch note')}</button>
 </header>
 

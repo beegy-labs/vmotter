@@ -1,37 +1,68 @@
 import { installationTitle } from '../shared/observability/installation-roles.js';
 
+export const pageTitles = {
+  'instance-metrics': 'Instance metrics',
+  'balancer-traffic': 'Load balancer metrics',
+  instances: 'Instances',
+  launch: 'Launch instance',
+  jobs: 'Instance operations',
+  'ssh-keys': 'SSH authentication',
+  overview: 'Kubernetes diagnostics',
+  fleet: installationTitle,
+  metal: 'Physical servers',
+  vks: 'VKS operations',
+  'fleet-hosts': 'Nodes',
+  'fleet-events': 'Host changes',
+  'fleet-networks': 'VPCs and network ports',
+  'log-storage-status': 'Log storage status',
+  'fleet-registration': 'Host registration',
+  'network-settings': 'Network settings',
+  'port-verification': 'Port verification',
+  access: 'Access rules',
+  'load-balancers': 'Load balancers',
+  nodes: 'vCPU allocation',
+  monitoring: 'Log storage & gateways',
+  templates: 'Instance templates',
+  domains: 'Domains',
+  'patch-notes': 'Release notes',
+  account: 'Account',
+  'worker-group': 'VKS worker groups',
+  'vks-access': 'Project deployment access',
+  connectivity: 'Network connectivity'
+};
+
 const admin = {
   manage: [
-    ['Node settings', 'fleet-registration', 'nodes'],
-    ['VM templates', 'templates'],
-    ['VPC · DHCP', 'network-settings', 'port-verification'],
-    ['DNS · Edge', 'domains', 'access', 'connectivity'],
-    ['Log policy', 'monitoring'],
-    ['Tasks', 'jobs'],
-    ['Patch notes', 'patch-notes'],
-    ['Account', 'account']
+    ['Compute hosts', 'fleet-registration', 'nodes'],
+    [pageTitles.templates, 'templates'],
+    ['Virtual networks', 'network-settings', 'port-verification'],
+    ['Domains and access rules', 'domains', 'access', 'connectivity'],
+    ['Log management', 'monitoring'],
+    [pageTitles.jobs, 'jobs'],
+    [pageTitles['patch-notes'], 'patch-notes'],
+    [pageTitles.account, 'account']
   ],
   monitor: [
     [installationTitle, 'fleet'],
-    ['Physical servers', 'metal', 'fleet-hosts'],
+    [pageTitles.metal, 'metal', 'fleet-hosts'],
     ['Networking', 'fleet-networks'],
     ['VKS', 'vks'],
-    ['Events', 'fleet-events'],
-    ['Log storage status', 'log-storage-status']
+    [pageTitles['fleet-events'], 'fleet-events'],
+    ['Log storage', 'log-storage-status']
   ]
 };
 
 const client = {
   manage: [
-    ['Instances', 'instances'],
+    [pageTitles.instances, 'instances'],
     ['VKS', 'worker-group', 'vks-access'],
-    ['SSH access', 'ssh-keys'],
-    ['Load balancers', 'load-balancers'],
-    ['Connectivity', 'connectivity']
+    [pageTitles['ssh-keys'], 'ssh-keys'],
+    [pageTitles['load-balancers'], 'load-balancers'],
+    [pageTitles.connectivity, 'connectivity']
   ],
   monitor: [
-    ['Instance metrics', 'instance-metrics'],
-    ['Load balancer traffic', 'balancer-traffic']
+    [pageTitles.instances, 'instance-metrics'],
+    [pageTitles['load-balancers'], 'balancer-traffic']
   ]
 };
 
@@ -42,8 +73,9 @@ export const parentPage = {
 
 export function workspaceMenus(surface, readOnly, projectUser = false) {
   if (projectUser) return {
-    manage: [['Instances', 'instances'], ['VKS', 'vks-access'], ['SSH access', 'ssh-keys'], ['Load balancers', 'load-balancers']],
-    monitor: [['Instance metrics', 'instance-metrics'], ['Load balancer traffic', 'balancer-traffic']]
+    manage: client.manage.filter(([, page]) => page !== 'connectivity')
+      .map(group => group[1] === 'worker-group' ? [group[0], 'vks-access'] : group),
+    monitor: client.monitor
   };
   if (readOnly) return { monitor: admin.monitor };
   if (surface === 'admin') return admin;

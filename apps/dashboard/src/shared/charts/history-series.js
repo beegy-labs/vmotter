@@ -59,3 +59,14 @@ export function splitHistory(points, maximumGap) {
 
 export const instancePlotGap = MAX_VM_SAMPLE_GAP_MS;
 export const trafficPlotGap = EDGE_BUCKET_MS;
+
+export function periodResponseRate(rows) {
+  let requests = 0;
+  let errors = 0;
+  for (const row of rows) {
+    if (!Number.isFinite(row.requests) || !Number.isFinite(row.errors_5xx)) return null;
+    requests += row.requests;
+    errors += row.errors_5xx;
+  }
+  return requests > 0 ? errors / requests * 100 : null;
+}

@@ -1,4 +1,5 @@
 <script>
+  import { pageTitles } from '../../app/admin-navigation.js';
   import { previousPageOffset, observationLabels, observationOptions } from "../../shared/observability/observation.js";
   import HostCapacity from './HostCapacity.svelte';
   import { onMount } from 'svelte';
@@ -254,7 +255,7 @@
 
 <header class="page-title">
   <div>
-    <h1>{t(mode === 'events' ? 'Events' : mode === 'manage' ? 'Host registration' : 'Nodes')}</h1>
+    <h1>{t(mode === 'events' ? pageTitles['fleet-events'] : mode === 'manage' ? 'Host registration' : 'Nodes')}</h1>
     {#if region && list}<p class="muted">{region === 'unassigned' ? t('Unassigned region') : list.region_name ?? region}</p>{/if}
   </div>
   <button type="button" class="secondary" disabled={busy} onclick={() => refresh(offset)}>{t('Refresh')}</button>
@@ -361,7 +362,7 @@
     <details class="metadata">
       <summary>{t('Host identifiers and configuration')}</summary>
     <dl class="registry-info">
-      <div><dt>{t('Host ID')}</dt><dd>{detail.id}</dd></div>
+      <div><dt>{t('Host ID')}</dt><dd class="resource-id">{detail.id}</dd></div>
       <div><dt>{t('Installation ID')}</dt><dd>{detail.installation_id}</dd></div>
       <div><dt>{t('Management source')}</dt><dd>{detail.management_source ? t(detail.management_source) : '—'}</dd></div>
       {#if detail.configuration_path}
@@ -441,7 +442,7 @@
           <tbody role={'rowgroup'}>
             {#each instances.rows as row (row.id)}
               <tr role={'row'}>
-                <th role={'rowheader'} scope="row">{row.name}<small class="muted">{row.image}</small></th>
+                <th role={'rowheader'} scope="row">{row.name}<small class="muted resource-image">{row.image}</small></th>
                 <td role={'cell'} data-label={t('VM UUID')}><code>{row.vm_id}</code></td>
                 <td role={'cell'} data-label={t('Kubernetes nodes')}>
                   {#each row.nodes as node (JSON.stringify([node.cluster, node.name]))}

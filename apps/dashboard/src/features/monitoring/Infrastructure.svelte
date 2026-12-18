@@ -1,4 +1,5 @@
 <script>
+  import { pageTitles } from '../../app/admin-navigation.js';
   import { observationOptions, observationRefreshMs } from "../../shared/observability/observation.js";
   import WorkerGroupCapacityTable from "../../shared/ui/WorkerGroupCapacityTable.svelte";
   import MasterLoad from './MasterLoad.svelte';
@@ -7,7 +8,7 @@
   import SiteInventory from './SiteInventory.svelte';
   import { formatMebibytes, formatMetricNumber, formatNullableNumber as number, formatByteRate as rate } from '../../shared/format/format-metrics.js';
 
-  let { api, t, section, open, canManage, localNavigation = true } = $props();
+  let { api, t, section, open, canManage, localNavigation = true, embedded = false } = $props();
   let summary = $state(null);
   let error = $state('');
   let request = $state(null);
@@ -41,7 +42,7 @@
   let groups = $derived(summary?.vks_global?.groups ?? []);
   let visibleGroups = $derived(groups.filter(group =>
     [group.project, group.id].some(value => value.toLowerCase().includes(groupSearch.trim().toLowerCase()))));
-  const headings = { fleet: 'Infrastructure overview', metal: 'Physical servers', vks: 'VKS capacity' };
+  const headings = { fleet: 'Infrastructure overview', metal: 'Physical servers', vks: pageTitles['vks'] };
   let capacities = $derived((summary?.site_inventory?.servers ?? [])
     .filter(server => server.observation?.state === 'current' && server.observation.capacity)
     .map(server => server.observation.capacity));
@@ -51,13 +52,14 @@
   let budget = $derived(sum(capacities, 'allocatable_vcpus'));
   let unavailable = $derived(summary ? summary.configured_hosts - summary.reachable_hosts : 0);
 
-  async function refresh() {
+  export async function refresh() {
     if (request) return;
     const active = new AbortController();
     request = active;
+    let activity;
     try {
       const options = observationOptions(active.signal);
-      const activity = section === 'fleet' ? api('/api/monitor/events?recent=true', options)
+      activity = section === 'fleet' ? api('/api/monitor/events?recent=true', options)
         .then(result => {
           if (!active.signal.aborted) {
             events = result.rows.slice(0, 5);
@@ -72,10 +74,10 @@
       updated = new Date();
       recordEdgeSample(result.edge_bytes_global, updated.getTime());
       error = '';
-      await activity;
     } catch (failure) {
       if (!active.signal.aborted) error = failure.message;
     } finally {
+      await activity;
       if (request === active) request = null;
     }
   }
@@ -91,6 +93,12 @@
   <div><dt>{t(label)}</dt><dd>{value}{#if unit} <small>{unit}</small>{/if}</dd></div>
 {/snippet}
 
+{#if embedded}
+  <header class="scope-heading">
+    <h2>{t('All environments')}</h2>
+    {#if updated}<small>{t('Last refreshed')} · {updated.toLocaleTimeString()}</small>{/if}
+  </header>
+{:else}
 <header class="page-title">
   <div>
     <h1>{t(headings[section])}</h1>
@@ -98,6 +106,7 @@
   </div>
   <button class="secondary" type="button" onclick={refresh} disabled={!!request}>{t('Refresh')}</button>
 </header>
+{/if}
 
 {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
 {#if !summary}
@@ -122,7 +131,7 @@
     <button type="button" onclick={() => open('vks')}>
       <span>VKS · {t('Ready VKS masters / total')}</span>
       <strong>{number(summary.vks_global?.masters?.ready)} / {number(summary.vks_global?.masters?.total)}</strong>
-      <small>{t('VKS capacity')} →</small>
+      <small>{t(pageTitles['vks'])} →</small>
     </button>
     <dl><dt>{t('Regions')} / {t('Zones')}</dt>
       <dd>{number(summary.registration?.regions)} / {number(summary.registration?.zones)}</dd>
@@ -178,7 +187,7 @@
               label={direction.toUpperCase()} format={rate} maximumGap={90000} {t} />
           {/key}
         {/if}
-        <small>{t('Edge samples collected while this view is open.')}</small>
+        <small>{t('Edge samples collected while this view is open.')} {edgePoints.length ? new Date(edgePoints[0].time).toLocaleTimeString() : ''}</small>
       </div>
     </section>
     <section class="panel dhcp-panel">
@@ -198,25 +207,6 @@
       </div>
     </section>
   </div>
-    <section class="panel">
-      <div class="panel-heading"><h2>{t('Recent host changes')}</h2>
-        <button type="button" class="text-button" onclick={() => open('fleet-events')}>{t('View events')} →</button>
-      </div>
-      {#if events?.length}
-        <ul class="activity-list">
-          {#each events as event (event.id)}
-            <li>
-              <div><strong>{event.worker_name}</strong> · {t(event.action === 'registered' ? 'Registered' : 'Updated')}
-                <small>{[event.region, event.zone, event.site].filter(Boolean).join(' / ') || t('Unassigned region')}</small>
-              </div>
-              <time datetime={event.recorded_at}>{new Date(event.recorded_at).toLocaleString()}</time>
-            </li>
-          {/each}
-        </ul>
-      {:else}
-        <p class="network-status muted">{t(eventError ? 'Collection failed' : events ? 'No matching resources' : 'Loading…')}</p>
-      {/if}
-    </section>
 {:else if section === 'metal'}
   {#if localNavigation}
     <div class="infra-actions">
@@ -255,7 +245,31 @@
   {/if}
 {/if}
 
+{#if section === 'fleet'}
+    <section class="panel">
+      <div class="panel-heading"><h2>{t('Recent host changes')}</h2>
+        <button type="button" class="text-button" onclick={() => open('fleet-events')}>{t('View events')} →</button>
+      </div>
+      {#if eventError}<p role="status" class="error">{t('Collection failed')}</p>
+      {:else if events?.length}
+        <ul class="activity-list">
+          {#each events as event (event.id)}
+            <li>
+              <div><strong>{event.worker_name}</strong> · {t(event.action === 'registered' ? 'Registered' : 'Updated')}
+                <small>{[event.region, event.zone, event.site].filter(Boolean).join(' / ') || t('Unassigned region')}</small>
+              </div>
+              <time datetime={event.recorded_at}>{new Date(event.recorded_at).toLocaleString()}</time>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="network-status muted">{t(events ? 'No matching resources' : 'Loading…')}</p>
+      {/if}
+    </section>
+{/if}
+
 <style>
+  .scope-heading { display:flex; align-items:baseline; flex-wrap:wrap; gap:.5rem 1rem; border-top:1px solid var(--line); padding:1rem 0; }
   .overview-metrics, .overview-columns { display: grid; gap: .8rem; margin-bottom: .9rem; }
   .overview-metrics { grid-template-columns: repeat(5, minmax(0, 1fr)); background:var(--line); gap:1px; border:1px solid var(--line); border-radius:var(--radius); overflow:hidden; }
   .overview-metrics > * { display: grid; align-content: start; justify-items: start; gap: .25rem; margin: 0; padding: .8rem .95rem; border:0; border-radius:0; overflow-wrap:anywhere; background: #fff; text-align: left; white-space: normal; }

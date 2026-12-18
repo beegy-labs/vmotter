@@ -23,7 +23,7 @@
   import SshAccess from './features/identity/SshAccess.svelte';
   import Workspace from './app/Workspace.svelte';
   import { canOpenAdminPage, consoleArea, hasMonitorRoute, managementPage, managementView, monitorRoute, writeMonitorRoute } from './app/admin-navigation.js';
-  import { installationTitle } from './shared/observability/installation-roles.js';
+  import { pageTitles } from './app/admin-navigation.js';
   import AdminFleet from './features/monitoring/AdminFleet.svelte';
   import FleetRegistry from './features/monitoring/FleetRegistry.svelte';
   import WorkerGroup from './features/vks/WorkerGroup.svelte';
@@ -128,12 +128,6 @@
   let metricId = $state('');
   let metricVMs = $derived(standalone.filter(vm => vm.result?.id && !vm.deletion_state));
   let chosenMetricVM = $derived(metricVMs.find(vm => vm.id === metricId) ?? metricVMs[0]);
-  const pageTitles = {
-    'instance-metrics': 'Instance metrics', 'balancer-traffic': 'Load balancer traffic',
-    instances: 'Instances', launch: 'Launch instance', jobs: 'Tasks', 'ssh-keys': 'SSH access', overview: 'Kubernetes diagnostics', fleet: installationTitle, metal: 'Physical servers', vks: 'VKS capacity', 'fleet-hosts': 'Nodes', 'fleet-events': 'Events', 'fleet-networks': 'VPCs and network ports', 'log-storage-status': 'Log storage status', 'fleet-registration': 'Host registration', 'network-settings': 'Network settings', 'port-verification': 'Port verification',
-    access: 'Access rules', 'load-balancers': 'Load balancers', nodes: 'vCPU allocation', monitoring: 'Log storage & gateways', templates: 'VM templates',
-    domains: 'Domains', 'patch-notes': 'Patch notes', account: 'Account', 'worker-group': 'Worker groups', 'vks-access': 'Project deployment access', connectivity: 'Connectivity'
-  };
   let taskStatuses = $derived([...new Set(jobs.map(instanceState))].sort());
   let filteredTasks = $derived(jobs.filter(job => {
     const query = taskSearch.trim().toLowerCase();
@@ -226,7 +220,7 @@
     else networkTargets = nextGuests;
     domainSettings = nextDomains;
     connected = true;
-    loadPage(page);
+    if (page !== 'instance-metrics') loadPage(page);
   }
 
   async function signOut() {
@@ -709,7 +703,7 @@
           <InstanceTable rows={visibleInstances} manage allowSsh={!projectUser} {t} {adminSurface} {showDetails} {openSsh} {askDelete} {retry} {busy} {standalone} bind:instanceSearch bind:instanceStatus />
         </section>
       {:else if page === 'instance-metrics' && computing}
-        <header class="page-title"><h1>{t('Instance metrics')}</h1>
+        <header class="page-title"><h1>{t(pageTitles['instance-metrics'])}</h1>
           {#if chosenMetricVM}
             <label>{t('Virtual machine')}
               <select value={chosenMetricVM.id} onchange={e => metricId = e.currentTarget.value}>
@@ -778,7 +772,7 @@
         {/key}
       {:else if page === 'jobs'}
         <header class="page-title">
-          <div><h1>{t("Tasks")}</h1><p class="muted">{t("Track instance creation and deletion.")}</p></div>
+          <div><h1>{t(pageTitles.jobs)}</h1><p class="muted">{t("Track instance creation and deletion.")}</p></div>
           <button type="button" class="secondary" onclick={() => refresh(true)} disabled={refreshing}>{t("Refresh")}</button>
         </header>
         <section class="panel">
@@ -802,7 +796,8 @@
         <ProjectConnectivity {api} {t} />
         {#if computing}<ProjectInternet {api} {t} />{/if}
       {:else if page === 'balancer-traffic' && computing}
-        <BalancerTraffic {t} {api} {ui} pool={balancers.pool} loadBalancers={balancers.loadBalancers} balancerPrivateHostname={balancers.balancerPrivateHostname} balancerTraffic={balancers.balancerTraffic} bind:selectedPool={balancers.selectedPool} />
+        <BalancerTraffic trafficFailed={balancers.trafficFailed} refreshedAt={balancers.refreshedAt}
+          settings={hostname => { navigate('load-balancers'); balancers.selectedPool = hostname; }} {t} {api} {ui} pool={balancers.pool} loadBalancers={balancers.loadBalancers} balancerPrivateHostname={balancers.balancerPrivateHostname} balancerTraffic={balancers.balancerTraffic} bind:selectedPool={balancers.selectedPool} />
       {:else if page === 'load-balancers'}
         <LoadBalancers {t} {api} {ui} pool={balancers.pool} loadBalancers={balancers.loadBalancers} balancerPrivateHostname={balancers.balancerPrivateHostname} balancerTraffic={balancers.balancerTraffic} {busy} {domainSettings} editBalancer={balancers.editBalancer} deleteBalancer={balancers.deleteBalancer} refreshLoadBalancers={balancers.refreshLoadBalancers} {balancerGuests} bind:selectedPool={balancers.selectedPool} />
       {:else if page === 'balancer-form' && balancers.balancer}

@@ -4,7 +4,7 @@ export const installationRoles = Object.freeze({
   compute: 'Node'
 });
 
-export const installationTitle = 'Installation overview';
+export const installationTitle = 'Infrastructure overview';
 
 export function installationRole(role, t) {
   return t(installationRoles[role] ?? role);

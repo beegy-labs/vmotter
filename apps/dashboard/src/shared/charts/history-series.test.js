@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { instanceHistoryPoints, instancePlotGap, splitHistory, trafficHistoryPoints, trafficPlotGap } from './history-series.js';
+import { periodResponseRate, instanceHistoryPoints, instancePlotGap, splitHistory, trafficHistoryPoints, trafficPlotGap } from './history-series.js';
 
 test('VM history distinguishes idle, resets, duplicate timestamps, and missing samples', () => {
   const sample = (time, bytes) => ({ sampled_at_ms: time, network_rx_bytes: bytes });
@@ -35,4 +35,13 @@ test('LB history keeps hostnames separate and skips missing minute buckets', () 
   assert.deepEqual(splitHistory(points, trafficPlotGap).map((segment) => segment.length), [1, 1]);
   const requests = trafficHistoryPoints(rows, 'public.example.net', 'requests');
   assert.deepEqual(splitHistory(requests, trafficPlotGap).map((segment) => segment.length), [1, 2]);
+});
+
+test('period 5xx rate weights observed minutes by request count', () => {
+  const minute = (requests, errors_5xx) => ({ requests, errors_5xx });
+  assert.equal(periodResponseRate([minute(1, 1), minute(99, 0)]), 1);
+  assert.equal(periodResponseRate([minute(1, 0)]), 0);
+  assert.equal(periodResponseRate([minute(0, 0)]), null);
+  assert.equal(periodResponseRate([minute(1, null)]), null);
+  assert.equal(periodResponseRate([]), null);
 });

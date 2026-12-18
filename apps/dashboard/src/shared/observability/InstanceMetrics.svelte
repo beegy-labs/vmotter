@@ -71,7 +71,12 @@
     const instance = id;
     const hours = historyHours;
     if (!historyOpen) return;
+    if (!hours) {
+      historyStatus = 'Instance history is not enabled.';
+      return;
+    }
     const cancellation = new AbortController();
+    historyRows = null;
     historyLoading = true;
     historyStatus = '';
     api(`/api/instances/${instance}/history?hours=${hours}`, {
@@ -109,14 +114,7 @@
       {/if}
     </p>
   </div>
-  <div class="table-scroll"><table>
-    <thead><tr><th>{t('Metric')}</th><th>{t('Total')}</th><th>{t('Per second')}</th></tr></thead>
-    <tbody>
-      {#each counters as [key, label, operations] (key)}
-        <tr><th scope="row">{t(label)}</th><td>{format(current?.[key], operations)}</td><td>{format(rates[key], operations)}</td></tr>
-      {/each}
-    </tbody>
-  </table></div>
+  {#if !standalone}{@render countersTable()}{/if}
   <details class="history-filters" bind:open={historyOpen}>
     <summary>{t('Usage history')}</summary>
     <HistoryPeriod {t} {windows} bind:hours={historyHours} />
@@ -162,12 +160,24 @@
       <p role="status">{t('No samples in this period.')}</p>
     {/if}
   </details>
+  {#if standalone}{@render countersTable()}{/if}
 </section>
+
+{#snippet countersTable()}
+  <div class="table-scroll"><table>
+    <thead><tr><th>{t('Metric')}</th><th>{t('Total')}</th><th>{t('Per second')}</th></tr></thead>
+    <tbody>
+      {#each counters as [key, label, operations] (key)}
+        <tr><th scope="row">{t(label)}</th><td>{format(current?.[key], operations)}</td><td>{format(rates[key], operations)}</td></tr>
+      {/each}
+    </tbody>
+  </table></div>
+{/snippet}
 
 <style>
   .instance-metrics { padding: 1rem 1.2rem; border-top: 1px solid var(--line); }
   .standalone { display: flex; flex-direction: column; }
-  .standalone details { order: -1; margin: 0 0 1rem; }
+  .standalone details { margin: 0 0 1rem; }
   .metrics-summary { margin-bottom: .55rem; font-variant-numeric: tabular-nums; }
   .metrics-summary .muted, .history-status { min-height: 1.55em; }
   td { width: 26%; font-variant-numeric: tabular-nums; }
