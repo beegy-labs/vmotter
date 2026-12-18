@@ -1,4 +1,6 @@
 #[cfg(feature = "ssh-client")]
+mod monitor;
+#[cfg(feature = "ssh-client")]
 mod ssh;
 
 use anyhow::{Context, Result, ensure};
@@ -93,6 +95,15 @@ enum Command {
     Instances,
     /// Read network and disk counters for a local libvirt guest
     InstanceMetrics { uuid: Uuid },
+    /// Query Monitor with a short-lived access token read from standard input
+    #[cfg(feature = "ssh-client")]
+    MonitorMetrics {
+        job: Uuid,
+        #[arg(long)]
+        origin: String,
+        #[arg(long)]
+        history_hours: Option<u8>,
+    },
     /// Check explicitly registered guest NICs on this host
     PortInventory {
         #[arg(long)]
@@ -259,6 +270,14 @@ fn main() -> Result<()> {
         Command::Instances => serde_json::to_value(vmotter_worker::instances()?)?,
         Command::InstanceMetrics { uuid } => {
             serde_json::to_value(vmotter_worker::instance_metrics(uuid)?)?
+        }
+        #[cfg(feature = "ssh-client")]
+        Command::MonitorMetrics {
+            job,
+            origin,
+            history_hours,
+        } => {
+            monitor::metrics(&origin, job, history_hours)?
         }
         Command::PortInventory { checks } => {
             let checks: Vec<vmotter_worker::PortCheck> = serde_json::from_str(&checks)?;
