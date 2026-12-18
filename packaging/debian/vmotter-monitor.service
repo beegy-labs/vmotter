@@ -1,0 +1,36 @@
+[Unit]
+Description=VMOtter Monitor
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/vmotter/monitor/monitor.json
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=vmotter-monitor
+Group=vmotter-monitor
+ExecStart=/usr/bin/vmotter-monitor /etc/vmotter/monitor/monitor.json
+Restart=on-failure
+RestartSec=5s
+StateDirectory=vmotter/monitor
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=512M
+CPUQuota=100%
+CPUWeight=50
+TasksMax=128
+LimitNOFILE=2048
+
+[Install]
+WantedBy=multi-user.target

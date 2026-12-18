@@ -1,0 +1,36 @@
+[Unit]
+Description=VMOtter Node observer
+After=network-online.target libvirtd.service
+Wants=network-online.target
+ConditionPathExists=/etc/vmotter/node/observation.json
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=vmotter-node
+Group=vmotter-node
+ExecStart=/usr/bin/vmotter-node-observer /etc/vmotter/node/observation.json
+Restart=on-failure
+RestartSec=5s
+StateDirectory=vmotter/node
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=256M
+CPUQuota=50%
+CPUWeight=50
+TasksMax=64
+LimitNOFILE=512
+
+[Install]
+WantedBy=multi-user.target

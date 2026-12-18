@@ -1,0 +1,30 @@
+{
+  "management_listen": "127.0.0.1:9443",
+  "query_listen": "127.0.0.1:9088",
+  "runtime": {
+    "management_tls": {
+      "ca_certificate": "/etc/vmotter/monitor/ca.crt",
+      "certificate": "/etc/vmotter/monitor/server.crt",
+      "private_key": "/etc/vmotter/monitor/server.key"
+    },
+    "master": {
+      "origin": "https://master.example.test",
+      "issuer": "https://master.example.test",
+      "installation_id": "00000000-0000-4000-8000-000000000001",
+      "ca_certificate": "/etc/vmotter/monitor/ca.crt",
+      "identity": "/etc/vmotter/monitor/master-client.pem"
+    },
+    "reader": {
+      "endpoint": "https://clickhouse.example.test",
+      "database": "observation",
+      "username": "monitor_read",
+      "password_file": "/etc/vmotter/monitor/clickhouse-read"
+    },
+    "writer": {
+      "endpoint": "https://clickhouse.example.test",
+      "database": "observation",
+      "username": "monitor_write",
+      "password_file": "/etc/vmotter/monitor/clickhouse-write"
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "master_origin": "https://master.example.test",
+  "ca_certificate": "/etc/vmotter/node/ca.crt",
+  "identity": "/etc/vmotter/node/client.pem",
+  "collector": "/usr/lib/vmotter/collect-node-metrics.py",
+  "state_directory": "/var/lib/vmotter/node"
+}
