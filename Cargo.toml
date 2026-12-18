@@ -4,6 +4,8 @@ members = [
     "crates/vmotter-control",
     "crates/vmotter-edge",
     "crates/vmotter-worker",
+    "crates/vmotter-observation",
+    "crates/vmotter-monitor",
 ]
 default-members = ["crates/vmotter-cli"]
 resolver = "3"
