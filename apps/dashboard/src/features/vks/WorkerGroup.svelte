@@ -36,7 +36,7 @@
   }
   let title = $state(null);
 
-  let { api, t, scoped = false, historyWindows, maxDesired = 2147483647 } = $props();
+  let { api, t, scoped = false, monitorCapabilities, historyWindows, maxDesired = 2147483647 } = $props();
   let view = $state(untrack(() => scoped ? 'access' : 'groups'));
   let state = $state(null);
   let update = $state(null);
@@ -587,7 +587,7 @@
         <button type="button" class="secondary" onclick={closeMetrics}>{t('Close')}</button>
       </div>
       {#key metricsWorker.id}
-        <InstanceMetrics windows={historyWindows} id={metricsWorker.id} {api} {t} showHeading={false} />
+        <InstanceMetrics {monitorCapabilities} windows={historyWindows} id={metricsWorker.id} {api} {t} showHeading={false} />
       {/key}
     </section>
   {/if}

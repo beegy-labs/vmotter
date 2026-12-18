@@ -96,7 +96,7 @@
     {#if networkInstance.result?.id && !networkInstance.deletion_state}
       {#key networkInstanceId}
         {#if allowSsh}<InstanceInternet instance={networkInstance} {api} {t} />{/if}
-        <InstanceMetrics windows={ui?.history_windows_hours} id={networkInstanceId} {api} {t} />
+        <InstanceMetrics monitorCapabilities={ui?.monitor_capabilities} windows={ui?.history_windows_hours} id={networkInstanceId} {api} {t} />
       {/key}
     {/if}
   </section>

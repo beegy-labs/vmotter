@@ -21,7 +21,7 @@ pub(super) struct Settings {
     netrc: Option<PathBuf>,
     ca_certificate: Option<PathBuf>,
     #[serde(default)]
-    instances: BTreeSet<Uuid>,
+    pub(super) instances: BTreeSet<Uuid>,
     #[serde(default)]
     pub(super) load_balancers: bool,
 }
@@ -280,6 +280,9 @@ pub(super) async fn history(
         .map_err(internal)?
         .filter(|job| job.status == "succeeded" && job.deletion_state.is_none())
         .ok_or(unavailable)?;
+    if !super::observation_modes::legacy_allowed(&app, id, true).await? {
+        return Err(unavailable);
+    }
     let vm = instance_uuid(&job)
         .filter(|vm| config.instances.contains(vm))
         .ok_or(unavailable)?;

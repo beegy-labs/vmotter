@@ -2,12 +2,12 @@
   import MetricPicker from '../charts/MetricPicker.svelte';
   import SampleDetails from '../charts/SampleDetails.svelte';
   import HistoryPeriod from '../charts/HistoryPeriod.svelte';
+  import { createMonitorClient, monitorHistoryPoints } from './monitor-client.js';
   import { onMount, untrack } from 'svelte';
   import { formatBytes, formatMetricNumber } from '../format/format-metrics.js';
   import HistoryChart from '../charts/HistoryChart.svelte';
   import { legacyHistoryWindows, counterRate, cpuUtilization, instanceHistoryPoints, instancePlotGap } from '../charts/history-series.js';
-  let { id, api, t, windows = legacyHistoryWindows, standalone = false, showHeading = !standalone } = $props();
-  let instanceId = $derived(id);
+  let { id, api, t, monitorCapabilities = false, windows = legacyHistoryWindows, standalone = false, showHeading = !standalone } = $props();
   let current = $state(null);
   let rates = $state({});
   const intervalKey = 'vmotter.instanceMetrics.intervalSeconds';
@@ -23,6 +23,9 @@
   let historyHours = $state(untrack(() => windows[0]));
   let historyMetric = $state('cpu');
   let historyEnd = $state(0);
+  let historyMode = $state('legacy');
+  let currentMode = $state('legacy');
+  let dataRevision = $state(0);
   let loadedHistoryHours = $state(untrack(() => windows[0]));
   let historyLoading = $state(false);
   let historyRows = $state(null);
@@ -49,15 +52,32 @@
     rescheduleLive?.();
   }
 
+  const component = new AbortController();
+  let sampleRevision = 0;
+  const client = untrack(() => createMonitorClient(api, id, monitorCapabilities, (reload) => {
+    sampleRevision++;
+    if (reload) dataRevision++;
+    current = null;
+    cpuPercent = null;
+    rates = {};
+    liveRows = [];
+    liveEnd = 0;
+    historyRows = null;
+    historyEnd = 0;
+    historyDisabled = false;
+    unavailable = true;
+    waiting = true;
+  }, component.signal));
+
   onMount(() => {
     try {
       const saved = Number(localStorage.getItem(intervalKey));
       if (Number.isInteger(saved) && saved >= 1 && saved <= 60) sampleInterval = intervalDraft = saved;
     } catch {}
-    const instance = id;
-    const cancellation = new AbortController();
+    const cancellation = component;
     let timer;
     let previous;
+    let previousRevision;
     let requesting = false;
     let started = 0;
     let bootstrap = false;
@@ -70,16 +90,33 @@
       }
     }
     rescheduleLive = schedule;
+    let refreshingPolicy = false;
+    const policyTimer = monitorCapabilities && setInterval(async () => {
+      if (refreshingPolicy) return;
+      refreshingPolicy = true;
+      try { await client.capabilities(true); } catch {} finally { refreshingPolicy = false; }
+    }, 5_000);
     async function refresh() {
       requesting = true;
       started = performance.now();
       bootstrap = false;
       try {
-        const { previous_sample: cachedBaseline, ...values } = await api(`/api/instances/${instance}/metrics`, {
+        const { mode, data } = await client.read('metrics', undefined, {
           signal: AbortSignal.any([cancellation.signal, AbortSignal.timeout(15000)]),
           cache: 'no-store',
         });
         if (cancellation.signal.aborted) return;
+        currentMode = mode;
+        if (previousRevision !== sampleRevision) {
+          previous = undefined;
+          bootstrapped = false;
+          previousRevision = sampleRevision;
+        }
+        if (mode === 'disabled' || data === null) {
+          unavailable = mode === 'disabled';
+          return;
+        }
+        const { previous_sample: cachedBaseline, ...values } = data;
         unavailable = values.cpu_time_ns == null && counters.every(([key]) => values[key] == null);
         if (!unavailable) {
           const time = performance.now();
@@ -122,14 +159,15 @@
     return () => {
       cancellation.abort();
       clearTimeout(timer);
+      clearInterval(policyTimer);
       rescheduleLive = undefined;
     };
   });
 
   $effect(() => {
-    const instance = instanceId;
     const hours = historyHours;
-    if (!hours || historyDisabled) {
+    const revision = dataRevision;
+    if (!hours) {
       historyLoading = false;
       historyStatus = 'Instance history is not enabled.';
       return;
@@ -140,18 +178,21 @@
     let timer;
     async function refreshHistory() {
       try {
-        const rows = await api(`/api/instances/${instance}/history?hours=${hours}`, {
+        const { mode, data } = await client.read('history', hours, {
           cache: 'no-store',
           signal: AbortSignal.any([cancellation.signal, AbortSignal.timeout(15000)])
         });
-        if (cancellation.signal.aborted) return;
+        if (cancellation.signal.aborted || revision !== dataRevision) return;
+        historyDisabled = mode === 'disabled';
+        historyMode = mode;
+        const rows = historyDisabled ? [] : mode === 'monitor' ? data.points : data;
         historyEnd = Date.now();
         loadedHistoryHours = hours;
-        if (rows.length || !historyRows?.length) historyRows = rows;
-        historyStatus = '';
+        historyRows = mode === 'monitor' && !rows.some(row => row.coverage_ms > 0) ? [] : rows;
+        historyStatus = historyDisabled ? 'Instance history is not enabled.' : '';
       } catch (error) {
         if (cancellation.signal.aborted) return;
-        if (error.status === 404) {
+        if (!monitorCapabilities && error.status === 404) {
           historyDisabled = true;
           historyRows = null;
         }
@@ -181,7 +222,9 @@
 
 <section class="instance-metrics" class:panel={standalone} aria-label={t('Instance metrics')}>
   {#if showHeading}<h3>{t('Instance metrics')}</h3>{/if}
-  {#if unavailable || !current}
+  {#if currentMode === 'disabled'}
+    <p class="muted" role="status">{t('Instance metrics are unavailable.')}</p>
+  {:else if unavailable || !current}
     <p class="muted" role="status">
       {t(unavailable ? (current ? 'Showing the last available sample.' : 'Instance metrics are temporarily unavailable.') : 'Reading instance metrics…')}
     </p>
@@ -230,8 +273,8 @@
     {:else if historyRows?.length}
       {@const metric = counters.find(([key]) => key === historyMetric)}
       {@const label = t(metric?.[1] ?? 'CPU usage')}
-      {@const latest = historyRows.at(-1).sampled_at_ms}
-      {@const historyPoints = instanceHistoryPoints(historyRows, historyMetric)}
+      {@const latest = historyMode === 'monitor' ? historyRows.findLast(row => row.coverage_ms > 0).time_ms : historyRows.at(-1).sampled_at_ms}
+      {@const historyPoints = historyMode === 'monitor' ? monitorHistoryPoints(historyRows, historyMetric) : instanceHistoryPoints(historyRows, historyMetric)}
       {@const livePoints = instanceHistoryPoints(liveRows, historyMetric).filter(point => point.time > latest)}
       <div class="chart-title">
         <strong>{label} · {historyMetric === 'cpu' ? '%' : t('Per second')}</strong>

@@ -211,6 +211,9 @@ pub(super) async fn instance_metrics(
                 && job.deletion_state.is_none()
         })
         .ok_or(unavailable)?;
+    if !super::observation_modes::legacy_allowed(&app, id, false).await? {
+        return Err(unavailable);
+    }
     let vm = instance_uuid(&job).ok_or(unavailable)?;
     if !app.config.workers.contains_key(&job.host) {
         return Err(unavailable);

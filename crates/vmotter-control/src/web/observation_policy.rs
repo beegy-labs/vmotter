@@ -136,7 +136,7 @@ impl Settings {
         );
         let key_bytes =
             fs::read(self.signing_key).context("read Master observation signing key")?;
-        let key = Ed25519KeyPair::from_pkcs8(&key_bytes)
+        let key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&key_bytes)
             .map_err(|_| anyhow::anyhow!("invalid Master observation signing key"))?;
         let mut keys = self.previous_keys;
         ensure!(
@@ -353,7 +353,7 @@ impl Master {
         now: u64,
     ) -> Result<(HashMap<Uuid, Vec<Placement>>, HashMap<Uuid, MetricsAccess>)> {
         let rows = tx.query(
-            "SELECT j.id, j.result->>'id', p.observation_id, j.host, f.metrics, f.history
+            "SELECT j.id, j.result->>'id', p.observation_id, j.host, coalesce(f.metrics_mode='monitor',f.metrics), coalesce(f.history_mode='monitor',f.history)
              FROM vmotter.observation_instance_policy f JOIN vmotter.jobs j ON f.job_id=j.id
              JOIN vmotter.projects p ON j.project_id=p.id
              WHERE f.store_metrics AND j.status='succeeded' AND j.deletion_state IS NULL

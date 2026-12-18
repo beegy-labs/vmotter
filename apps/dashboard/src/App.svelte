@@ -721,16 +721,16 @@
           {/if}
         </PageHeader>
         {#if chosenMetricVM}
-          {#key chosenMetricVM.id}<InstanceMetrics windows={ui?.history_windows_hours} id={chosenMetricVM.id} {api} {t} standalone />{/key}
+          {#key chosenMetricVM.id}<InstanceMetrics monitorCapabilities={ui?.monitor_capabilities} windows={ui?.history_windows_hours} id={chosenMetricVM.id} {api} {t} standalone />{/key}
         {:else}<p class="empty muted">{t('No instances yet.')}</p>{/if}
       {:else if page === 'instance-detail'}
         <InstanceDetails allowSsh={!projectUser} {api} {t} {ui} {networkInstance} {networkInstanceId} {navigate} {refresh} {openSsh} {askDelete} {busy} bind:sshAccessInstanceId />
       {:else if page === 'launch'}
         <LaunchInstance managedOnly={projectUser} {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} subnets={launch.subnets} bind:subnetId={launch.subnetId} {dnsNamespace} bind:page bind:requestId={launch.requestId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
       {:else if page === 'worker-group'}
-        <WorkerGroup {api} {t} historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
+        <WorkerGroup monitorCapabilities={ui?.monitor_capabilities} {api} {t} historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
       {:else if page === 'vks-access'}
-        <WorkerGroup {api} {t} scoped historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
+        <WorkerGroup monitorCapabilities={ui?.monitor_capabilities} {api} {t} scoped historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
       {:else if page === 'log-storage-status' && observing}
         <PageHeader><h1>{t('Log storage status')}</h1></PageHeader>
         <LogStorageStatus {api} {t} />

@@ -1,0 +1,64 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createMonitorClient } from './monitor-client.js';
+
+const grant = access_token => ({ access_token, expires_at: Date.now() / 1000 + 120, monitor_url: '/monitor/v1' });
+const policy = (revision, metrics = 'monitor', history = 'monitor') => ({
+  revision, project_id: 'vm-project', features: { metrics, history },
+});
+const options = { signal: new AbortController().signal };
+const response = (status, payload) => new Response(JSON.stringify(payload), { status });
+
+test('monitor shares one token across simultaneous requests and sends no session cookie', async () => {
+  const calls = [];
+  const client = createMonitorClient(async (url, init) => {
+    calls.push(url);
+    if (url.startsWith('/api/monitor-capabilities')) return policy('1');
+    assert.deepEqual(JSON.parse(init.body), { project_id: 'vm-project', scopes: ['metrics:read', 'history:read'] });
+    return grant('test');
+  }, 'job', true, () => {}, options.signal, async (url, init) => {
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.headers.Authorization, 'Bearer test');
+    calls.push(url);
+    return response(200, { result: url });
+  });
+  await Promise.all([client.read('metrics', undefined, options), client.read('history', 24, options)]);
+  assert.equal(calls.filter(url => url === '/api/monitor-token').length, 1);
+  assert.ok(calls.includes('/monitor/v1/instances/job/history?hours=24'));
+});
+
+test('policy changes abort in-flight results and disabled mode does not send a query', async () => {
+  let current = policy('1');
+  let release;
+  let started;
+  let invalidated = 0;
+  const inFlight = new Promise(resolve => { started = resolve; });
+  const client = createMonitorClient(async url => url === '/api/monitor-token' ? grant('test') : current,
+    'job', true, () => { invalidated++; }, options.signal, () => {
+      started();
+      return new Promise(resolve => { release = resolve; });
+    });
+  const data = client.read('metrics', undefined, options);
+  await inFlight;
+  current = policy('2', 'disabled');
+  await client.capabilities(true);
+  release(response(200, { cpu_time_ns: '123' }));
+  await assert.rejects(data, { name: 'AbortError' });
+  assert.deepEqual(await client.read('metrics', undefined, options), { mode: 'disabled', data: null });
+  assert.equal(invalidated, 1);
+});
+
+test('monitor retries an unauthorized token once, then purges authorization', async () => {
+  let minted = 0;
+  let reads = 0;
+  let invalidated = 0;
+  const client = createMonitorClient(async url => url === '/api/monitor-token' ? grant(String(++minted)) : policy('1'),
+    'job', true, () => { invalidated++; }, options.signal, async () => {
+      reads++;
+      return response(401, { error: 'invalid_identity' });
+    });
+  await assert.rejects(client.read('metrics', undefined, options), { status: 401 });
+  assert.equal(minted, 2);
+  assert.equal(reads, 2);
+  assert.equal(invalidated, 1);
+});

@@ -214,6 +214,7 @@ fn series(
 
 #[derive(Deserialize)]
 struct HistoryQuery {
+    hours: Option<u32>,
     from_ms: Option<u64>,
     to_ms: Option<u64>,
     step_ms: Option<u64>,
@@ -230,7 +231,13 @@ async fn history(
     let (series_id, placement_start) =
         series(&runtime, &initial, &headers, job, Scope::History, now)?;
     let to = query.to_ms.unwrap_or(now);
-    let from = query.from_ms.unwrap_or(to.saturating_sub(3_600_000));
+    let hours = query.hours.unwrap_or(1);
+    if !matches!(hours, 1 | 24) || (query.hours.is_some() && query.from_ms.is_some()) {
+        return Err(Failure::Invalid);
+    }
+    let from = query
+        .from_ms
+        .unwrap_or(to.saturating_sub(u64::from(hours) * 3_600_000));
     let window =
         Window::new(from, to, query.step_ms.unwrap_or(5000), 5000).ok_or(Failure::Invalid)?;
     if to > now {

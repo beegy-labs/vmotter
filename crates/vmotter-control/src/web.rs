@@ -2,6 +2,7 @@ mod installation;
 mod patch_notes;
 mod startup;
 mod observation_policy;
+mod observation_modes;
 use startup::{Startup, load_startup};
 mod edge_routes;
 use edge_routes::{
@@ -534,6 +535,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/fleet-sites", get(fleet_registry::locations).post(fleet_registry::register_site))
                 .route("/settings/fleet-hosts/{id}", axum::routing::put(fleet_registry::update_host))
                 .route("/settings/internal-network", get(internal_network::list).post(internal_network::register))
+                .route("/settings/observation/instances/{id}", axum::routing::put(observation_modes::update))
                 .route("/settings/project-accounts/{project}", axum::routing::put(project_accounts::save).delete(project_accounts::remove))
                 .route("/settings/project-quota/{project}", get(managed_network::project_quota).put(managed_network::update_project_quota))
                 .route("/settings/vks-network/{subnet}", get(vks_network::manifest))
@@ -589,6 +591,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             let build_dashboard = |api: Router<App>, surface: &'static str| {
                 let settings = serde_json::json!({
                     "surface": surface,
+                    "monitor_capabilities": true,
                     "password_min_characters": auth::PASSWORD_MIN_CHARACTERS,
                     "password_max_bytes": auth::PASSWORD_MAX_BYTES,
                     "vm_name_max_length": vmotter_worker::MAX_VM_NAME_LENGTH,
@@ -622,7 +625,8 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                         .merge(observation.clone())
                 };
                 let api = if surface == "admin" { api } else { api.merge(project_compute.clone()) };
-                let api = api.route("/monitor-token", post(observation_policy::issue_token));
+                let api = api.route("/monitor-token", post(observation_policy::issue_token))
+                    .route("/monitor-capabilities", get(observation_modes::capabilities));
                 let api = match &tracer {
                     Some(tracer) => api.route_layer(from_fn_with_state(tracer.clone(), telemetry::trace_request)),
                     None => api,
