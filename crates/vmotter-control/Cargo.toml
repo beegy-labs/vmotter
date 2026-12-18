@@ -28,3 +28,4 @@ vmotter-worker = { path = "../vmotter-worker" }
 vmotter-edge = { path = "../vmotter-edge" }
 ring = "0.17"
 vmotter-observation = { path = "../vmotter-observation", features = ["management-tls"] }
+rustls-pemfile = "2"

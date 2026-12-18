@@ -3,6 +3,7 @@ mod patch_notes;
 mod startup;
 mod observation_policy;
 mod observation_modes;
+mod observation_registration;
 use startup::{Startup, load_startup};
 mod edge_routes;
 use edge_routes::{
@@ -535,6 +536,8 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/fleet-sites", get(fleet_registry::locations).post(fleet_registry::register_site))
                 .route("/settings/fleet-hosts/{id}", axum::routing::put(fleet_registry::update_host))
                 .route("/settings/internal-network", get(internal_network::list).post(internal_network::register))
+                .route("/settings/observation/registrations", post(observation_registration::register))
+                .route("/settings/observation/registrations/{id}", axum::routing::delete(observation_registration::revoke))
                 .route("/settings/observation/instances/{id}", axum::routing::put(observation_modes::update))
                 .route("/settings/project-accounts/{project}", axum::routing::put(project_accounts::save).delete(project_accounts::remove))
                 .route("/settings/project-quota/{project}", get(managed_network::project_quota).put(managed_network::update_project_quota))

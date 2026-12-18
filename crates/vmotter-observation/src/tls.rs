@@ -26,6 +26,14 @@ pub struct TlsSettings {
 }
 
 pub fn acceptor(settings: TlsSettings) -> Result<Acceptor> {
+    build_acceptor(settings, false)
+}
+
+pub fn enrollment_acceptor(settings: TlsSettings) -> Result<Acceptor> {
+    build_acceptor(settings, true)
+}
+
+fn build_acceptor(settings: TlsSettings, allow_enrollment: bool) -> Result<Acceptor> {
     let provider = Arc::new(default_provider());
     let mut ca = BufReader::new(File::open(settings.ca_certificate).context("open management CA")?);
     let mut roots = RootCertStore::empty();
@@ -38,8 +46,12 @@ pub fn acceptor(settings: TlsSettings) -> Result<Acceptor> {
     let chain = rustls_pemfile::certs(&mut cert).collect::<std::io::Result<Vec<_>>>()?;
     let mut key = BufReader::new(File::open(settings.private_key).context("open management key")?);
     let key = rustls_pemfile::private_key(&mut key)?.context("missing management key")?;
-    let verifier =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build()?;
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone());
+    let verifier = if allow_enrollment {
+        verifier.allow_unauthenticated().build()?
+    } else {
+        verifier.build()?
+    };
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
@@ -63,19 +75,17 @@ pub async fn serve(listener: TcpListener, router: Router, tls: Acceptor) -> std:
             else {
                 return;
             };
-            let Some(certificate) = stream
+            let certificate = stream
                 .get_ref()
                 .1
                 .peer_certificates()
-                .and_then(|chain| chain.first())
-            else {
-                return;
+                .and_then(|chain| chain.first());
+            let router = if let Some(certificate) = certificate {
+                let fingerprint = certificate_fingerprint(certificate.as_ref());
+                router.layer(Extension(VerifiedCertificate(fingerprint)))
+            } else {
+                router
             };
-            let fingerprint: [u8; 32] = digest(&SHA256, certificate.as_ref())
-                .as_ref()
-                .try_into()
-                .expect("SHA-256 produces 32 bytes");
-            let router = router.layer(Extension(VerifiedCertificate(fingerprint)));
             let _ = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(5))
@@ -83,4 +93,11 @@ pub async fn serve(listener: TcpListener, router: Router, tls: Acceptor) -> std:
                 .await;
         });
     }
+}
+
+pub fn certificate_fingerprint(der: &[u8]) -> [u8; 32] {
+    digest(&SHA256, der)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 produces 32 bytes")
 }

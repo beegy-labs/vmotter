@@ -75,6 +75,28 @@ impl PolicySync {
         })
     }
 
+    pub fn installation_id(&self) -> Uuid {
+        self.installation_id
+    }
+
+    pub async fn journal(&self, after: i64) -> Result<Vec<vmotter_observation::journal::Entry>> {
+        let mut endpoint = self.endpoint.clone();
+        endpoint.set_path("/api/internal/monitor/v1/journal");
+        endpoint
+            .query_pairs_mut()
+            .append_pair("after", &after.to_string());
+        let mut response = self.client.get(endpoint).send().await?.error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                chunk.len() <= 256 * 1024 - bytes.len(),
+                "Master journal response exceeds limit"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     async fn refresh(&self) -> Result<()> {
         // Full snapshots can be swapped atomically and recover from a missed
         // revision. The endpoint supplies an explicit lifetime even at rest.

@@ -226,11 +226,8 @@ pub(super) async fn edge_policy(
     let archive = headers
         .get("x-vmotter-traffic-windows")
         .is_some_and(|value| value == "1")
-        && app
-            .config
-            .instance_history
-            .as_ref()
-            .is_some_and(|settings| settings.load_balancers);
+        && (app.observation_master.is_some()
+            || app.config.instance_history.as_ref().is_some_and(|settings| settings.load_balancers));
     let supports_gateway = headers
         .get("x-vmotter-gateway-validity")
         .is_some_and(|value| value == "1");
@@ -425,11 +422,8 @@ pub(super) async fn edge_report(
     let generation = status.generation;
     let route_offer = status.route_offer;
     let applied = status.applied;
-    let archive = app
-        .config
-        .instance_history
-        .as_ref()
-        .is_some_and(|settings| settings.load_balancers);
+    let archive = app.observation_master.is_some()
+        || app.config.instance_history.as_ref().is_some_and(|settings| settings.load_balancers);
     let suffix = private_balancer_suffix(&app.config).map(str::to_owned);
     let subnets = app.config.edge_dhcp_subnets.clone();
     let accepted = task::spawn_blocking(move || {

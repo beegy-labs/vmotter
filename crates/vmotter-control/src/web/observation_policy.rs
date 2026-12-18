@@ -1,9 +1,12 @@
-use super::{ApiError, App};
+use super::{
+    ApiError, App,
+    observation_registration::{self, Authority, Issuer},
+};
 use crate::identity::auth::{self, Role as AccountRole};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Extension, Json, Router,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
     routing::get,
@@ -27,8 +30,8 @@ use uuid::Uuid;
 use vmotter_observation::{
     METRICS_RETENTION_MS,
     policy::{
-        Lease, MetricsAccess, POLICY_FRESHNESS_MS, Placement, Policy, Resource, Role, Sender,
-        SessionGrant, Snapshot,
+        Lease, MetricsAccess, POLICY_FRESHNESS_MS, Placement, Policy, ReplayPlacement, Resource,
+        Role, Sender, SessionGrant, Snapshot,
     },
     tls::{self, TlsSettings, VerifiedCertificate},
     token::{self, Claims, Scope, ScopeType},
@@ -48,7 +51,11 @@ pub(super) struct Settings {
     #[serde(default)]
     previous_keys: HashMap<String, [u8; 32]>,
     monitor_origins: Vec<String>,
+    #[serde(default)]
     monitors: Vec<ClientIdentity>,
+    enrollment: Option<Issuer>,
+    #[serde(default)]
+    audit_read: bool,
     #[serde(default)]
     nodes: BTreeMap<String, Node>,
 }
@@ -78,6 +85,8 @@ pub(super) struct Master {
     monitors: HashMap<[u8; 32], u64>,
     nodes: BTreeMap<String, Node>,
     viewer_fingerprint: Option<[u8; 32]>,
+    pub(super) authority: Option<Authority>,
+    audit_read: bool,
     policy: RwLock<Option<Arc<Policy>>>,
 }
 
@@ -86,7 +95,12 @@ impl Settings {
         self,
         viewer_fingerprint: Option<[u8; 32]>,
     ) -> Result<(Arc<Master>, SocketAddr, tls::Acceptor)> {
-        let tls = tls::acceptor(self.tls)?;
+        let authority = self.enrollment.map(Authority::new).transpose()?;
+        let tls = if authority.is_some() {
+            tls::enrollment_acceptor(self.tls)?
+        } else {
+            tls::acceptor(self.tls)?
+        };
         let mut identities = HashSet::new();
         let mut hosts = HashSet::new();
         ensure!(
@@ -107,7 +121,7 @@ impl Settings {
             "invalid Master observation key ID"
         );
         ensure!(
-            !self.monitors.is_empty()
+            (!self.monitors.is_empty() || authority.is_some())
                 && self
                     .monitors
                     .iter()
@@ -156,6 +170,8 @@ impl Settings {
                 .map(|peer| (peer.certificate_sha256, peer.valid_until_ms))
                 .collect(),
             nodes: self.nodes,
+            authority,
+            audit_read: self.audit_read,
             viewer_fingerprint,
             policy: RwLock::new(None),
         });
@@ -182,7 +198,17 @@ pub(super) async fn serve(
     };
     let router = Router::new()
         .route("/api/internal/monitor/v1/state", get(state))
+        .route("/api/internal/monitor/v1/journal", get(journal))
         .route("/api/internal/monitor/v1/config", get(config))
+        .route(
+            "/api/internal/monitor/v1/enroll",
+            axum::routing::post(observation_registration::enroll),
+        )
+        .route(
+            "/api/internal/monitor/v1/renew",
+            axum::routing::post(observation_registration::renew),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         .with_state(master);
     tokio::select! {
         result = tls::serve(listener, router, acceptor) => result?,
@@ -191,7 +217,7 @@ pub(super) async fn serve(
     Ok(())
 }
 
-fn epoch_ms() -> u64 {
+pub(super) fn epoch_ms() -> u64 {
     std::time::UNIX_EPOCH
         .elapsed()
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
@@ -217,7 +243,13 @@ fn account_id(installation: Uuid, role: AccountRole, project: Option<Uuid>) -> U
 }
 
 fn read_scopes() -> BTreeSet<Scope> {
-    [Scope::Metrics, Scope::History].into()
+    [
+        Scope::Metrics,
+        Scope::History,
+        Scope::Events,
+        Scope::Traffic,
+    ]
+    .into()
 }
 
 fn parse_role(value: &str) -> AccountRole {
@@ -264,30 +296,9 @@ impl Master {
                 &[],
             )?
             .get(0);
-        let mut senders = HashMap::new();
-        for (worker, node) in &self.nodes {
-            if node.identity.valid_until_ms <= now
-                || tx
-                    .query_opt(
-                        "SELECT 1 FROM vmotter.fleet_hosts WHERE id=$1 AND worker_name=$2",
-                        &[&node.host_id, worker],
-                    )?
-                    .is_none()
-            {
-                continue;
-            }
-            senders.insert(
-                node.host_id.to_string(),
-                Sender {
-                    role: Role::Node,
-                    host_id: node.host_id,
-                    certificate_sha256: node.identity.certificate_sha256,
-                    valid_until_ms: node.identity.valid_until_ms,
-                    host_collector: node.host_collector,
-                },
-            );
-        }
-        let (placements, metrics_access) = self.reconcile_placements(&mut tx, &senders, now)?;
+        let (senders, worker_sources) = self.registered_nodes(&mut tx, now)?;
+        let (placements, metrics_access) =
+            self.reconcile_placements(&mut tx, &worker_sources, now)?;
         let rows = tx.query(&format!("SELECT role, token_hash, project, floor(extract(epoch FROM expires_at)*1000)::bigint FROM ({SESSION_ROWS}) sessions WHERE expires_at>clock_timestamp()"), &[&self.viewer_fingerprint.as_ref().map(|value| value.as_slice())])?;
         let mut sessions = HashMap::new();
         for row in rows {
@@ -299,7 +310,11 @@ impl Master {
                 user_id: account_id(installation_id, role, project),
                 permission_version: 1,
                 valid_until_ms: valid_until_ms.try_into()?,
-                installation: BTreeSet::new(),
+                installation: if self.audit_read && role == AccountRole::Admin {
+                    [Scope::Audit].into()
+                } else {
+                    BTreeSet::new()
+                },
                 all_projects: if project.is_none() {
                     read_scopes()
                 } else {
@@ -314,7 +329,17 @@ impl Master {
                 "duplicate observation session"
             );
         }
+        let balancers = tx
+            .query(
+                "SELECT b.id,p.observation_id FROM vmotter.load_balancer_identities b
+             JOIN vmotter.projects p ON p.id=b.project_id",
+                &[],
+            )?
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
         let mut policy = Policy {
+            balancers,
             keys: self.keys.clone(),
             metrics_access,
             snapshot: Snapshot {
@@ -346,10 +371,68 @@ impl Master {
         Ok(policy)
     }
 
+    fn registered_nodes(
+        &self,
+        tx: &mut Transaction<'_>,
+        now: u64,
+    ) -> Result<(HashMap<String, Sender>, HashMap<String, String>)> {
+        let mut senders = HashMap::new();
+        let mut workers = HashMap::new();
+        let hosts = tx.query("SELECT id,worker_name FROM vmotter.fleet_hosts", &[])?;
+        for row in hosts {
+            let host_id: Uuid = row.get(0);
+            let worker: String = row.get(1);
+            let Some(node) = self
+                .nodes
+                .get(&worker)
+                .filter(|node| node.host_id == host_id && node.identity.valid_until_ms > now)
+            else {
+                continue;
+            };
+            let source = host_id.to_string();
+            workers.insert(worker, source.clone());
+            senders.insert(
+                source,
+                Sender {
+                    role: Role::Node,
+                    host_id,
+                    certificate_sha256: node.identity.certificate_sha256,
+                    valid_until_ms: node.identity.valid_until_ms,
+                    host_collector: node.host_collector,
+                },
+            );
+        }
+        if self.authority.is_some() {
+            for row in tx.query(
+                "SELECT r.host_id,h.worker_name,r.certificate_sha256,r.certificate_until_ms,r.host_collector
+                 FROM vmotter.observation_registration r JOIN vmotter.fleet_hosts h ON h.id=r.host_id
+                 WHERE r.role='node' AND NOT r.revoked AND r.certificate_until_ms>$1", &[&(now as i64)],
+            )? {
+                let fingerprint: &[u8] = row.get(2);
+                let host_id: Uuid = row.get(0);
+                let source = host_id.to_string();
+                let worker: String = row.get(1);
+                if self.nodes.contains_key(&worker) {
+                    continue;
+                }
+                workers.insert(worker, source.clone());
+                ensure!(senders.insert(source, Sender {
+                    role: Role::Node, host_id, certificate_sha256: fingerprint.try_into()?,
+                    valid_until_ms: u64::try_from(row.get::<_, i64>(3))?, host_collector: row.get(4),
+                }).is_none(), "duplicate Node registration");
+            }
+        }
+        Ok((senders, workers))
+    }
+
+    pub(super) fn statically_configured(&self, host: Uuid) -> bool {
+        self.nodes.values().any(|node| node.host_id == host)
+    }
+
     fn reconcile_placements(
         &self,
         tx: &mut Transaction<'_>,
-        senders: &HashMap<String, Sender>,
+        worker_sources: &HashMap<String, String>,
         now: u64,
     ) -> Result<(HashMap<Uuid, Vec<Placement>>, HashMap<Uuid, MetricsAccess>)> {
         let rows = tx.query(
@@ -371,25 +454,23 @@ impl Master {
                 continue;
             }
             let worker: &str = row.get(3);
-            let Some(node) = self.nodes.get(worker) else {
+            let Some(source) = worker_sources.get(worker) else {
                 continue;
             };
-            let source = node.host_id.to_string();
-            if senders.contains_key(&source)
-                && desired
-                    .insert(
-                        resource,
-                        (
-                            row.get::<_, Uuid>(0),
-                            row.get::<_, Uuid>(2),
-                            source,
-                            MetricsAccess {
-                                metrics: row.get(4),
-                                history: row.get(5),
-                            },
-                        ),
-                    )
-                    .is_some()
+            if desired
+                .insert(
+                    resource,
+                    (
+                        row.get::<_, Uuid>(0),
+                        row.get::<_, Uuid>(2),
+                        source.clone(),
+                        MetricsAccess {
+                            metrics: row.get(4),
+                            history: row.get(5),
+                        },
+                    ),
+                )
+                .is_some()
             {
                 collisions.insert(resource);
             }
@@ -474,18 +555,91 @@ impl Master {
     }
 }
 
-async fn state(
-    State(master): State<Arc<Master>>,
-    Extension(peer): Extension<VerifiedCertificate>,
-) -> Result<impl IntoResponse, StatusCode> {
-    let now = epoch_ms();
-    if !master
+async fn require_monitor(
+    master: &Master,
+    peer: Option<Extension<VerifiedCertificate>>,
+    now: u64,
+) -> Result<(), StatusCode> {
+    let Extension(peer) = peer.ok_or(StatusCode::UNAUTHORIZED)?;
+    let pinned = master
         .monitors
         .get(&peer.0)
-        .is_some_and(|until| *until > now)
-    {
-        return Err(StatusCode::FORBIDDEN);
+        .is_some_and(|until| *until > now);
+    if !pinned {
+        if master.authority.is_none() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let live = task::spawn_blocking(move || -> Result<bool> {
+            Ok(crate::storage::connect()?
+                .query_opt(
+                    "SELECT 1 FROM vmotter.observation_registration WHERE certificate_sha256=$1
+                 AND role='monitor' AND NOT revoked AND certificate_until_ms>$2",
+                    &[&&peer.0[..], &(now as i64)],
+                )?
+                .is_some())
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if !live {
+            return Err(StatusCode::FORBIDDEN);
+        }
     }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct JournalQuery {
+    #[serde(default)]
+    after: i64,
+}
+
+async fn journal(
+    State(master): State<Arc<Master>>,
+    peer: Option<Extension<VerifiedCertificate>>,
+    Query(query): Query<JournalQuery>,
+) -> Result<impl IntoResponse, StatusCode> {
+    require_monitor(&master, peer, epoch_ms()).await?;
+    if query.after < 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let items = task::spawn_blocking(
+        move || -> Result<Vec<vmotter_observation::journal::Entry>> {
+            let rows = crate::storage::connect()?.query(
+                "SELECT id,kind,project_id,resource_id,action,occurred_at_ms,data::text
+             FROM vmotter.observation_journal WHERE id>$1 ORDER BY id LIMIT 250",
+                &[&query.after],
+            )?;
+            Ok(rows
+                .into_iter()
+                .map(|row| vmotter_observation::journal::Entry {
+                    id: row.get(0),
+                    kind: match row.get::<_, &str>(1) {
+                        "event" => vmotter_observation::journal::Kind::Event,
+                        "traffic" => vmotter_observation::journal::Kind::Traffic,
+                        _ => vmotter_observation::journal::Kind::Audit,
+                    },
+                    data: row.get(6),
+                    project_id: row.get(2),
+                    resource_id: row.get(3),
+                    action: row.get(4),
+                    occurred_at_ms: row.get(5),
+                })
+                .collect())
+        },
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(items)))
+}
+
+async fn state(
+    State(master): State<Arc<Master>>,
+    peer: Option<Extension<VerifiedCertificate>>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let now = epoch_ms();
+    require_monitor(&master, peer, now).await?;
     let policy = master.current(now).await?;
     let body = serde_json::to_vec(policy.as_ref()).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok((
@@ -499,8 +653,9 @@ async fn state(
 
 async fn config(
     State(master): State<Arc<Master>>,
-    Extension(peer): Extension<VerifiedCertificate>,
+    peer: Option<Extension<VerifiedCertificate>>,
 ) -> Result<impl IntoResponse, StatusCode> {
+    let Extension(peer) = peer.ok_or(StatusCode::UNAUTHORIZED)?;
     let now = epoch_ms();
     let policy = master.current(now).await?;
     let (source_id, sender) = policy
@@ -509,25 +664,44 @@ async fn config(
         .iter()
         .find(|(_, sender)| sender.certificate_sha256 == peer.0 && sender.valid_until_ms > now)
         .ok_or(StatusCode::FORBIDDEN)?;
-    let instances = policy
-        .snapshot
-        .placements
-        .values()
-        .flatten()
-        .filter(|placement| {
-            placement.source_id == *source_id
-                && placement.from_ms <= now
-                && placement.until_ms.is_none()
-        })
-        .map(|placement| Resource {
-            resource_id: placement.resource_id,
-            generation: placement.generation,
-            store_metrics: true,
-        })
-        .collect();
+    let mut instances = Vec::new();
+    let mut replay = Vec::new();
+    for generations in policy.snapshot.placements.values() {
+        let Some(active) = generations.iter().find(|placement| {
+            placement.until_ms.is_none() && placement.from_ms <= now && placement.store_metrics
+        }) else {
+            continue;
+        };
+        if active.source_id == *source_id {
+            instances.push(Resource {
+                resource_id: active.resource_id,
+                generation: active.generation,
+                store_metrics: true,
+            });
+        }
+        for placement in generations.iter().filter(|placement| {
+            placement.job_id == active.job_id
+                && placement.project_id == active.project_id
+                && placement.source_id == *source_id
+                && placement.store_metrics
+        }) {
+            if let Some(until_ms) = placement.until_ms {
+                replay.push(ReplayPlacement {
+                    resource_id: placement.resource_id,
+                    generation: placement.generation,
+                    from_ms: placement.from_ms,
+                    until_ms,
+                });
+            }
+        }
+    }
+    instances.sort_unstable_by_key(|resource| resource.resource_id);
+    replay.sort_unstable_by_key(|placement| (placement.resource_id, placement.generation));
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(Lease {
+            revision: policy.snapshot.revision,
+            replay,
             issued_at_ms: policy.snapshot.issued_at_ms,
             valid_until_ms: policy.snapshot.valid_until_ms.min(sender.valid_until_ms),
             source_id: source_id.clone(),
@@ -546,7 +720,8 @@ async fn config(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TokenRequest {
-    project_id: String,
+    project_id: Option<String>,
+    scope_type: Option<ScopeType>,
     scopes: BTreeSet<Scope>,
 }
 
@@ -560,48 +735,39 @@ pub(super) async fn issue_token(
         .observation_master
         .as_ref()
         .ok_or((StatusCode::NOT_FOUND, "Monitor is disabled."))?;
-    if !auth::same_origin(&headers)
-        || request.scopes.is_empty()
-        || !request.scopes.is_subset(&read_scopes())
-    {
+    let scope_type = request.scope_type.unwrap_or(ScopeType::Project);
+    let valid_scopes = match scope_type {
+        ScopeType::Project => {
+            request.project_id.is_some() && request.scopes.is_subset(&read_scopes())
+        }
+        ScopeType::Installation => {
+            request.project_id.is_none()
+                && role == AccountRole::Admin
+                && master.audit_read
+                && request.scopes == [Scope::Audit].into()
+        }
+    };
+    if !auth::same_origin(&headers) || request.scopes.is_empty() || !valid_scopes {
         return Err((StatusCode::FORBIDDEN, "Monitor scope or origin is invalid."));
     }
     let cookie =
         auth::session_cookie(&headers).ok_or((StatusCode::UNAUTHORIZED, "Sign in to VMOtter."))?;
     let hash = auth::session_hash(cookie);
     let viewer = master.viewer_fingerprint;
-    let project_id = task::spawn_blocking(move || -> Result<Option<Uuid>> {
+    let project_id = task::spawn_blocking(move || -> Result<Option<Option<Uuid>>> {
         let row = crate::storage::connect()?.query_opt(
-            &format!(
-                "SELECT session.role, requested.observation_id FROM ({SESSION_ROWS}) session
-                      JOIN vmotter.projects requested ON requested.id=$3
+            &format!("SELECT session.role, requested.observation_id FROM ({SESSION_ROWS}) session
+                      LEFT JOIN vmotter.projects requested ON requested.id=$3
                       WHERE session.token_hash=$2 AND session.expires_at>clock_timestamp()
-                        AND (session.project IS NULL OR session.project=requested.observation_id)"
-            ),
-            &[
-                &viewer.as_ref().map(|value| value.as_slice()),
-                &&hash[..],
-                &request.project_id,
-            ],
+                        AND ($3::text IS NULL AND session.project IS NULL
+                             OR requested.observation_id IS NOT NULL
+                                AND (session.project IS NULL OR session.project=requested.observation_id))"),
+            &[&viewer.as_ref().map(|value| value.as_slice()), &&hash[..], &request.project_id],
         )?;
-        Ok(row
-            .filter(|row| parse_role(row.get(0)) == role)
-            .map(|row| row.get(1)))
-    })
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Monitor authorization unavailable.",
-        )
-    })?
-    .map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Monitor authorization unavailable.",
-        )
-    })?
-    .ok_or((StatusCode::NOT_FOUND, "Monitor project not found."))?;
+        Ok(row.filter(|row| parse_role(row.get(0)) == role).map(|row| row.get(1)))
+    }).await.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Monitor authorization unavailable."))?
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Monitor authorization unavailable."))?
+        .ok_or((StatusCode::NOT_FOUND, "Monitor project not found."))?;
     let now = epoch_ms();
     let policy = master
         .current(now)
@@ -621,10 +787,10 @@ pub(super) async fn issue_token(
     let claims = Claims {
         iss: master.issuer.clone(),
         aud: String::new(),
-        sub: account_id(installation_id, role, Some(project_id)),
+        sub: grant.user_id,
         installation_id,
-        scope_type: ScopeType::Project,
-        project_id: Some(project_id),
+        scope_type,
+        project_id,
         scopes: request.scopes,
         session_id,
         permission_version: grant.permission_version,
@@ -687,6 +853,8 @@ mod tests {
             key,
             monitor_origins: vec!["https://monitor.example.test/".into()],
             monitors: HashMap::new(),
+            authority: None,
+            audit_read: false,
             viewer_fingerprint: None,
             policy: RwLock::new(None),
             nodes: BTreeMap::from([("first".into(), host), ("second".into(), other)].map(

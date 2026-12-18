@@ -118,6 +118,15 @@ impl Connection {
     }
 }
 
+pub struct JournalSelection {
+    pub kind: vmotter_observation::journal::Kind,
+    pub project: Option<Uuid>,
+    pub resource: Option<Uuid>,
+    pub before: i64,
+    pub from: i64,
+    pub to: i64,
+}
+
 pub struct MetricsStore {
     reader: Connection,
     writer: Connection,
@@ -293,12 +302,199 @@ impl MetricsStore {
         matches!(response.chunk().await, Ok(Some(bytes)) if bytes.as_ref() == b"1\n")
     }
 
+    pub async fn journal_cursor(&self, installation: Uuid) -> Result<i64, StorageError> {
+        let _permit = self.reader.acquire().await?;
+        let body = b"SELECT max(id) FROM observation_journal_v1 WHERE installation_id={installation:UUID} FORMAT TabSeparated";
+        let output = self
+            .reader
+            .post(
+                &[("param_installation", installation.to_string())],
+                body.to_vec(),
+            )
+            .await?
+            .text()
+            .await
+            .map_err(|_| StorageError::Unavailable)?;
+        output.trim().parse().map_err(|_| StorageError::Unavailable)
+    }
+
+    pub async fn insert_journal(
+        &self,
+        installation: Uuid,
+        entries: &[vmotter_observation::journal::Entry],
+    ) -> Result<(), StorageError> {
+        #[derive(Serialize)]
+        struct Row<'a> {
+            installation_id: Uuid,
+            #[serde(flatten)]
+            entry: &'a vmotter_observation::journal::Entry,
+        }
+        let _permit = self.writer.acquire().await?;
+        let mut body = b"INSERT INTO observation_journal_v1 FORMAT JSONEachRow\n".to_vec();
+        for entry in entries {
+            serde_json::to_writer(
+                &mut body,
+                &Row {
+                    installation_id: installation,
+                    entry,
+                },
+            )
+            .map_err(|_| StorageError::Invalid)?;
+            body.push(b'\n');
+        }
+        let mut response = self
+            .writer
+            .post(&[("async_insert", "0".into())], body)
+            .await?;
+        if response
+            .chunk()
+            .await
+            .map_err(|_| StorageError::Unavailable)?
+            .is_some()
+        {
+            return Err(StorageError::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub async fn read_journal(
+        &self,
+        installation: Uuid,
+        selection: &JournalSelection,
+    ) -> Result<Vec<vmotter_observation::journal::Entry>, StorageError> {
+        let _permit = self.reader.acquire().await?;
+        let sql = b"SELECT
+              id,
+              tupleElement(any(record),1) AS kind,
+              tupleElement(any(record),2) AS project_id,
+              tupleElement(any(record),3) AS resource_id,
+              tupleElement(any(record),4) AS action,
+              tupleElement(any(record),5) AS occurred_at_ms,
+              tupleElement(any(record),6) AS data
+            FROM (
+              SELECT id,tuple(kind,project_id,resource_id,action,occurred_at_ms,data) AS record
+              FROM observation_journal_v1 WHERE installation_id={installation:UUID}
+                AND kind={kind:String} AND (kind='audit' OR project_id={project:UUID})
+                AND ({resource:UUID}=toUUID('00000000-0000-0000-0000-000000000000') OR resource_id={resource:UUID})
+                AND id<{before:Int64} AND occurred_at_ms>={from:Int64} AND occurred_at_ms<{to:Int64}
+            ) GROUP BY id HAVING uniqExact(record)=1 ORDER BY id DESC LIMIT 101
+            SETTINGS max_execution_time=2,max_rows_to_read=1000000,output_format_json_quote_64bit_integers=0
+            FORMAT JSONEachRow";
+        let mut response = self
+            .reader
+            .post(
+                &[
+                    ("param_installation", installation.to_string()),
+                    ("param_kind", selection.kind.as_str().to_string()),
+                    (
+                        "param_project",
+                        selection.project.unwrap_or_default().to_string(),
+                    ),
+                    (
+                        "param_resource",
+                        selection.resource.unwrap_or_default().to_string(),
+                    ),
+                    ("param_before", selection.before.to_string()),
+                    ("param_from", selection.from.to_string()),
+                    ("param_to", selection.to.to_string()),
+                ],
+                sql.to_vec(),
+            )
+            .await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| StorageError::Unavailable)?
+        {
+            if chunk.len() > 256 * 1024 - bytes.len() {
+                return Err(StorageError::Unavailable);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StorageError::Unavailable)
+    }
+
+    pub async fn traffic_windows(
+        &self,
+        installation: Uuid,
+        selection: &JournalSelection,
+    ) -> Result<Vec<serde_json::Value>, StorageError> {
+        let _permit = self.reader.acquire().await?;
+        let sql = b"SELECT intDiv(minute,1000) AS window_start,
+               sum(toUInt64OrZero(JSONExtractString(assumeNotNull(payload),'requests'))) AS requests,
+               sum(toUInt64OrZero(JSONExtractString(assumeNotNull(payload),'errors_5xx'))) AS errors_5xx,
+               sum(toUInt64OrZero(JSONExtractString(assumeNotNull(payload),'received_bytes'))) AS received_bytes,
+               sum(toUInt64OrZero(JSONExtractString(assumeNotNull(payload),'sent_bytes'))) AS sent_bytes
+            FROM (
+                SELECT id, min(occurred_at_ms) AS minute, any(data) AS payload
+                FROM observation_journal_v1 WHERE installation_id={installation:UUID}
+                    AND kind='traffic' AND project_id={project:UUID} AND resource_id={resource:UUID}
+                    AND occurred_at_ms>={from:Int64} AND occurred_at_ms<{to:Int64}
+                GROUP BY id HAVING uniqExact(tuple(occurred_at_ms,data))=1
+            ) GROUP BY minute ORDER BY window_start
+            SETTINGS max_execution_time=2,max_rows_to_read=1000000
+            FORMAT JSONEachRow";
+        let mut response = self
+            .reader
+            .post(
+                &[
+                    ("param_installation", installation.to_string()),
+                    (
+                        "param_project",
+                        selection.project.unwrap_or_default().to_string(),
+                    ),
+                    (
+                        "param_resource",
+                        selection.resource.unwrap_or_default().to_string(),
+                    ),
+                    ("param_from", selection.from.to_string()),
+                    ("param_to", selection.to.to_string()),
+                ],
+                sql.to_vec(),
+            )
+            .await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| StorageError::Unavailable)?
+        {
+            if chunk.len() > 512 * 1024 - bytes.len() {
+                return Err(StorageError::Unavailable);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::Deserializer::from_slice(&bytes)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StorageError::Unavailable)
+    }
+
     pub async fn range(
         &self,
         series: &MetricSeries,
         from_ms: u64,
         to_ms: u64,
     ) -> Result<Vec<RangeRow>, StorageError> {
+        self.range_generations(series, &[series.generation], from_ms, to_ms)
+            .await
+    }
+
+    pub async fn range_generations(
+        &self,
+        series: &MetricSeries,
+        generations: &[u64],
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<RangeRow>, StorageError> {
+        if generations.is_empty() || generations.len() > 4096 {
+            return Err(StorageError::Invalid);
+        }
+        let generations = serde_json::to_string(generations).map_err(|_| StorageError::Invalid)?;
         if Window::new(from_ms, to_ms, 5000, 5000).is_none() {
             return Err(StorageError::Invalid);
         }
@@ -310,7 +506,7 @@ impl MetricsStore {
                     ("param_installation_id", series.installation_id.to_string()),
                     ("param_project_id", series.project_id.to_string()),
                     ("param_resource_id", series.resource_id.to_string()),
-                    ("param_generation", series.generation.to_string()),
+                    ("param_generations", generations),
                     ("param_from_ms", from_ms.to_string()),
                     ("param_to_ms", to_ms.to_string()),
                 ],

@@ -134,7 +134,10 @@ impl Snapshot {
                             .all(|sample| placement.contains(sample.sampled_at_ms))
                 });
                 let placement = matches.next().ok_or(Denied::Scope)?;
-                if matches.next().is_some() || current.project_id != placement.project_id {
+                if matches.next().is_some()
+                    || current.project_id != placement.project_id
+                    || current.job_id != placement.job_id
+                {
                     return Err(Denied::Scope);
                 }
                 Ok(Some(placement.project_id))
@@ -258,6 +261,8 @@ pub struct Policy {
     pub snapshot: Snapshot,
     pub keys: HashMap<String, [u8; 32]>,
     pub metrics_access: HashMap<Uuid, MetricsAccess>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub balancers: HashMap<Uuid, Uuid>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -268,12 +273,16 @@ pub struct MetricsAccess {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Lease {
+    #[serde(default)]
+    pub revision: u64,
     pub issued_at_ms: u64,
     pub valid_until_ms: u64,
     pub source_id: String,
     pub monitor_origins: Vec<String>,
     pub collection_interval_ms: u64,
     pub instances: Vec<Resource>,
+    #[serde(default)]
+    pub replay: Vec<ReplayPlacement>,
     pub host: Option<Resource>,
 }
 
@@ -283,3 +292,13 @@ pub struct Resource {
     pub generation: u64,
     pub store_metrics: bool,
 }
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReplayPlacement {
+    pub resource_id: Uuid,
+    pub generation: u64,
+    pub from_ms: u64,
+    pub until_ms: u64,
+}
+
+pub const POLICY_REVISION_HEADER: &str = "x-vmotter-policy-revision";

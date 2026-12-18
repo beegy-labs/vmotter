@@ -53,10 +53,12 @@ def main():
         ch(f"CREATE DATABASE {database}")
         stack.callback(ch, f"DROP DATABASE IF EXISTS {database} SYNC")
         ch(Path(__file__).resolve().parents[1].joinpath("sql/metrics_v1.sql").read_text(), True)
+        ch(Path(__file__).resolve().parents[1].joinpath("sql/journal_v1.sql").read_text(), True)
         for user, privilege in [(reader, "SELECT"), (writer, "INSERT")]:
             ch(f"CREATE USER {user} IDENTIFIED WITH no_password")
             stack.callback(ch, f"DROP USER IF EXISTS {user}")
             ch(f"GRANT {privilege} ON {database}.observation_metrics_v1 TO {user}")
+            ch(f"GRANT {privilege} ON {database}.observation_journal_v1 TO {user}")
 
         ca = str(directory / "ca.crt")
         invoke("openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
@@ -101,7 +103,8 @@ def main():
             "observation_master": {
                 "listen": f"127.0.0.1:{master}", "tls": tls(master_cert, master_key), "issuer": "fixture",
                 "key_id": "fixture", "signing_key": str(signing), "monitor_origins": [ingest_origin],
-                "monitors": [identity(monitor_cert)],
+                "monitors": [identity(monitor_cert)], "audit_read": True,
+                "enrollment": {"ca_certificate": ca, "ca_private_key": str(directory / "ca.key"), "trust_chain": ca},
                 "nodes": {"node": {"host_id": host, "identity": identity(node_cert)}},
             },
         })
@@ -131,7 +134,7 @@ def main():
             "runtime": {"management_tls": tls(monitor_cert, monitor_key),
                         "master": {"origin": master_origin, "identity": str(monitor_identity),
                                    "ca_certificate": ca, "issuer": "fixture", "installation_id": installation},
-                        "reader": connection(reader), "writer": connection(writer)},
+                        "reader": connection(reader), "writer": connection(writer), "journal": True},
         }))
         node_tls = client(node_cert, node_key)
         monitor_tls = client(monitor_cert, monitor_key)
@@ -153,6 +156,44 @@ def main():
                              data=json.dumps({"metrics": mode, "history": mode}).encode(), headers=headers, method="PUT")
             with urlopen(method, timeout=5) as result:
                 assert result.status == 204
+
+        grant = json.loads(eventually(lambda: request(dashboard + "/api/settings/observation/registrations",
+            {"host_id": host, "role": "monitor"}, headers), 201))
+        no_certificate = ssl.create_default_context(cafile=ca)
+        assert request(state, context=no_certificate)[0] == 401
+
+        def csr(name):
+            key = str(directory / (name + ".key"))
+            pem = invoke("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+                         "-keyout", key, "-subj", "/CN=untrusted-csr-subject").decode()
+            return key, pem
+
+        enrollment_url = master_origin + "/api/internal/monitor/v1/enroll"
+        renewal_url = master_origin + "/api/internal/monitor/v1/renew"
+        enrollment_key, first_csr = csr("enrolled")
+        renewal_key, next_csr = csr("renewed")
+        payload = {key: grant[key] for key in ("registration_id", "registration_token")}
+        payload["csr"] = first_csr
+        json_headers = {"Content-Type": "application/json"}
+        enrolled = json.loads(eventually(lambda: request(enrollment_url, payload, json_headers, no_certificate), 200))
+        assert request(enrollment_url, {**payload, "csr": next_csr}, json_headers, no_certificate)[0] == 403
+        assert json.loads(request(enrollment_url, payload, json_headers, no_certificate)[1]) == enrolled
+        enrolled_cert = directory / "enrolled.crt"
+        enrolled_cert.write_text(enrolled["certificate"])
+        enrolled_tls = client(enrolled_cert, enrollment_key)
+        assert request(state, context=enrolled_tls)[0] == 200
+        renewed = json.loads(eventually(lambda: request(renewal_url, {"csr": next_csr}, json_headers, enrolled_tls), 200))
+        assert json.loads(request(renewal_url, {"csr": next_csr}, json_headers, enrolled_tls)[1]) == renewed
+        assert request(state, context=enrolled_tls)[0] == 403
+        renewed_cert = directory / "renewed.crt"
+        renewed_cert.write_text(renewed["certificate"])
+        renewed_tls = client(renewed_cert, renewal_key)
+        assert request(state, context=renewed_tls)[0] == 200
+        with urlopen(Request(dashboard + "/api/settings/observation/registrations/" + grant["registration_id"],
+                             headers=headers, method="DELETE"), timeout=5) as result:
+            assert result.status == 204
+        assert request(state, context=renewed_tls)[0] == 403
+        assert request(renewal_url, {"csr": next_csr}, json_headers, renewed_tls)[0] == 403
 
         caps = dashboard + "/api/monitor-capabilities?resource_id=" + job
         assert json.loads(request(caps, headers=headers)[1])["features"]["metrics"] == "legacy"
@@ -181,6 +222,33 @@ def main():
         assert json.loads(request(metrics, headers=authorization)[1])["cpu_time_ns"] == "9007199254740993"
         assert request(query_origin + f"/monitor/v1/instances/{foreign_job}/metrics", headers=authorization)[0] == 404
         assert request(query_origin + f"/monitor/v1/instances/{job}/history?hours=24", headers=authorization)[0] == 200
+        audit = json.loads(eventually(lambda: request(dashboard + "/api/monitor-token",
+            {"scope_type": "installation", "scopes": ["audit:read"]}, headers), 200))
+        audit_headers = {"Authorization": "Bearer " + audit["access_token"]}
+        assert request(metrics, headers=audit_headers)[0] == 403
+        audit_url = query_origin + "/monitor/v1/audit"
+
+        def journal_rows(url, auth, key="items"):
+            status, body = request(url, headers=auth)
+            if status == 200 and not json.loads(body)[key]:
+                return 202, body
+            return status, body
+
+        audit_items = json.loads(eventually(lambda: journal_rows(audit_url, audit_headers), 200))["items"]
+        assert sum(entry["action"] == "instance_observation_policy_changed" for entry in audit_items) == 2
+        balancer = str(uuid.uuid4())
+        pg(f"INSERT INTO vmotter.load_balancer_identities(id,hostname,project_id) VALUES ('{balancer}','traffic.test','default')")
+        minute = int(time.time()) // 60 * 60 - 60
+        counters = json.dumps({"requests": 11, "errors_5xx": 2, "received_bytes": 900, "sent_bytes": 721})
+        pg(f"INSERT INTO vmotter.load_balancer_samples_pending(project_id,load_balancer_id,hostname,window_start,counters) "
+           f"VALUES ('default','{balancer}','traffic.test',{minute},'{counters}')")
+        traffic = json.loads(eventually(lambda: request(dashboard + "/api/monitor-token",
+            {"project_id": "default", "scopes": ["traffic:read"]}, headers), 200))
+        traffic_headers = {"Authorization": "Bearer " + traffic["access_token"]}
+        traffic_url = query_origin + f"/monitor/v1/load-balancers/{balancer}/traffic"
+        windows = json.loads(eventually(lambda: journal_rows(traffic_url, traffic_headers, "windows"), 200))["windows"]
+        assert int(windows[0]["requests"]) == 11 and int(windows[0]["errors_5xx"]) == 2
+        assert request(audit_url, headers=traffic_headers)[0] == 403
         assert request(dashboard + "/api/logout", {}, headers)[0] == 200
         eventually(lambda: request(metrics, headers=authorization), 401)
 

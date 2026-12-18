@@ -24,7 +24,7 @@ FROM
       AND project_id = {project_id:UUID}
       AND kind = 'instance_metrics'
       AND resource_id = {resource_id:UUID}
-      AND generation = {generation:UInt64}
+      AND generation IN {generations:Array(UInt64)}
       AND sampled_at_ms >= {from_ms:UInt64}
       AND sampled_at_ms < {to_ms:UInt64}
 )

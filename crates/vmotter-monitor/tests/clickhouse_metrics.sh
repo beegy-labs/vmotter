@@ -31,7 +31,7 @@ insert "$project" "$sampled" "$((sampled + 1))" 18446744073709551615
 insert "$other_project" "$sampled" "$sampled" 1
 insert "$project" "$next" "$next" 2
 read_range() {
-    query "$endpoint/?database=$database&param_installation_id=$installation&param_project_id=$project&param_resource_id=$resource&param_generation=1&param_from_ms=$sampled&param_to_ms=$next"     --data-binary "@$sql_directory/metrics_range_v1.sql"
+    query "$endpoint/?database=$database&param_installation_id=$installation&param_project_id=$project&param_resource_id=$resource&param_generations=%5B1%5D&param_from_ms=$sampled&param_to_ms=$next"     --data-binary "@$sql_directory/metrics_range_v1.sql"
 }
 result=$(read_range)
 printf '%s\n' "$result" | python3 -c '

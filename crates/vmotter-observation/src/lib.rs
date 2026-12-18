@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
 
+pub mod journal;
 pub mod policy;
 #[cfg(feature = "management-tls")]
 pub mod tls;

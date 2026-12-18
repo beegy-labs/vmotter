@@ -50,6 +50,8 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/057_observation_project_identity.sql"))?;
     transaction.batch_execute(include_str!("../migrations/058_observation_policy.sql"))?;
     transaction.batch_execute(include_str!("../migrations/059_observation_modes.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/060_observation_registration.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/061_observation_journal.sql"))?;
     transaction.commit()?;
     Ok(())
 }

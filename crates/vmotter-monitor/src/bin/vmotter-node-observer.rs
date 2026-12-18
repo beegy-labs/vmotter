@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 use vmotter_observation::{
     Accepted, Batch, Counters, Ingest, Kind, MAX_BODY_BYTES, MAX_RECORDS, Sample, VERSION,
-    policy::Lease,
+    policy::{Lease, POLICY_REVISION_HEADER},
     queue::{DEFAULT_LIMIT_BYTES, Spool},
 };
 
@@ -30,6 +30,7 @@ struct Settings {
 trait LeaseChecks {
     fn valid(&self, now: u64) -> bool;
     fn permits(&self, batch: &Batch) -> bool;
+    fn permits_replay(&self, batch: &Batch) -> bool;
 }
 
 impl LeaseChecks for Lease {
@@ -65,6 +66,19 @@ impl LeaseChecks for Lease {
                 && resource.resource_id == batch.resource_id
                 && resource.generation == batch.generation
         })
+    }
+    fn permits_replay(&self, batch: &Batch) -> bool {
+        self.permits(batch)
+            || (batch.kind == Kind::InstanceMetrics
+                && batch.source_id == self.source_id
+                && self.replay.iter().any(|placement| {
+                    placement.resource_id == batch.resource_id
+                        && placement.generation == batch.generation
+                        && batch.records.iter().all(|sample| {
+                            sample.sampled_at_ms >= placement.from_ms
+                                && sample.sampled_at_ms < placement.until_ms
+                        })
+                }))
     }
 }
 
@@ -190,6 +204,7 @@ async fn send(client: &Client, lease: &Lease, request: &Ingest) -> Result<Delive
         let request_builder = client
             .post(endpoint)
             .header("Content-Type", "application/json")
+            .header(POLICY_REVISION_HEADER, lease.revision)
             .body(body.clone());
         let Ok(response) = request_builder.send().await else {
             continue;
@@ -222,7 +237,7 @@ async fn deliver(
     let eligible: Vec<_> = request
         .batches
         .iter()
-        .filter(|batch| lease.permits(batch))
+        .filter(|batch| lease.permits_replay(batch))
         .cloned()
         .collect();
     let mut rejected = request.batches.len() - eligible.len();
@@ -296,10 +311,11 @@ async fn main() -> Result<()> {
                     previous.source_id != lease.source_id
                         || previous.instances != lease.instances
                         || previous.host != lease.host
+                        || previous.replay != lease.replay
                 });
                 if changed {
                     let mut spool = policy_spool.lock().await;
-                    let removed = spool.retain(|batch| lease.permits(batch))?;
+                    let removed = spool.retain(|batch| lease.permits_replay(batch))?;
                     if removed != 0 {
                         eprintln!("Node dropped {removed} revoked metric batches");
                     }
