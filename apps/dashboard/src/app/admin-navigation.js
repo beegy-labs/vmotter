@@ -100,7 +100,7 @@ const monitorRoutes = {
   metal: { view: 'metal' },
   vks: { view: 'vks' },
   'log-storage-status': { view: 'log-storage-status' },
-  'fleet-diagnostics': { view: '', aliases: ['clusters', 'nodes', 'pods'] },
+  'fleet-diagnostics': { view: 'clusters', aliases: ['summary', 'nodes', 'pods'] },
   overview: { view: 'kubernetes', scope: ['cluster', 'region'] },
   'fleet-hosts': { view: 'hosts', scope: ['region', 'host', 'status'] },
   'fleet-events': { view: 'events', scope: ['region', 'event'] },

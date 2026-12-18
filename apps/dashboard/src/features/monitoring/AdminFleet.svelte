@@ -1,4 +1,6 @@
 <script>
+  import ListPagination from '../../shared/ui/ListPagination.svelte';
+  import ResourceInspector from '../../shared/ui/ResourceInspector.svelte';
   import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { previousPageOffset, observationLabels, observationOptions } from "../../shared/observability/observation.js";
   import WorkerGroupCapacityTable from "../../shared/ui/WorkerGroupCapacityTable.svelte";
@@ -18,7 +20,12 @@
   function locationState() {
     const params = new URLSearchParams(window.location.search);
     const view = params.get('view');
-    return { view: views.includes(view) ? view : 'summary', status: params.get('status') || 'all', query: params.get('q') || '', cluster: params.get('cluster') || '', region: params.get('region') || '', workload: params.get('workload') || '',
+    const size = Number(params.get('limit'));
+    const offset = Number(params.get('offset'));
+    return { pageSize: [25, 50, 100].includes(size) ? size : 25,
+      offset: Number.isSafeInteger(offset) && offset > 0 ? offset : 0,
+      pod: view === 'pods' ? params.get('pod') || '' : '',
+      view: views.includes(view) ? view : 'summary', status: params.get('status') || 'all', query: params.get('q') || '', cluster: params.get('cluster') || '', region: params.get('region') || '', workload: params.get('workload') || '',
       detailCluster: view === 'nodes' ? params.get('nodeCluster') || '' : '',
       node: params.get('node') || '', worker: view === 'nodes' ? params.get('worker') || '' : '', layout: params.get('layout') === 'grid' ? 'grid' : 'table' };
   }
@@ -47,7 +54,18 @@
   let eventError = $state('');
   let eventRequest;
   let listing = $state(null);
-  let offset = $state(0);
+  let offset = $state(initial.offset);
+  let pageSize = $state(initial.pageSize);
+  let podSelection = $state(initial.pod);
+  let selectedPod = $derived(listing?.rows.find(row => podKey(row) === podSelection));
+  let podTrigger;
+  let podTitle = $state();
+  let listSearch = $state();
+
+  function podKey(row) {
+    return JSON.stringify([row.cluster, row.namespace, row.name, row.uid ?? null]);
+  }
+
   let busy = $state(false);
   let summaryError = $state('');
   let listError = $state('');
@@ -85,6 +103,12 @@
     const url = new URL(window.location.href);
     url.searchParams.set('area', 'monitor');
     url.searchParams.set('view', view);
+    if (view !== 'summary' && offset) url.searchParams.set('offset', offset);
+    else url.searchParams.delete('offset');
+    if (view !== 'summary' && pageSize !== 25) url.searchParams.set('limit', pageSize);
+    else url.searchParams.delete('limit');
+    if (view === 'pods' && podSelection) url.searchParams.set('pod', podSelection);
+    else url.searchParams.delete('pod');
     if (view === 'nodes' && worker) url.searchParams.set('worker', worker);
     else url.searchParams.delete('worker');
     if (view === 'nodes' && layout === 'grid') url.searchParams.set('layout', layout);
@@ -151,30 +175,35 @@
     }
   }
 
-  async function loadList(next = restorePosition?.offset ?? 0, retry = true) {
+  async function loadList(next = offset, retry = true, pinRevision = true) {
     listRequest?.abort();
     if (view === 'summary') return;
     const request = new AbortController();
     listRequest = request;
     busy = true;
     listError = '';
-    const params = new URLSearchParams({ status, q: query.trim(), offset: next });
+    const params = new URLSearchParams({ status, q: query.trim(), offset: next, limit: pageSize });
     if (cluster) params.set('cluster', cluster);
     if (region) params.set('region', region);
     if (worker && view === 'nodes') params.set('worker', worker);
     if (node && view === 'pods') params.set('node', node);
     if (workload && view === 'pods') params.set('workload', workload);
-    if (next && listing?.revision != null) params.set('revision', listing.revision);
+    if (pinRevision && next && listing?.revision != null) params.set('revision', listing.revision);
     try {
       const result = await api('/api/monitor/' + view + '?' + params, observationOptions(request.signal));
       if (request.signal.aborted) return;
-      if (next > 0 && result.total > 0 && !result.rows.length) return loadList(0, false);
+      if (next > 0 && !result.rows.length) return loadList(0, false);
       listing = result;
       offset = next;
+      remember();
       void restorePositionAfterRender();
     } catch (failure) {
       if (request.signal.aborted) return;
       if (failure.status === 409 && retry) return loadList(0, false);
+      if ([401, 403].includes(failure.status)) {
+        listing = null;
+        podSelection = '';
+      }
       listError = failure.message;
     } finally {
       if (listRequest === request) busy = false;
@@ -193,7 +222,10 @@
         observationOptions(request.signal));
       if (!request.signal.aborted) detail = response;
     } catch (failure) {
-      if (!request.signal.aborted) detailError = failure.message;
+      if (!request.signal.aborted) {
+        if ([401, 403, 404].includes(failure.status)) detail = null;
+        detailError = failure.message;
+      }
     } finally {
       if (detailRequest === request) detailRequest = null;
     }
@@ -227,8 +259,10 @@
   function openAssignedNode(row, event) {
     savePosition();
     clearTimeout(filterTimer);
+    filterTimer = undefined;
     if (cluster !== row.cluster) clearSummary();
     cluster = row.cluster;
+    podSelection = '';
     view = 'nodes';
     worker = '';
     query = '';
@@ -250,22 +284,40 @@
     void refreshSummary();
   }
 
-  function closeNode() {
+  async function closeNode() {
     detailRequest?.abort();
     node = '';
     detailCluster = '';
     detail = null;
     remember();
-    nodeButton?.focus();
+    await tick();
+    (nodeButton?.isConnected ? nodeButton : listSearch)?.focus();
+  }
+
+  async function openPod(row, trigger) {
+    podTrigger = trigger;
+    podSelection = podKey(row);
+    remember();
+    await tick();
+    podTitle?.focus();
+  }
+
+  async function closePod() {
+    podSelection = '';
+    remember();
+    await tick();
+    (podTrigger?.isConnected ? podTrigger : listSearch)?.focus();
   }
 
   function select(next, nextStatus = 'all', nextWorkload = '', nextNode = '', nextWorker = '') {
     savePosition();
     restorePosition = null;
     clearTimeout(filterTimer);
+    filterTimer = undefined;
     detailRequest?.abort();
     detail = null;
     detailCluster = '';
+    podSelection = '';
     node = nextNode;
     worker = nextWorker;
     view = next;
@@ -280,9 +332,19 @@
   }
 
   function filter() {
+    offset = 0;
+    podSelection = '';
+    if (view === 'nodes' && detailCluster) {
+      detailRequest?.abort();
+      detailCluster = '';
+      detail = null;
+      node = '';
+    }
+    listRequest?.abort();
     remember();
     clearTimeout(filterTimer);
-    filterTimer = setTimeout(() => loadList(), 200);
+    filterTimer = undefined;
+    filterTimer = setTimeout(() => { filterTimer = undefined; void loadList(); }, 200);
   }
 
   function showRegion(id) {
@@ -302,12 +364,14 @@
 
   function changeScope() {
     clearTimeout(filterTimer);
+    filterTimer = undefined;
     savePosition();
     restorePosition = null;
     detailRequest?.abort();
     detail = null;
     detailCluster = '';
     node = '';
+    podSelection = '';
     worker = '';
     clearSummary();
     listing = null;
@@ -326,6 +390,9 @@
     restorePosition = event.state?.fleetPosition;
     const next = locationState();
     const changedScope = next.cluster !== cluster || next.region !== region;
+    clearTimeout(filterTimer);
+    filterTimer = undefined;
+    detailRequest?.abort();
     view = next.view;
     status = statuses.includes(next.status) ? next.status : 'all';
     query = next.query;
@@ -338,6 +405,9 @@
     layout = next.layout;
     detail = null;
     listing = null;
+    offset = next.offset || restorePosition?.offset || 0;
+    pageSize = next.pageSize;
+    podSelection = next.pod;
     if (changedScope) clearSummary();
     refresh();
   }
@@ -349,13 +419,14 @@
     refresh();
     const timer = setInterval(() => {
       void refreshSummary();
-      if (view !== 'summary' && offset === 0 && !busy) void loadList();
+      if (view !== 'summary' && !busy && !filterTimer) void loadList(offset, true, false);
       if (!detailRequest) void loadDetail();
     }, 10000);
     window.addEventListener('popstate', restore);
     return () => {
       clearInterval(timer);
       clearTimeout(filterTimer);
+    filterTimer = undefined;
       listRequest?.abort();
       summaryRequest?.abort();
       detailRequest?.abort();
@@ -367,9 +438,9 @@
 
 <PageHeader>
   <div>
-    <h1>{t('Fleet overview')}</h1>
+    <h1>{t('Kubernetes diagnostics')}</h1>
     {#if summary?.observed_at}
-      <p class="muted">{t('Oldest Kubernetes snapshot')} · {new Date(summary.observed_at * 1000).toLocaleString()}</p>
+      <p class="muted">{t('Oldest Kubernetes snapshot')} · {new Date(summary.observed_at * 1000).toLocaleString(undefined, { timeZoneName: 'short' })}</p>
     {/if}
   </div>
   <div class="fleet-tabs">
@@ -573,7 +644,31 @@
     <p role="status">{t('Loading…')}</p>
   {/if}
 {:else}
-  {#if view === 'nodes' && detailCluster && node}
+  {#snippet inspectorDetail()}
+  {#if view === 'pods'}
+    <section class="panel">
+      <div class="panel-heading">
+        <h2 bind:this={podTitle} tabindex="-1">{selectedPod?.name ?? t('Pod details')}</h2>
+        <button class="secondary" type="button" onclick={closePod}>{t('Close')}</button>
+      </div>
+      {#if selectedPod}
+        <dl class="fleet-node-facts">
+          <div><dt>{t('Cluster')}</dt><dd>{selectedPod.cluster}</dd></div>
+          <div><dt>{t('Namespace')}</dt><dd>{selectedPod.namespace}</dd></div>
+          {#if listing.observed_at}<div><dt>{t('Oldest Kubernetes snapshot')}</dt><dd>{new Date(listing.observed_at * 1000).toLocaleString(undefined, { timeZoneName: 'short' })}</dd></div>{/if}
+          <div><dt>{t('Status')}</dt><dd>{t(selectedPod.ready ? 'Ready' : 'Not ready')} · {t(selectedPod.phase)}</dd></div>
+          <div><dt>{t('Workload')}</dt><dd>{t(selectedPod.workload?.kind ?? 'Unknown')} {selectedPod.workload?.name ?? ''}</dd></div>
+          <div><dt>{t('Node')}</dt><dd>
+            {#if selectedPod.node}
+              <button class="text-button" type="button" onclick={event => openAssignedNode(selectedPod, event)}>{selectedPod.node}</button>
+            {:else}—{/if}
+          </dd></div>
+        </dl>
+      {:else}
+        <p class="fleet-details">{t(listing ? 'The selected pod is outside this page.' : 'Loading…')}</p>
+      {/if}
+    </section>
+  {:else}
     <section class="panel fleet-node-detail">
       <div class="panel-heading">
         <h2 tabindex="-1" bind:this={detailTitle}>{node} <small class="muted">{detailCluster}</small></h2>
@@ -589,6 +684,7 @@
           <div><dt>{t('Region')} / {t('Zone')} / {t('Site')}</dt><dd>{[detail.placement?.region, detail.placement?.zone, detail.placement?.site].filter(Boolean).join(' / ') || '—'}</dd></div>
         </dl>
         <div class="fleet-details">
+          {#if detail.observed_at}<small class="muted">{t('Last successful observation')} · {new Date(detail.observed_at * 1000).toLocaleString(undefined, { timeZoneName: 'short' })}</small>{/if}
           {#if states[detail.cluster_state]}<span class="muted">{t(states[detail.cluster_state])}</span>{/if}
           <button class="secondary" type="button" data-fleet-focus="node-pods" onclick={showNodePods}>{t('Pods')} · {number(detail.pod_count)}</button>
         </div>
@@ -597,6 +693,8 @@
       {/if}
     </section>
   {/if}
+  {/snippet}
+  {#snippet inspectorList()}
   <section class="panel" aria-busy={busy}>
     <div class="panel-heading">
       <h2>{t(view === 'clusters' ? 'Clusters' : view === 'nodes' ? 'Nodes' : 'Pods')} · {number(listing?.total)}</h2>
@@ -609,7 +707,7 @@
       {/if}
     </div>
     <div class="fleet-details filter-row">
-      <input type="search" maxlength="253" aria-label={t('Search')} placeholder={t('Search')} bind:value={query} oninput={filter} />
+      <input bind:this={listSearch} type="search" maxlength="253" aria-label={t('Search')} placeholder={t('Search')} bind:value={query} oninput={filter} />
       {#if view === 'nodes' && worker}
         <button type="button" class="secondary" onclick={() => { worker = ''; filter(); }}>{worker} ×</button>
       {/if}
@@ -669,7 +767,7 @@
           <tbody role={'rowgroup'}>
             {#each listing.rows as row (row.cluster + '/' + (view === 'pods' ? row.namespace + '/' + row.name : row.name))}
               <tr role={'row'}>
-                <td role={'cell'}>{#if view === 'nodes'}<button class="text-button" type="button" data-fleet-focus={JSON.stringify(['node', row.cluster, row.name])} onclick={(event) => openNode(row, event)}>{row.name}</button>{:else}{row.name}{/if}{#if clusters.length > 1 && !cluster} <small class="muted">{row.cluster}</small>{/if}{#if view === 'pods'} <small class="muted">{row.namespace}</small>{/if}</td>
+                <td role={'cell'}>{#if view === 'nodes'}<button class="text-button" type="button" data-fleet-focus={JSON.stringify(['node', row.cluster, row.name])} onclick={(event) => openNode(row, event)}>{row.name}</button>{:else}<button class="text-button" type="button" aria-expanded={podSelection === podKey(row)} onclick={event => openPod(row, event.currentTarget)}>{row.name}</button>{/if}{#if clusters.length > 1 && !cluster} <small class="muted">{row.cluster}</small>{/if}{#if view === 'pods'} <small class="muted">{row.namespace}</small>{/if}</td>
                 <td role={'cell'} data-label={t('Status')}>{t(row.ready ? 'Ready' : 'Not ready')}{#if row.phase} · {t(row.phase)}{/if}</td>
                 <td role={'cell'} data-label={t(view === 'pods' ? 'Nodes' : 'Role')}>
                   {#if view === 'pods'}
@@ -685,17 +783,20 @@
         </table>
         {/if}
       </div>
-      <div class="fleet-details">
-        <button class="secondary" disabled={busy || !offset} onclick={() => loadList(previousPageOffset(listing, offset))}>{t('Previous')}</button>
-        <span>{offset + 1}–{offset + listing.rows.length} / {number(listing.total)}</span>
-        <button class="secondary" disabled={busy || listing.next_offset == null} onclick={() => loadList(listing.next_offset)}>{t('Next')}</button>
-      </div>
+      <ListPagination {t} {busy} size={pageSize} sizes={[25, 50, 100]}
+        resize={size => { pageSize = size; filter(); }}
+        first={offset + 1} last={offset + listing.rows.length} total={number(listing.total)}
+        previous={offset ? () => { podSelection = ''; void loadList(previousPageOffset(listing, offset)); } : undefined}
+        next={listing.next_offset == null ? undefined : () => { podSelection = ''; void loadList(listing.next_offset); }} />
     {:else if !busy && listing}
       <p class="fleet-details">{t(states[listing.cluster_state] ?? 'No matching resources')}</p>
     {:else if busy && !listing}
       <p class="fleet-details" role="status">{t('Loading…')}</p>
     {/if}
   </section>
+  {/snippet}
+  <ResourceInspector list={inspectorList} singleColumnDetail close={view === 'pods' ? closePod : closeNode}
+    detail={(view === 'nodes' && detailCluster && node) || (view === 'pods' && podSelection) ? inspectorDetail : undefined} />
 {/if}
 
 <style>

@@ -456,7 +456,7 @@
   function navigate(destination, load) {
     error = '';
     const url = new URL(window.location.href);
-    const scopeKeys = ['view', 'status', 'q', 'cluster', 'region', 'workload', 'node', 'nodeCluster', 'network', 'vpc', 'subnet', 'port', 'host', 'event', 'layout', 'worker', 'zone', 'site', 'role', 'state', 'offset', 'tab'];
+    const scopeKeys = ['view', 'status', 'q', 'cluster', 'region', 'workload', 'node', 'nodeCluster', 'network', 'vpc', 'subnet', 'port', 'host', 'event', 'layout', 'worker', 'zone', 'site', 'role', 'state', 'offset', 'limit', 'pod', 'tab'];
     if (computing && consoleArea(destination)) {
       for (const key of scopeKeys) url.searchParams.delete(key);
       url.searchParams.set('area', consoleArea(destination));

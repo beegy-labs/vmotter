@@ -1,4 +1,7 @@
 {
+  "Search workers": "워커 검색",
+  "Live refresh interval (seconds)": "실시간 갱신 간격(초)",
+  "Choose 1 to 60 seconds. Saved history is checked every 30 seconds.": "1~60초를 선택하세요. 저장 이력은 30초마다 조회합니다.",
   "You do not have permission to view this resource.": "이 리소스를 조회할 권한이 없습니다.",
   "Node totals": "노드 합계",
   "Below target": "목표 미달",
@@ -949,5 +952,8 @@
   "Worker VM identity is unavailable.": "워커 VM의 식별 정보를 확인할 수 없습니다.",
   "Remove the worker from public routes and load balancers before retrying.": "다시 시도하기 전에 공개 경로와 로드 밸런서에서 워커를 제외하세요.",
   "Remove the worker from active Gateway routes before retrying.": "다시 시도하기 전에 활성 게이트웨이 경로에서 워커를 제외하세요.",
-  "Worker cleanup failed. Check the worker and retry.": "워커를 정리하지 못했습니다. 상태를 확인한 뒤 다시 시도하세요."
+  "Worker cleanup failed. Check the worker and retry.": "워커를 정리하지 못했습니다. 상태를 확인한 뒤 다시 시도하세요.",
+  "Rows per page": "페이지당 행 수",
+  "Pod details": "파드 상세",
+  "The selected pod is outside this page.": "선택한 파드가 현재 페이지에 없습니다."
 }

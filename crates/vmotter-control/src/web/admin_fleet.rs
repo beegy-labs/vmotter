@@ -1,4 +1,4 @@
-use super::{MONITOR_PAGE_SIZE, previous_offset};
+use super::MONITOR_PAGE_SIZE;
 use crate::clock::epoch_seconds_or_zero;
 use super::{
     ApiError, App, internal,
@@ -1186,13 +1186,24 @@ pub(super) struct ListQuery {
     q: Option<String>,
     status: Option<String>,
     offset: Option<usize>,
+    limit: Option<usize>,
     observed_at: Option<u64>,
+}
+
+impl ListQuery {
+    fn page_size(&self) -> Result<usize, ApiError> {
+        match self.limit.unwrap_or(MONITOR_PAGE_SIZE as usize) {
+            size @ (25 | 50 | 100) => Ok(size),
+            _ => Err((StatusCode::BAD_REQUEST, "Unsupported fleet page size.")),
+        }
+    }
 }
 
 pub(super) async fn clusters(
     State(app): State<App>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let page_size = query.page_size()?;
     let ids = selected(&app, query.cluster.as_deref())?;
     let (mut revision, snapshots) = app.fleet.status(&ids);
     let registry = match query.region.as_deref() {
@@ -1252,11 +1263,11 @@ pub(super) async fn clusters(
     });
     let total = rows.len();
     let offset = query.offset.unwrap_or(0);
-    let next = offset.saturating_add(MONITOR_PAGE_SIZE as usize);
-    let rows: Vec<_> = rows.into_iter().skip(offset).take(MONITOR_PAGE_SIZE as usize).collect();
+    let next = offset.saturating_add(page_size);
+    let rows: Vec<_> = rows.into_iter().skip(offset).take(page_size).collect();
     Ok(Json(json!({
         "rows": rows, "total": total, "revision": revision,
-        "next_offset": (next < total).then_some(next), "previous_offset": previous_offset(offset as i64),
+        "next_offset": (next < total).then_some(next), "previous_offset": (offset > 0).then_some(offset.saturating_sub(page_size)),
     })))
 }
 
@@ -1301,6 +1312,7 @@ pub(super) async fn resources(
     if query_text.len() > 253 {
         return Err((StatusCode::BAD_REQUEST, "Search is too long."));
     }
+    let page_size = query.page_size()?;
     let ids = selected(&app, query.cluster.as_deref())?;
     let (mut revision, snapshots) = app.fleet.status(&ids);
     let registry = if query.region.is_some() || query.worker.is_some() {
@@ -1377,7 +1389,7 @@ pub(super) async fn resources(
                     .as_deref()
                     .is_none_or(|kind| workload_kind(row) == kind)
             {
-                if total >= offset && rows.len() < MONITOR_PAGE_SIZE as usize {
+                if total >= offset && rows.len() < page_size {
                     let mut record = row.clone();
                     record["cluster"] = json!(id);
                     if resource == "pods" && !record["workload"].is_object() {
@@ -1392,7 +1404,7 @@ pub(super) async fn resources(
     let next = offset.saturating_add(rows.len());
     Ok(Json(json!({
         "rows": rows, "total": snapshots.iter().any(|snapshot| snapshot.report.is_some()).then_some(total),
-        "next_offset": (next < total).then_some(next), "previous_offset": previous_offset(offset as i64),
+        "next_offset": (next < total).then_some(next), "previous_offset": (offset > 0).then_some(offset.saturating_sub(page_size)),
         "observed_at": observed, "revision": revision, "cluster_state": state(&snapshots),
     })))
 }
@@ -1400,6 +1412,18 @@ pub(super) async fn resources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fleet_page_size_preserves_default_and_limits_allowed_options() {
+        let default: ListQuery = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(default.page_size().unwrap(), 25);
+        for size in [25, 50, 100] {
+            let query: ListQuery = serde_json::from_value(json!({"limit": size})).unwrap();
+            assert_eq!(query.page_size().unwrap(), size);
+        }
+        let unsupported: ListQuery = serde_json::from_value(json!({"limit": 1000})).unwrap();
+        assert_eq!(unsupported.page_size().unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
 
     #[test]
     fn counts_overlapping_roles_once_per_node_and_accepts_legacy_reports() {

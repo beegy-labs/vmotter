@@ -1,6 +1,8 @@
 <script>
   import { sumMeasurements } from '../../shared/format/format-metrics.js';
   import MetricStrip from '../../shared/ui/MetricStrip.svelte';
+  import ListPagination from '../../shared/ui/ListPagination.svelte';
+  import ResourceInspector from '../../shared/ui/ResourceInspector.svelte';
   import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
   import { onMount, tick, untrack } from 'svelte';
@@ -8,6 +10,12 @@
   import InstanceMetrics from '../../shared/observability/InstanceMetrics.svelte';
 
   let monitoredNode = $state(null);
+  let workerQuery = $state('');
+  let workerFilter = $state('');
+  let workerPage = $state(0);
+  let metricsTitle = $state();
+  let metricsTrigger;
+  let workerPageSize = $state(10);
   let groups = $state([]);
   let groupName = $state('default');
   let newName = $state('');
@@ -76,9 +84,46 @@
     return ({ queued: 'Queued', running: 'Provisioning', failed: 'Failed' })[node.status] ?? node.status;
   }
 
+  const workers = $derived(state?.nodes ?? []);
+  const workerStatuses = $derived([...new Set(workers.map(workerStatus))].sort());
+  const filteredWorkers = $derived(workers.filter(node =>
+    (!workerFilter || workerStatus(node) === workerFilter) &&
+    [node.name, ...(!scoped ? [node.host] : [])].some(value =>
+      value?.toLowerCase().includes(workerQuery.trim().toLowerCase()))));
+  const pageCount = $derived(Math.max(1, Math.ceil(filteredWorkers.length / workerPageSize)));
+  const page = $derived(Math.min(workerPage, pageCount - 1));
+  const visibleWorkers = $derived(filteredWorkers.slice(page * workerPageSize, (page + 1) * workerPageSize));
+  const metricsWorker = $derived(workers.find(node => node.id === monitoredNode && node.result?.id && !node.deletion_state));
+
+  $effect(() => {
+    if (workerPage !== page) workerPage = page;
+    if (monitoredNode && !metricsWorker) monitoredNode = null;
+  });
+
+  async function toggleMetrics(node, trigger) {
+    if (monitoredNode === node.id) {
+      monitoredNode = null;
+      return;
+    }
+    monitoredNode = node.id;
+    metricsTrigger = trigger;
+    await tick();
+    metricsTitle?.focus();
+  }
+
+  async function closeMetrics() {
+    monitoredNode = null;
+    await tick();
+    if (metricsTrigger?.isConnected) metricsTrigger.focus();
+    else title?.focus();
+  }
+
   async function open(next) {
     error = '';
     monitoredNode = null;
+    workerQuery = '';
+    workerFilter = '';
+    workerPage = 0;
     if (next === 'create') {
       newName = '';
       releaseId = availableReleases[0]?.[0] ?? '';
@@ -452,9 +497,26 @@
       </div>
     </section>
   {/if}
+  {#snippet workerList()}
   <section class="panel">
     <div class="panel-heading"><h2>{t('VKS worker VMs')}</h2></div>
-    {#if state.nodes.length}
+    {#if workers.length}
+      <div class="list-toolbar worker-controls">
+        <label>{t('Search workers')}
+          <input type="search" bind:value={workerQuery} oninput={() => { workerPage = 0; }} />
+        </label>
+        <label>{t('Status')}
+          <select bind:value={workerFilter} onchange={() => { workerPage = 0; }}>
+            <option value="">{t('All')}</option>
+            {#each workerStatuses as status (status)}<option value={status}>{t(status)}</option>{/each}
+            {#if workerFilter && !workerStatuses.includes(workerFilter)}
+              <option value={workerFilter}>{t(workerFilter)}</option>
+            {/if}
+          </select>
+        </label>
+        <small>{filteredWorkers.length} / {workers.length}</small>
+      </div>
+      {#if filteredWorkers.length}
       <div class="table-scroll">
         <!-- svelte-ignore a11y_no_redundant_roles (Keep table semantics in the mobile layout.) -->
         <table class="worker-table" role="table">
@@ -464,7 +526,7 @@
           </tr></thead>
           <!-- svelte-ignore a11y_no_redundant_roles -->
           <tbody role="rowgroup">
-            {#each state.nodes as node (node.id)}
+            {#each visibleWorkers as node (node.id)}
               {@const status = workerStatus(node)}
               <!-- svelte-ignore a11y_no_redundant_roles -->
               <tr class="worker-row" role="row">
@@ -481,18 +543,23 @@
                 <td class="worker-actions" role="cell">
                   {#if node.result?.id && !node.deletion_state}
                     <button type="button" class="secondary" aria-expanded={monitoredNode === node.id}
-                      onclick={() => { monitoredNode = monitoredNode === node.id ? null : node.id; }}>{t('Instance metrics')}</button>
+                      onclick={event => toggleMetrics(node, event.currentTarget)}>{t('Instance metrics')}</button>
                   {/if}
                 </td>
               </tr>
-              {#if monitoredNode === node.id && !node.deletion_state}
-                <!-- svelte-ignore a11y_no_redundant_roles -->
-                <tr class="worker-metrics" role="row"><td role="cell" colspan={scoped ? 5 : 6}><InstanceMetrics windows={historyWindows} id={node.id} {api} {t} /></td></tr>
-              {/if}
             {/each}
           </tbody>
         </table>
       </div>
+      <div class="worker-pagination">
+        <ListPagination {t} size={workerPageSize} sizes={[10, 25, 50, 100]}
+          resize={size => { workerPageSize = size; workerPage = 0; }}
+          first={page * workerPageSize + 1} last={Math.min((page + 1) * workerPageSize, filteredWorkers.length)}
+          total={filteredWorkers.length}
+          previous={page > 0 ? () => { workerPage = page - 1; } : undefined}
+          next={page + 1 < pageCount ? () => { workerPage = page + 1; } : undefined} />
+      </div>
+      {:else}<p class="empty muted">{t('No matching resources')}</p>{/if}
     {:else}
       <div class="empty-list">
         <p>{t('No worker instances yet.')}</p>
@@ -508,6 +575,24 @@
       </div>
     {/if}
   </section>
+  {/snippet}
+  {#snippet workerDetail()}
+  {#if metricsWorker}
+    <section class="panel" aria-labelledby="worker-metrics-title">
+      <div class="panel-heading">
+        <div>
+          <h2 id="worker-metrics-title" bind:this={metricsTitle} tabindex="-1">{t('Instance metrics')}</h2>
+          <p class="muted">{metricsWorker.name}</p>
+        </div>
+        <button type="button" class="secondary" onclick={closeMetrics}>{t('Close')}</button>
+      </div>
+      {#key metricsWorker.id}
+        <InstanceMetrics windows={historyWindows} id={metricsWorker.id} {api} {t} showHeading={false} />
+      {/key}
+    </section>
+  {/if}
+  {/snippet}
+  <ResourceInspector list={workerList} close={closeMetrics} detail={metricsWorker ? workerDetail : undefined} />
 {/if}
 
 <style>
@@ -528,13 +613,15 @@
   .worker-update { padding: .75rem 1rem; }
   .worker-update small { display: block; }
   .worker-count { max-width: 11rem; }
-  .worker-metrics > td { padding: 0; background: var(--canvas); }
+  .worker-controls { align-items: end; }
+  .worker-host { white-space: nowrap; }
+  .worker-name strong { word-break: break-all; }
   .worker-actions button[aria-expanded=true] { border-color: var(--accent); color: var(--accent); }
   .worker-name { min-width: 10rem; overflow-wrap: anywhere; }
   .mobile-label { display: none; }
 
   @media (max-width: 800px) {
-    .worker-table, .worker-table tbody, .worker-metrics, .worker-metrics td { display: block; }
+    .worker-table, .worker-table tbody { display: block; }
     .worker-table thead {
       position: absolute;
       width: 1px;
@@ -553,7 +640,7 @@
     .worker-row:last-child { border-bottom: 0; }
     .worker-row td { min-width: 0; padding: 0; border: 0; }
     .worker-name, .worker-size, .worker-actions { grid-column: 1 / -1; }
-    .worker-host { grid-column: 1; }
+    .worker-host { grid-column: 1; white-space: normal; }
     .worker-release { grid-column: 2; }
     .worker-status { grid-column: 1 / -1; grid-row: 2; }
     .worker-actions:empty { display: none; }

@@ -1,4 +1,7 @@
 {
+  "Search workers": "ワーカーを検索",
+  "Live refresh interval (seconds)": "ライブ更新間隔（秒）",
+  "Choose 1 to 60 seconds. Saved history is checked every 30 seconds.": "1〜60秒を選択してください。保存済みの履歴は30秒ごとに取得します。",
   "You do not have permission to view this resource.": "このリソースを表示する権限がありません。",
   "Node totals": "ノード合計",
   "Below target": "目標未達",
@@ -949,5 +952,8 @@
   "Worker VM identity is unavailable.": "ワーカー VM の識別情報を確認できません。",
   "Remove the worker from public routes and load balancers before retrying.": "再試行の前に、公開ルートとロードバランサーからワーカーを外してください。",
   "Remove the worker from active Gateway routes before retrying.": "再試行の前に、稼働中のゲートウェイルートからワーカーを外してください。",
-  "Worker cleanup failed. Check the worker and retry.": "ワーカーのクリーンアップに失敗しました。状態を確認して再試行してください。"
+  "Worker cleanup failed. Check the worker and retry.": "ワーカーのクリーンアップに失敗しました。状態を確認して再試行してください。",
+  "Rows per page": "ページあたりの行数",
+  "Pod details": "Pod の詳細",
+  "The selected pod is outside this page.": "選択した Pod は現在のページにありません。"
 }

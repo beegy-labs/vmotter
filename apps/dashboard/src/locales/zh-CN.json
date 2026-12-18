@@ -1,4 +1,7 @@
 {
+  "Search workers": "搜索工作节点",
+  "Live refresh interval (seconds)": "实时刷新间隔（秒）",
+  "Choose 1 to 60 seconds. Saved history is checked every 30 seconds.": "请选择 1 至 60 秒。每 30 秒查询一次已保存的历史记录。",
   "You do not have permission to view this resource.": "您没有权限查看此资源。",
   "Node totals": "节点合计",
   "Below target": "未达目标",
@@ -949,5 +952,8 @@
   "Worker VM identity is unavailable.": "无法确认工作节点虚拟机的身份。",
   "Remove the worker from public routes and load balancers before retrying.": "重试之前，请从公开路由和负载均衡器中移除此工作节点。",
   "Remove the worker from active Gateway routes before retrying.": "重试之前，请从活动网关路由中移除此工作节点。",
-  "Worker cleanup failed. Check the worker and retry.": "工作节点清理失败。请检查其状态后重试。"
+  "Worker cleanup failed. Check the worker and retry.": "工作节点清理失败。请检查其状态后重试。",
+  "Rows per page": "每页行数",
+  "Pod details": "Pod 详情",
+  "The selected pod is outside this page.": "所选 Pod 不在当前页。"
 }

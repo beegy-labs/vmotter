@@ -105,7 +105,10 @@
     <h1>{t(headings[section])}</h1>
     {#if updated}<small class="muted">{t('Last refreshed')} · {updated.toLocaleTimeString()}</small>{/if}
   </div>
-  <button class="secondary" type="button" onclick={refresh} disabled={!!request}>{t('Refresh')}</button>
+  <div class="action-list">
+    {#if section === 'vks'}<button class="secondary" type="button" onclick={() => open('fleet-diagnostics')}>{t('Kubernetes diagnostics')}</button>{/if}
+    <button class="secondary" type="button" onclick={refresh} disabled={!!request}>{t('Refresh')}</button>
+  </div>
 </PageHeader>
 {/if}
 
