@@ -879,6 +879,7 @@ fn managed_supply(nodes: Option<Value>) -> Result<Value> {
         .map(|row| {
             json!({
                 "id": row.get::<_,String>("id"),
+                "name": row.get::<_,String>("name"),
                 "project": row.get::<_,String>("project_id"),
                 "desired": row.get::<_,i32>("desired_count"),
                 "provisioned": row.get::<_,i64>("provisioned"),

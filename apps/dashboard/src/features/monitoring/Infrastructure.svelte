@@ -41,7 +41,7 @@
   let groupSearch = $state('');
   let groups = $derived(summary?.vks_global?.groups ?? []);
   let visibleGroups = $derived(groups.filter(group =>
-    [group.project, group.id].some(value => value.toLowerCase().includes(groupSearch.trim().toLowerCase()))));
+    [group.project, group.name ?? group.id, group.id].some(value => value.toLowerCase().includes(groupSearch.trim().toLowerCase()))));
   const headings = { fleet: 'Infrastructure overview', metal: 'Physical servers', vks: pageTitles['vks'] };
   let capacities = $derived((summary?.site_inventory?.servers ?? [])
     .filter(server => server.observation?.state === 'current' && server.observation.capacity)

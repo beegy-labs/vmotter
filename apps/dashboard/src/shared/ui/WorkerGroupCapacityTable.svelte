@@ -1,6 +1,11 @@
 <script>
   import { formatMebibytes, formatNullableNumber } from '../format/format-metrics.js';
   let { groups, total = groups?.length, t } = $props();
+
+  function groupLabel(group) {
+    const name = group.name ?? group.id;
+    return name === 'default' ? t('Legacy worker group') : name;
+  }
 </script>
 
 {#if total == null}
@@ -18,7 +23,7 @@
       <tbody role={'rowgroup'}>
         {#each groups as group (JSON.stringify([group.project, group.id]))}
           <tr role={'row'}>
-            <th role={'rowheader'} scope="row">{group.project} / {group.id}</th>
+            <th role={'rowheader'} scope="row">{group.project === 'default' ? t('Default project') : group.project} / {groupLabel(group)}</th>
             <td role={'cell'} data-label={t('Target workers')}>{formatNullableNumber(group.desired)}</td>
             <td role={'cell'} data-label={t('Provisioned VMs')}>{formatNullableNumber(group.provisioned)}</td>
             <td role={'cell'} data-label={t('Ready workers')}>{formatNullableNumber(group.ready)}

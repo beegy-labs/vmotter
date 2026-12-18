@@ -193,7 +193,8 @@ pub(crate) fn queue_sized_in(
         ensure!(
             transaction.query_opt(
                 "SELECT id FROM vmotter.worker_group
-                 WHERE id=$1 AND project_id=$2 AND subnet_id IS NOT DISTINCT FROM $3 FOR SHARE",
+                 WHERE id=$1 AND project_id=$2 AND subnet_id IS NOT DISTINCT FROM $3
+                   AND retired_at IS NULL AND retirement_requested_at IS NULL FOR SHARE",
                 &[group, &project, &options.subnet_id],
             )?.is_some(),
             "worker group and subnet must belong to the job project"

@@ -124,7 +124,7 @@ pub(crate) fn start(catalog: &Catalog, target: &str, project: &str, display: &st
     let group = tx
         .query_opt(
             "SELECT release_id, desired_count FROM vmotter.worker_group
-         WHERE id=$1 AND project_id=$2 AND template_id IS NOT NULL FOR UPDATE",
+         WHERE id=$1 AND project_id=$2 AND template_id IS NOT NULL AND retired_at IS NULL AND retirement_requested_at IS NULL FOR UPDATE",
             &[&name,&project],
         )?
         .context("configure the worker group and VM template first")?;

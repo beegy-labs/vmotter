@@ -146,6 +146,15 @@ pub(crate) fn current(db: &mut impl postgres::GenericClient, generation: i64) ->
 }
 
 impl Confirmation {
+    pub(crate) fn ensure_worker_unused(&self, address: Ipv4Addr, now: u64) -> Result<()> {
+        anyhow::ensure!(now < self.complete_until, "Waiting for a fresh Edge Gateway report");
+        anyhow::ensure!(
+            !self.hosts.values().any(|route| route.targets.iter().any(|target| *target.ip() == address)),
+            "Remove the worker from active Gateway routes before retrying."
+        );
+        Ok(())
+    }
+
     pub(crate) fn replacement_hosts(
         &self,
         previous: Ipv4Addr,

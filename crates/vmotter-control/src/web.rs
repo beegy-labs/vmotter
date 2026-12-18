@@ -476,10 +476,10 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/instances/{id}/metrics", get(instance_metrics))
                 .route("/instances/{id}/history", get(instance_history::history));
             let project_compute = Router::new()
-                .route("/worker-cluster", get(worker_cluster_status))
+                .route("/worker-cluster", get(worker_cluster_status).delete(vks::delete_project_workers))
                 .route("/worker-templates",get(list_worker_templates))
                 .route("/worker-groups", get(list_groups))
-                .route("/worker-group", get(get_worker_group).put(set_worker_group))
+                .route("/worker-group", get(get_worker_group).put(set_worker_group).delete(vks::delete_worker_group))
                 .route("/worker-group/upgrade-plan", get(worker_upgrade_plan))
                 .route("/worker-group/rollout", get(get_worker_rollout).post(start_worker_rollout))
                 .route("/worker-group/rollout/{id}/resume", post(resume_worker_rollout))

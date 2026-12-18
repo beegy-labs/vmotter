@@ -9,6 +9,13 @@
   let groups = $state([]);
   let groupName = $state('default');
   let newName = $state('');
+  let selectedGroup = $derived(groups.find((entry) => entry.name === groupName));
+  let groupLabel = $derived(selectedGroup ? qualifiedName(selectedGroup) : groupName);
+
+  function qualifiedName(entry) {
+    const project = entry.project_id ?? 'default';
+    return `${project === 'default' ? t('Default project') : project} / ${entry.name === 'default' ? t('Legacy worker group') : entry.name}`;
+  }
   let suffix = $derived('?group=' + encodeURIComponent(groupName));
   async function selectGroup(name) {
     if (refreshing || busy) return;
@@ -40,7 +47,7 @@
   let busy = $state(false);
   let refreshing = $state(false);
   let canConfigure = $derived(configured && Object.keys(releases).length > 0 && (!scoped || subnets.length > 0));
-  let canScale = $derived(group?.template_id && configured && !activeUpdate);
+  let canScale = $derived(group?.template_id && configured && !activeUpdate && !group.retiring);
   let availableReleases = $derived(Object.entries(releases).filter(([, release]) =>
     templates.some((template) => template.image === release.image)));
   let selectedSize = $derived(view === 'scale' ? group : selected);
@@ -70,7 +77,7 @@
     error = '';
     monitoredNode = null;
     if (next === 'create') {
-      newName = groups.length ? '' : 'default';
+      newName = '';
       releaseId = availableReleases[0]?.[0] ?? '';
       desired = 2;
       subnetId = '';
@@ -102,6 +109,9 @@
       cluster = discovery;
       configured = result.configured;
       update = rollout;
+      if (view === 'overview' && !result.state.group && !list.some((entry) => entry.name === groupName)) {
+        await open('groups');
+      }
       refreshError = '';
     } catch (failure) {
       refreshError = failure.message;
@@ -120,7 +130,7 @@
     event.preventDefault();
     const scaling = view === 'scale';
     if (busy || refreshing || !canConfigure || activeUpdate ||
-        (scaling ? (!canScale || desired <= group.desired_count) : (group?.template_id || !selected || (scoped && !subnetId)))) return;
+        (scaling ? (!canScale || desired <= group.desired_count) : (newName === 'default' || group?.template_id || !selected || (scoped && !subnetId)))) return;
     error = '';
     busy = true;
     try {
@@ -145,6 +155,25 @@
       busy = false;
     }
   }
+  async function deleteWorkers(allGroups = false) {
+    if (busy || refreshing || (!allGroups && (!group || activeUpdate))) return;
+    const message = allGroups
+      ? t('Delete all VKS worker groups in this project? Their Kubernetes Nodes and VMs will be removed.')
+      : t('Delete worker group {name} and clean up its Kubernetes Nodes and VMs?', { name: groupLabel });
+    if (!window.confirm(message)) return;
+    busy = true;
+    error = '';
+    try {
+      await api(allGroups ? '/api/worker-cluster' : '/api/worker-group' + suffix, { method: 'DELETE' });
+      await refresh();
+      if (!allGroups && !state?.group) await open('groups');
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      busy = false;
+    }
+  }
+
   async function previewUpgrade() {
     if (busy || !upgradeTarget) return;
     error = '';
@@ -199,6 +228,9 @@
   {#if view === 'groups'}
     <div class="action-list">
       <button class="secondary" onclick={() => open('access')}>kubectl</button>
+      {#if groups.length}
+        <button class="secondary" disabled={busy || refreshing} onclick={() => deleteWorkers(true)}>{t('Delete project VKS workers')}</button>
+      {/if}
       <button class="primary" disabled={!canConfigure || !availableReleases.length || refreshing} onclick={() => open('create')}>{t('Create worker group')}</button>
     </div>
   {:else if view !== 'overview'}
@@ -207,14 +239,14 @@
     <div class="action-list">
       <button class="secondary" onclick={() => open('groups')}>{t('Worker groups')}</button>
       <button class="secondary" type="button" disabled={refreshing || busy} onclick={refresh}>{t('Refresh')}</button>
-      {#if group?.template_id}
+      {#if group?.template_id && !group.retiring}
         {#if upgradeTargets.length || activeUpdate}
           <button class="secondary" type="button" disabled={!configured || busy} onclick={() => open('update')}>
             {t(activeUpdate ? 'Manage update' : 'Update workers')}
           </button>
         {/if}
         <button class="primary" type="button" disabled={!canScale || busy || group.desired_count >= maxDesired} onclick={() => open('scale')}>{t('Add workers')}</button>
-      {:else}
+      {:else if !group}
         <button class="primary" type="button" disabled={!canConfigure || !availableReleases.length || (group && !availableReleases.some(([id]) => id === group.release_id))} onclick={() => open('create')}>{t('Create worker group')}</button>
       {/if}
     </div>
@@ -234,19 +266,21 @@
   <dl class="worker-overview">
     {#if !scoped}
       <div><dt>NodePool</dt><dd>{cluster?.node_pool ?? '—'}</dd></div>
-      <div><dt>{t('VKS master')}</dt><dd>{cluster?.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
+      <div><dt>{t('Control plane version')}</dt><dd>{cluster?.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
     {/if}
     <div><dt>{t('Worker groups')}</dt><dd>{groups.length}</dd></div>
     <div><dt>{t('Workers ready')}</dt><dd>{cluster?.reachable ? groups.reduce((n,g) => n+g.ready,0) : '—'} / {groups.reduce((n,g) => n+g.desired,0)}</dd></div>
   </dl>
   <section class="panel">
     <div class="panel-heading"><h2>{t('Worker groups')}</h2><button class="secondary" disabled={refreshing} onclick={refresh}>{t('Refresh')}</button></div>
-    {#each groups as entry (entry.name)}
+    {#each groups as entry (entry.id ?? entry.name)}
       <button class="group-entry" disabled={refreshing} onclick={() => selectGroup(entry.name)}>
-        <strong>{entry.name}</strong>
+        <strong>{qualifiedName(entry)}</strong>
         <span>Kubernetes {releases[entry.release_id]?.kubernetes ?? entry.release_id}</span>
         <span>{entry.vcpus ?? '—'} vCPU · {entry.memory_mib ? entry.memory_mib / 1024 : '—'} GiB</span>
-        <span class="pill status-pill" class:green={cluster?.reachable && entry.ready === entry.desired}>{t('Ready')} {cluster?.reachable ? entry.ready : '—'} / {entry.desired}</span>
+        <span class="pill status-pill" class:green={entry.desired > 0 && cluster?.reachable && entry.ready === entry.desired}>
+          {#if entry.retiring}{t('Worker cleanup in progress')}{:else if entry.desired === 0}{t('No workers requested')}{:else}{t('Ready')} {cluster?.reachable ? entry.ready : '—'} / {entry.desired}{/if}
+        </span>
         <span aria-hidden="true">›</span>
       </button>
     {:else}
@@ -260,7 +294,8 @@
       <div class="create-form launch-form">
         {#if view === 'create'}
           <label>{t('Group name')}<input bind:value={newName} maxlength="63" pattern={'[a-z0-9](([a-z0-9]|-){0,61}[a-z0-9])?'} placeholder="web" required disabled={busy} /></label>
-          {#if groups.some(item => item.name === newName)}<p role="alert">{t('Group name already exists.')}</p>{/if}
+          {#if newName === 'default'}<p role="alert">{t('Choose a worker group name other than default.')}</p>
+          {:else if groups.some(item => item.name === newName)}<p role="alert">{t('Group name already exists.')}</p>{/if}
           {#if subnets.length}
             <label>{t('Worker data network')}
               <select bind:value={subnetId} required={scoped} disabled={busy}>
@@ -310,7 +345,7 @@
       </dl>
       <div class="summary-footer">
         <button class="primary" type="submit" disabled={busy || refreshing || !canConfigure || activeUpdate ||
-          (view === 'scale' ? !canScale || !(desired > group.desired_count) : groups.some(item => item.name === newName) || !selected || (scoped && !subnetId))}>
+          (view === 'scale' ? !canScale || !(desired > group.desired_count) : !newName || newName === 'default' || groups.some(item => item.name === newName) || !selected || (scoped && !subnetId))}>
           {t(busy ? 'Saving…' : view === 'scale' ? 'Add workers' : 'Create worker group')}
         </button>
       </div>
@@ -363,12 +398,25 @@
     </section>
   {/if}
 {:else}
-  <h2 class="group-title">{groupName}</h2>
+  <div class="panel-heading group-title">
+    <h2>{groupLabel}</h2>
+    {#if group}
+      <button type="button" class="secondary" onclick={() => deleteWorkers()}
+        disabled={busy || refreshing || !!activeUpdate || (group.retiring && !group.retirement_error && !state.nodes.some(node => node.deletion_state === 'failed'))}>
+        {t(group.retiring ? 'Retry worker cleanup' : 'Delete worker group')}
+      </button>
+    {/if}
+  </div>
+  {#if activeUpdate}
+    <p class="muted">{t('Finish the worker update before deleting.')}</p>
+  {:else if group?.retiring}
+    <p role="status">{t(group.retirement_error ?? 'Worker cleanup in progress')}</p>
+  {/if}
   {#if cluster?.configured}
     <dl class="worker-overview">
       {#if !scoped}
         <div><dt>NodePool</dt><dd>{cluster.node_pool}</dd></div>
-        <div><dt>{t('VKS master')}</dt><dd>{cluster.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
+        <div><dt>{t('Control plane version')}</dt><dd>{cluster.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
       {/if}
       {#if group}
         <div><dt>{t('Worker release')}</dt><dd>{releases[group.release_id]?.kubernetes ?? group.release_id}</dd></div>

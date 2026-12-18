@@ -20,6 +20,14 @@ pub(crate) struct Desired {
     load_balancers: Vec<LoadBalancer>,
 }
 
+impl Desired {
+    pub(crate) fn references_vm(&self, vm: Uuid) -> bool {
+        self.http.iter().any(|route| route.vm == vm)
+            || self.tcp.iter().any(|route| route.vm == vm)
+            || self.load_balancers.iter().any(|pool| pool.targets.iter().any(|target| target.vm == vm))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LoadBalancer {

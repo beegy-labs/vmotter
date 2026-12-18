@@ -4,6 +4,7 @@ pub(super) async fn reconcile_worker_cluster(
     app: &App,
     cluster: &worker_cluster::Cluster,
 ) -> Result<()> {
+    task::spawn_blocking(worker_group::advance_retirement).await??;
     let version = cluster.version().await?;
     if !cluster.control_plane_finalized(&version).await? {
         task::spawn_blocking(worker_rollout::wait_for_finalized_control_plane).await??;

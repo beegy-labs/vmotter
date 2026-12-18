@@ -45,6 +45,8 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/052_project_ssh_keys.sql"))?;
     transaction.batch_execute(include_str!("../migrations/053_project_worker_groups.sql"))?;
     transaction.batch_execute(include_str!("../migrations/054_edge_lease_observations.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/055_worker_group_retirement.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/056_worker_group_cleanup.sql"))?;
     transaction.commit()?;
     Ok(())
 }

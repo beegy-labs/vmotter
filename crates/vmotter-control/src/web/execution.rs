@@ -30,7 +30,31 @@ pub(super) async fn delete_instance(
 
 async fn delete_on_worker(app: &App, job: &Job) -> Result<()> {
     let config = &app.config;
-    if job.worker_release_id.is_some() {
+    let cleanup = if job.worker_release_id.is_some() {
+        let project = job.project_id.clone();
+        let group = job.worker_group_id.clone();
+        task::spawn_blocking(move || worker_group::cleanup_requested(&project, group.as_deref())).await??
+    } else {
+        false
+    };
+    let mut remove_node = None;
+    if cleanup {
+        let cluster = config.worker_cluster.as_ref().context("Kubernetes worker cluster is unavailable")?;
+        let vm = instance_uuid(job).context("missing worker VM UUID")?;
+        let group = job.worker_group_id.as_deref().context("missing worker group")?;
+        if let Some(uid) = cluster.retirement_node_uid(&job.name, vm, job.worker_node_uid.as_deref(), group).await? {
+            if job.network_port_id.is_some() {
+                let id = job.id;
+                task::spawn_blocking(move || jobs::verify_ready_deletion(id)).await??;
+            }
+            cluster.drain(&job.name, vm, &uid).await?;
+            ensure!(cluster.retirement_node_uid(&job.name, vm, Some(&uid), group).await?.as_deref() == Some(&uid),
+                "Kubernetes Node changed during worker cleanup");
+            remove_node = Some((cluster, vm, uid, group));
+        } else {
+            cluster.ensure_missing_worker_unused(&job.name).await?;
+        }
+    } else if job.worker_release_id.is_some() {
         let cluster = config
             .worker_cluster
             .as_ref()
@@ -85,6 +109,11 @@ async fn delete_on_worker(app: &App, job: &Job) -> Result<()> {
         90,
     )
     .await?;
+    if let Some((cluster, vm, uid, group)) = remove_node {
+        cluster.remove_node(&job.name, vm, &uid).await?;
+        ensure!(cluster.retirement_node_uid(&job.name, vm, Some(&uid), group).await?.is_none(),
+            "Waiting for Kubernetes Node removal before completing cleanup");
+    }
     Ok(())
 }
 

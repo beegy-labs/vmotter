@@ -26,6 +26,12 @@ pub(crate) fn group_id(project: &str, name: &str) -> String {
     format!("p-{}", id.simple())
 }
 
+pub(crate) fn reserved_name(project: &str, name: &str) -> bool {
+    // The default project uses its legacy names as IDs. Tenant IDs occupy this range.
+    name == "default" || (project == jobs::DEFAULT_PROJECT && name.strip_prefix("p-")
+        .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))))
+}
+
 #[derive(Serialize)]
 pub(crate) struct Group {
     pub(crate) release_id: String,
@@ -37,6 +43,8 @@ pub(crate) struct Group {
     root_disk_gib: i32,
     data_disk_gib: i32,
     pub(crate) subnet_id: Option<Uuid>,
+    retiring: bool,
+    retirement_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -55,7 +63,7 @@ pub(crate) fn status(project: &str, name: &str) -> Result<Status> {
     let id = group_id(project, name);
     let group = tx
         .query_opt(
-            "SELECT release_id, desired_count, template_id, template_revision, vcpus, memory_mib, root_disk_gib, data_disk_gib, subnet_id FROM vmotter.worker_group WHERE id = $1 AND project_id=$2",
+            "SELECT release_id, desired_count, template_id, template_revision, vcpus, memory_mib, root_disk_gib, data_disk_gib, subnet_id, retirement_requested_at IS NOT NULL, retirement_error FROM vmotter.worker_group WHERE id = $1 AND project_id=$2 AND retired_at IS NULL",
             &[&id,&project],
         )?
         .map(|row| Group {
@@ -68,6 +76,8 @@ pub(crate) fn status(project: &str, name: &str) -> Result<Status> {
             root_disk_gib: row.get(6),
             data_disk_gib: row.get(7),
             subnet_id: row.get(8),
+            retiring: row.get(9),
+            retirement_error: row.get(10),
         });
     let nodes = tx
         .query(
@@ -85,10 +95,172 @@ pub(crate) fn status(project: &str, name: &str) -> Result<Status> {
 pub(crate) fn list(project: &str) -> Result<Vec<serde_json::Value>> {
     Ok(crate::storage::connect()?.query(
         "SELECT jsonb_build_object('name', coalesce(g.display_name,g.id), 'id', g.resource_id, 'project_id', g.project_id, 'release_id', g.release_id, 'desired', g.desired_count,
+          'retiring', g.retirement_requested_at IS NOT NULL,
           'ready', count(j.id) FILTER (WHERE j.worker_node_ready AND j.deletion_state IS NULL),
           'vcpus', g.vcpus, 'memory_mib', g.memory_mib, 'subnet_id', g.subnet_id)
          FROM vmotter.worker_group g LEFT JOIN vmotter.jobs j ON j.worker_group_id=g.id AND j.project_id=g.project_id
-         WHERE g.project_id=$1 GROUP BY g.id ORDER BY coalesce(g.display_name,g.id)", &[&project])?.into_iter().map(|row| row.get(0)).collect())
+         WHERE g.project_id=$1 AND g.retired_at IS NULL GROUP BY g.id ORDER BY coalesce(g.display_name,g.id)", &[&project])?.into_iter().map(|row| row.get(0)).collect())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Retirement {
+    Retired,
+    Pending,
+    Missing,
+    InUse,
+}
+
+pub(crate) fn retire(project: &str, name: &str) -> Result<Retirement> {
+    request_retirement(project, Some(name))
+}
+
+pub(crate) fn request_retirement(project: &str, name: Option<&str>) -> Result<Retirement> {
+    let mut db = crate::storage::connect()?;
+    let mut tx = db.transaction()?;
+    let id = name.map(|name| group_id(project, name));
+    tx.query_one("SELECT pg_advisory_xact_lock(197011, 5)", &[])?;
+    let rows = tx.query(
+        "SELECT id, retired_at IS NOT NULL FROM vmotter.worker_group
+         WHERE project_id=$1 AND ($2::text IS NULL OR id=$2) ORDER BY id FOR UPDATE",
+        &[&project, &id],
+    )?;
+    if rows.is_empty() && name.is_some() {
+        return Ok(Retirement::Missing);
+    }
+    let ids: Vec<String> = rows.iter().filter(|row| !row.get::<_, bool>(1))
+        .map(|row| row.get(0)).collect();
+    let rollout: bool = tx.query_one(
+        "SELECT EXISTS (SELECT 1 FROM vmotter.worker_rollouts WHERE group_id=ANY($1) AND NOT completed)",
+        &[&ids],
+    )?.get(0);
+    if rollout {
+        return Ok(Retirement::InUse);
+    }
+
+    // Keep historical jobs and rollouts linked. The name stays reserved in the project.
+    tx.execute(
+        "UPDATE vmotter.worker_group SET desired_count=0, retirement_error=NULL,
+             retirement_requested_at=coalesce(retirement_requested_at,now())
+         WHERE id=ANY($1)",
+        &[&ids],
+    )?;
+    tx.execute(
+        "UPDATE vmotter.jobs SET deletion_state='queued', deletion_error=NULL
+         WHERE project_id=$1 AND worker_group_id=ANY($2) AND deletion_state='failed'",
+        &[&project, &ids],
+    )?;
+    finalize_retirement(&mut tx, Some(project))?;
+    let pending: bool = tx.query_one(
+        "SELECT EXISTS (SELECT 1 FROM vmotter.worker_group WHERE id=ANY($1) AND retired_at IS NULL)",
+        &[&ids],
+    )?.get(0);
+    tx.commit()?;
+    Ok(if pending { Retirement::Pending } else { Retirement::Retired })
+}
+
+fn finalize_retirement(db: &mut impl postgres::GenericClient, project: Option<&str>) -> Result<()> {
+    db.execute(
+        "UPDATE vmotter.worker_group g SET retired_at=now(),retirement_error=NULL
+         WHERE g.retirement_requested_at IS NOT NULL AND g.retired_at IS NULL
+           AND ($1::text IS NULL OR g.project_id=$1)
+           AND NOT EXISTS (SELECT 1 FROM vmotter.jobs j
+             WHERE j.worker_group_id=g.id AND j.deletion_state IS DISTINCT FROM 'deleted')",
+        &[&project],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn advance_retirement() -> Result<()> {
+    use anyhow::{Context, ensure};
+    let mut db = crate::storage::connect()?;
+    let mut tx = db.transaction()?;
+    tx.query_one("SELECT pg_advisory_xact_lock(197011, 5)", &[])?;
+    finalize_retirement(&mut tx, None)?;
+
+    let Some(row) = tx.query_opt(
+        "SELECT g.id,g.project_id FROM vmotter.worker_group g
+         WHERE g.retirement_requested_at IS NOT NULL AND g.retired_at IS NULL
+           AND g.retirement_error IS NULL
+           AND EXISTS (SELECT 1 FROM vmotter.jobs j WHERE j.worker_group_id=g.id
+                       AND j.deletion_state IS NULL AND j.status IN ('succeeded','failed'))
+           AND NOT EXISTS (SELECT 1 FROM vmotter.jobs j JOIN vmotter.worker_group other
+                           ON other.id=j.worker_group_id WHERE other.project_id=g.project_id
+                           AND other.retirement_requested_at IS NOT NULL
+                           AND j.deletion_state IN ('queued','running','failed'))
+         ORDER BY g.retirement_requested_at,g.id LIMIT 1 FOR UPDATE",
+        &[],
+    )? else {
+        tx.commit()?;
+        return Ok(());
+    };
+    let group: String = row.get(0);
+    let project: String = row.get(1);
+    let mut step = tx.transaction()?;
+    let result = (|| -> Result<()> {
+        // Apply the same lock ordering as normal VM deletion.
+        let edge = step.query_one("SELECT generation,policy FROM vmotter.edge_policy WHERE id FOR UPDATE", &[])?;
+        let job = step.query_one(
+            "SELECT * FROM vmotter.jobs WHERE worker_group_id=$1 AND project_id=$2
+             AND deletion_state IS NULL AND status IN ('succeeded','failed')
+             ORDER BY created_at,id LIMIT 1 FOR UPDATE",
+            &[&group, &project],
+        )?;
+        let job = jobs::Job::from(job);
+        ensure!(job.status == "succeeded", "Worker provisioning failed. Verify its VM before retrying cleanup.");
+        let vm: Uuid = job.result.as_ref().and_then(|r| r["id"].as_str())
+            .context("Worker VM identity is unavailable.")?.parse()?;
+        let policy: crate::edge::Desired = serde_json::from_value(edge.get(1))?;
+        ensure!(!policy.references_vm(vm),
+            "Remove the worker from public routes and load balancers before retrying.");
+        if let Some(port) = job.network_port_id {
+            let address = step.query_one("SELECT host(address) FROM vmotter.network_ports WHERE id=$1", &[&port])?
+                .get::<_, String>(0).parse()?;
+            let report = crate::gateway_publication::current(&mut step, edge.get(0))?
+                .context("Waiting for a fresh Edge Gateway report")?;
+            report.ensure_worker_unused(address, crate::clock::epoch_seconds()?)?;
+        }
+        let generation = crate::edge::retire_instance(&mut step, vm, job.network_port_id.is_some())?;
+        step.execute(
+            "UPDATE vmotter.jobs SET deletion_state='queued',deletion_error=NULL,deletion_edge_generation=$2
+             WHERE id=$1",
+            &[&job.id, &generation],
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => step.commit()?,
+        Err(error) => {
+            step.rollback()?;
+            let message = error.to_string();
+            if message != "Waiting for a fresh Edge Gateway report" {
+                eprintln!("VMOtter worker group retirement: {error:#}");
+                tx.execute(
+                    "UPDATE vmotter.worker_group SET retirement_error=$2 WHERE id=$1",
+                    &[&group, &retirement_message(&message)],
+                )?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn retirement_message(message: &str) -> &str {
+    match message {
+        "Worker provisioning failed. Verify its VM before retrying cleanup."
+        | "Worker VM identity is unavailable."
+        | "Remove the worker from public routes and load balancers before retrying."
+        | "Remove the worker from active Gateway routes before retrying." => message,
+        _ => "Worker cleanup failed. Check the worker and retry.",
+    }
+}
+
+pub(crate) fn cleanup_requested(project: &str, group: Option<&str>) -> Result<bool> {
+    Ok(crate::storage::connect()?.query_one(
+        "SELECT EXISTS (SELECT 1 FROM vmotter.worker_group
+         WHERE id=$1 AND project_id=$2 AND retirement_requested_at IS NOT NULL AND retired_at IS NULL)",
+        &[&group, &project],
+    )?.get(0))
 }
 
 pub(crate) fn set_desired(
@@ -124,7 +296,7 @@ pub(crate) fn set_desired(
                 SELECT 1 FROM vmotter.worker_group g
                 JOIN vmotter.subnets assigned ON assigned.id=g.subnet_id
                 JOIN vmotter.subnets requested ON requested.id=$1
-                WHERE g.project_id=$4 AND assigned.vpc_id<>requested.vpc_id
+                WHERE g.project_id=$4 AND g.retired_at IS NULL AND assigned.vpc_id<>requested.vpc_id
              ))",
             &[&subnet, &subnet_worker, &reserved_networks, &project, &jobs::DEFAULT_PROJECT],
         )?.get(0);
@@ -136,7 +308,7 @@ pub(crate) fn set_desired(
         "SELECT id FROM vmotter.worker_group WHERE id = $1 FOR UPDATE",
         &[&id],
     )?;
-    if create && existing.is_some() {
+    if (create && existing.is_some()) || (existing.is_none() && reserved_name(project, name)) {
         return Ok(false);
     }
     if worker_rollout::active(&mut tx)?.is_some() {
@@ -146,7 +318,7 @@ pub(crate) fn set_desired(
         "UPDATE vmotter.worker_group SET desired_count = $4
          WHERE id = $5 AND release_id = $1 AND template_id = $2 AND template_revision = $3
            AND desired_count <= $4 AND subnet_id IS NOT DISTINCT FROM $6
-           AND subnet_worker IS NOT DISTINCT FROM $7 AND project_id=$8",
+           AND subnet_worker IS NOT DISTINCT FROM $7 AND project_id=$8 AND retired_at IS NULL AND retirement_requested_at IS NULL",
         &[
             &release_id,
             &template_id,
@@ -176,6 +348,7 @@ pub(crate) fn set_desired(
            root_disk_gib = EXCLUDED.root_disk_gib,
            data_disk_gib = EXCLUDED.data_disk_gib
          WHERE worker_group.release_id = EXCLUDED.release_id AND worker_group.project_id=EXCLUDED.project_id
+           AND worker_group.retired_at IS NULL AND worker_group.retirement_requested_at IS NULL
            AND worker_group.desired_count <= EXCLUDED.desired_count
            AND worker_group.template_id IS NULL
            AND worker_group.subnet_id IS NOT DISTINCT FROM EXCLUDED.subnet_id
@@ -210,7 +383,7 @@ pub(crate) fn reconcile(
     let groups = tx.query(
         "SELECT g.release_id,g.desired_count,g.template_id,g.template_revision,g.vcpus,g.memory_mib,
                 g.root_disk_gib,g.data_disk_gib,g.id,g.subnet_id,g.subnet_worker,g.project_id,s.vpc_id
-         FROM vmotter.worker_group g LEFT JOIN vmotter.subnets s ON s.id=g.subnet_id ORDER BY g.id FOR UPDATE OF g",
+         FROM vmotter.worker_group g LEFT JOIN vmotter.subnets s ON s.id=g.subnet_id WHERE g.retired_at IS NULL AND g.retirement_requested_at IS NULL ORDER BY g.id FOR UPDATE OF g",
         &[],
     )?;
     for group in groups {
@@ -406,8 +579,54 @@ mod tests {
         assert!(worker_rollout::latest("bob","web")?.is_none());
         assert!(!worker_rollout::resume(update,"bob")?);
         assert!(worker_rollout::resume(update,"alice")?);
+        assert_eq!(retire("alice", "web")?, Retirement::InUse);
+        assert_eq!(retire("bob", "web")?, Retirement::Pending);
+        assert_eq!(request_retirement("alice", None)?, Retirement::InUse);
+        assert!(status("bob", "web")?.group.is_some_and(|group| group.retiring && group.desired_count == 0));
+        assert!(!scoped("bob", tenant_subnets["bob"].0)?);
+        assert_eq!(retire("charlie", "web")?, Retirement::Missing);
+        assert!(db.execute(
+            "UPDATE vmotter.jobs SET deletion_state='deleted' WHERE worker_group_id=$1 AND project_id='alice'",
+            &[&group_id("alice", "web")],
+        )? > 0);
+        assert_eq!(retire("alice", "web")?, Retirement::InUse);
+        db.execute("UPDATE vmotter.worker_rollouts SET completed=true WHERE id=$1", &[&update])?;
+        assert_eq!(retire("alice", "web")?, Retirement::Retired);
+        assert_eq!(retire("alice", "web")?, Retirement::Retired);
+        assert!(list("alice")?.is_empty());
+        assert!(status("alice", "web")?.group.is_none());
+        assert!(!scoped("alice", tenant_subnets["alice"].0)?);
+        assert_eq!(list("bob")?.len(), 1);
+        assert_eq!(status("bob", "web")?.nodes.len(), 1);
+        assert!(worker_rollout::latest("alice", "web")?.is_some());
+        let worker = status("bob", "web")?.nodes[0].id;
+        db.execute(
+            "UPDATE vmotter.jobs SET status='succeeded',result=jsonb_build_object('id',$2::text),network_port_id=NULL
+             WHERE id=$1", &[&worker, &Uuid::new_v4().to_string()],
+        )?;
+        advance_retirement()?;
+        let state: String = db.query_one("SELECT deletion_state FROM vmotter.jobs WHERE id=$1", &[&worker])?.get(0);
+        assert_eq!(state, "queued");
+        assert!(cleanup_requested("bob", Some(&group_id("bob", "web")))?);
+        assert!(!cleanup_requested("alice", Some(&group_id("bob", "web")))?);
+        db.execute("UPDATE vmotter.jobs SET deletion_state='failed' WHERE id=$1", &[&worker])?;
+        assert_eq!(request_retirement("bob", None)?, Retirement::Pending);
+        let state: String = db.query_one("SELECT deletion_state FROM vmotter.jobs WHERE id=$1", &[&worker])?.get(0);
+        assert_eq!(state, "queued");
+        db.execute("UPDATE vmotter.jobs SET deletion_state='deleted' WHERE id=$1", &[&worker])?;
+        advance_retirement()?;
+        assert!(list("bob")?.is_empty());
         Ok(())
     }
+    #[test]
+    fn reserve_internal_ids_in_the_legacy_project() {
+        let internal = group_id("tenant", "web");
+        assert!(reserved_name(jobs::DEFAULT_PROJECT, &internal));
+        assert!(!reserved_name("tenant", &internal));
+        assert!(reserved_name("tenant", "default"));
+        assert!(!reserved_name(jobs::DEFAULT_PROJECT, "production"));
+    }
+
     #[test]
     fn openyurt_conversion_pod_keeps_the_full_node_name() {
         let request = Uuid::new_v4();

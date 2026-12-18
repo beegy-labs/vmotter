@@ -210,6 +210,39 @@ pub(super) async fn worker_upgrade_plan(
     })
 }
 
+pub(super) async fn delete_worker_group(
+    State(app): State<App>,
+    Query(query): Query<GroupQuery>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+) -> Result<StatusCode, ApiError> {
+    if query.group.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "Specify the worker group name."));
+    }
+    let name = query.name()?;
+    app.require_worker_join()?;
+    retirement_response(task::spawn_blocking(move || worker_group::retire(&project, &name))
+        .await.map_err(internal)?.map_err(internal)?)
+}
+
+/// The shared Kubernetes control plane is installed and owned by the operator.
+pub(super) async fn delete_project_workers(
+    State(app): State<App>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+) -> Result<StatusCode, ApiError> {
+    app.require_worker_join()?;
+    retirement_response(task::spawn_blocking(move || worker_group::request_retirement(&project, None))
+        .await.map_err(internal)?.map_err(internal)?)
+}
+
+fn retirement_response(result: worker_group::Retirement) -> Result<StatusCode, ApiError> {
+    match result {
+        worker_group::Retirement::Retired => Ok(StatusCode::NO_CONTENT),
+        worker_group::Retirement::Pending => Ok(StatusCode::ACCEPTED),
+        worker_group::Retirement::Missing => Err((StatusCode::NOT_FOUND, "VKS worker group not found.")),
+        worker_group::Retirement::InUse => Err((StatusCode::CONFLICT, "Finish the worker update before deleting.")),
+    }
+}
+
 pub(super) async fn set_worker_group(
     State(app): State<App>,
     Query(query): Query<GroupQuery>,
@@ -218,7 +251,18 @@ pub(super) async fn set_worker_group(
 ) -> Result<StatusCode, ApiError> {
     app.require_worker_join()?;
     let create = query.create;
+    if create && query.group.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "Specify the worker group name."));
+    }
     let name = query.name()?;
+    if create && worker_group::reserved_name(&project, &name) {
+        let message = if name == "default" {
+            "Choose a worker group name other than default."
+        } else {
+            "This worker group name is reserved."
+        };
+        return Err((StatusCode::BAD_REQUEST, message));
+    }
     let scoped = project != jobs::DEFAULT_PROJECT;
     if scoped && (input.subnet_id.is_none() || !crate::identity::project_accounts::valid_slug(&name)) {
         return Err((StatusCode::BAD_REQUEST, "Choose a worker group name and a VKS subnet in this project."));

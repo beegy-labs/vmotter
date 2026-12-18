@@ -613,6 +613,24 @@ impl Cluster {
             node["metadata"]["uid"].as_str() == Some(uid),
             "previous worker Node identity changed"
         );
+        self.check_local_volume_affinity(name, node["metadata"]["labels"]["kubernetes.io/hostname"].as_str()).await
+    }
+
+    pub(crate) async fn ensure_missing_worker_unused(&self, name: &str) -> Result<()> {
+        // With no Node object, the hostname label is unknown. Treat ambiguous PV affinity as local.
+        self.check_local_volume_affinity(name, None).await?;
+        let selector = format!("spec.nodeName={name}");
+        let output = self.kubectl(&["get", "pods", "-A", "--field-selector", &selector, "-o", "json"]).await?;
+        let pods: Value = serde_json::from_slice(&output)?;
+        ensure!(
+            pods["items"].as_array().context("missing affected Pod list")?.iter()
+                .all(|pod| matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed"))),
+            "Pods still reference the missing Kubernetes Node"
+        );
+        Ok(())
+    }
+
+    async fn check_local_volume_affinity(&self, name: &str, hostname: Option<&str>) -> Result<()> {
         let output = self
             .kubectl(&["get", "persistentvolumes", "-o", "json"])
             .await?;
@@ -622,16 +640,34 @@ impl Cluster {
             .as_array()
             .context("missing persistent volume list")?;
         if let Some(volume) = volumes.iter().find(|volume| {
-            local_volume_on_node(
-                volume,
-                name,
-                node["metadata"]["labels"]["kubernetes.io/hostname"].as_str(),
-            )
+            local_volume_on_node(volume, name, hostname)
         }) {
             let name = volume["metadata"]["name"].as_str().unwrap_or("unknown");
             anyhow::bail!("Waiting for local volume data migration: {name}");
         }
         Ok(())
+    }
+
+    pub(crate) async fn retirement_node_uid(
+        &self, name: &str, vm: uuid::Uuid, recorded_uid: Option<&str>, group: &str,
+    ) -> Result<Option<String>> {
+        let output = self.kubectl(&["get", "node", name, "--ignore-not-found", "-o", "json"]).await?;
+        if output.is_empty() {
+            return Ok(None);
+        }
+        let node: Value = serde_json::from_slice(&output).context("read worker Node for cleanup")?;
+        let labels = &node["metadata"]["labels"];
+        let uid = node["metadata"]["uid"].as_str().context("missing Kubernetes Node UID")?;
+        ensure!(
+            labels[MEMBER_LABEL].as_str() == Some(vm.to_string().as_str())
+                && labels["vmotter.io/worker-group"].as_str() == Some(group)
+                && labels[POOL_LABEL].as_str() == Some(self.node_pool.as_str())
+                && labels.get("node-role.kubernetes.io/control-plane").is_none()
+                && labels.get("node-role.kubernetes.io/master").is_none()
+                && recorded_uid.is_none_or(|expected| expected == uid),
+            "Kubernetes Node identity does not match the managed worker"
+        );
+        Ok(Some(uid.to_owned()))
     }
 
     pub(crate) async fn remove_node(&self, name: &str, vm: uuid::Uuid, uid: &str) -> Result<()> {
@@ -1010,6 +1046,34 @@ mod tests {
             config["discovery"]["bootstrapToken"]["token"],
             "abcdef.0123456789abcdef"
         );
+    }
+
+    #[tokio::test]
+    async fn retirement_checks_the_node_uid_vm_and_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = Cluster {
+            kubeconfig: dir.path().join("node.json"),
+            kubectl: executable(dir.path(), "kubectl", "cat \"$2\""),
+            node_pool: "edge".into(),
+            preferred_host: None,
+            node_ip_interface: None,
+            require_finalized_kubeadm_version: false,
+            join: None,
+        };
+        let vm = Uuid::new_v4();
+        let mut node = json!({"metadata":{"uid":"original","labels":{
+            (MEMBER_LABEL):vm, (POOL_LABEL):"edge", "vmotter.io/worker-group":"group-a"
+        }}});
+        fs::write(&cluster.kubeconfig, node.to_string()).unwrap();
+        assert_eq!(cluster.retirement_node_uid("worker", vm, Some("original"), "group-a").await.unwrap().as_deref(), Some("original"));
+        assert!(cluster.retirement_node_uid("worker", vm, Some("replacement"), "group-a").await.is_err());
+        assert!(cluster.retirement_node_uid("worker", vm, None, "group-b").await.is_err());
+        assert!(cluster.retirement_node_uid("worker", Uuid::new_v4(), None, "group-a").await.is_err());
+        node["metadata"]["labels"]["node-role.kubernetes.io/control-plane"] = json!("");
+        fs::write(&cluster.kubeconfig, node.to_string()).unwrap();
+        assert!(cluster.retirement_node_uid("worker", vm, Some("original"), "group-a").await.is_err());
+        fs::write(&cluster.kubeconfig, "").unwrap();
+        assert!(cluster.retirement_node_uid("worker", vm, Some("original"), "group-a").await.unwrap().is_none());
     }
 
     #[tokio::test]

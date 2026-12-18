@@ -149,7 +149,7 @@ pub(super) async fn change(
     if input.mode == Mode::Shared {
         let managed: bool = tokio::task::spawn_blocking(|| -> Result<_> {
             Ok(crate::storage::connect()?.query_one(
-                "SELECT EXISTS (SELECT 1 FROM vmotter.worker_group WHERE project_id='default' AND subnet_id IS NOT NULL)",
+                "SELECT EXISTS (SELECT 1 FROM vmotter.worker_group WHERE project_id='default' AND subnet_id IS NOT NULL AND retired_at IS NULL)",
                 &[],
             )?.get(0))
         })
