@@ -216,6 +216,7 @@ impl DashboardHosts {
 struct App {
     log_storage: Arc<log_storage::Storage>,
     fleet: Arc<admin_fleet::Fleet>,
+    instance_metrics: Arc<instances::MetricsCache>,
     project_token_slot: Arc<Semaphore>,
     worker_grants: Arc<worker_view::Grants>,
     config: Arc<Config>,
@@ -322,6 +323,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
     let app = App {
         log_storage: Arc::default(),
         fleet: Arc::default(),
+        instance_metrics: Arc::default(),
         project_token_slot: Arc::new(Semaphore::new(1)),
         worker_grants: Arc::default(),
         config: Arc::new(config),

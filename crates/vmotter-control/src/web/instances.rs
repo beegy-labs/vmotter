@@ -1,4 +1,78 @@
 use super::*;
+use std::{collections::HashMap, time::Instant};
+use vmotter_worker::InstanceMetrics;
+
+const METRIC_CACHE_LIMIT: usize = 512;
+const METRIC_CACHE_FRESHNESS: Duration = Duration::from_millis(750);
+const METRIC_PAIR_WINDOW: Duration = Duration::from_secs(75);
+
+#[derive(Default)]
+pub(super) struct MetricsCache {
+    entries: std::sync::Mutex<HashMap<(Uuid, Uuid, String), Arc<MetricEntry>>>,
+}
+
+#[derive(Default)]
+struct MetricEntry {
+    samples: tokio::sync::Mutex<Option<(Instant, MetricsResponse)>>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct MetricsResponse {
+    #[serde(flatten)]
+    current: InstanceMetrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_sample: Option<InstanceMetrics>,
+}
+
+impl MetricsCache {
+    fn entry(&self, job: Uuid, vm: Uuid, host: &str) -> Arc<MetricEntry> {
+        let mut entries = self.entries.lock().expect("instance metrics cache lock");
+        let key = (job, vm, host.to_owned());
+        if let Some(entry) = entries.get(&key) {
+            return Arc::clone(entry);
+        }
+        if entries.len() >= METRIC_CACHE_LIMIT {
+            let oldest = entries.iter()
+                .filter(|(_, entry)| Arc::strong_count(entry) == 1)
+                .filter_map(|(key, entry)| {
+                    let samples = entry.samples.try_lock().ok()?;
+                    Some((key, samples.as_ref().map(|(at, _)| *at)))
+                })
+                .min_by_key(|(_, at)| *at)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                entries.remove(&oldest);
+            } else {
+                return Arc::default();
+            }
+        }
+        Arc::clone(entries.entry(key).or_default())
+    }
+}
+
+impl MetricEntry {
+    async fn sample(
+        &self,
+        read: impl AsyncFnOnce() -> Result<InstanceMetrics>,
+    ) -> Result<MetricsResponse> {
+        let mut samples = self.samples.lock().await;
+        if let Some((at, response)) = samples.as_ref() {
+            if at.elapsed() < METRIC_CACHE_FRESHNESS {
+                return Ok(response.clone());
+            }
+        }
+        let current = read().await?;
+        let previous_sample = samples.as_ref()
+            .filter(|(at, response)| at.elapsed() <= METRIC_PAIR_WINDOW
+                && response.current.sampled_at_ms.zip(current.sampled_at_ms)
+                    .is_some_and(|(previous, now)| previous < now))
+            .map(|(_, response)| response.current.clone());
+        let response = MetricsResponse { current, previous_sample };
+        *samples = Some((Instant::now(), response.clone()));
+        Ok(response)
+    }
+}
+
 
 #[derive(Serialize)]
 pub(super) struct JobView {
@@ -122,7 +196,7 @@ pub(super) async fn instance_metrics(
 ) -> Result<
     (
         [(&'static str, &'static str); 1],
-        Json<vmotter_worker::InstanceMetrics>,
+        Json<MetricsResponse>,
     ),
     ApiError,
 > {
@@ -141,7 +215,8 @@ pub(super) async fn instance_metrics(
     if !app.config.workers.contains_key(&job.host) {
         return Err(unavailable);
     }
-    let metrics = sample_instance(&app.config, &job, vm)
+    let entry = app.instance_metrics.entry(id, vm, &job.host);
+    let metrics = entry.sample(async || sample_instance(&app.config, &job, vm).await)
         .await
         .map_err(|error| {
             eprintln!("VMOtter instance metrics: {error:#}");
@@ -293,4 +368,57 @@ async fn job_views(
     .map_err(internal)?
     .map_err(internal)?;
     Ok(Json(views))
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn shares_overlapping_reads_and_reuses_the_previous_sample() {
+        let entry = MetricEntry::default();
+        let calls = AtomicUsize::new(0);
+        let read = async || {
+            let count = calls.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            Ok(InstanceMetrics {
+                sampled_at_ms: Some(10_000 + count as u64 * 1_000),
+                ..InstanceMetrics::default()
+            })
+        };
+        let (first, concurrent) = tokio::join!(entry.sample(read), entry.sample(read));
+        let first = first.unwrap();
+        assert_eq!(first.current, concurrent.unwrap().current);
+        assert!(first.previous_sample.is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        entry.samples.lock().await.as_mut().unwrap().0 =
+            Instant::now() - METRIC_CACHE_FRESHNESS;
+        let next = entry.sample(read).await.unwrap();
+        assert_eq!(next.previous_sample, Some(first.current));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn discards_old_baselines_and_keeps_instances_separate() {
+        let cache = MetricsCache::default();
+        let job = Uuid::new_v4();
+        let vm = Uuid::new_v4();
+        let entry = cache.entry(job, vm, "one");
+        assert!(Arc::ptr_eq(&entry, &cache.entry(job, vm, "one")));
+        assert!(!Arc::ptr_eq(&entry, &cache.entry(job, vm, "two")));
+        assert!(!Arc::ptr_eq(&entry, &cache.entry(job, Uuid::new_v4(), "one")));
+        entry.sample(async || Ok(InstanceMetrics {
+            sampled_at_ms: Some(10_000),
+            ..InstanceMetrics::default()
+        })).await.unwrap();
+        entry.samples.lock().await.as_mut().unwrap().0 =
+            Instant::now() - METRIC_PAIR_WINDOW - METRIC_CACHE_FRESHNESS;
+        let next = entry.sample(async || Ok(InstanceMetrics {
+            sampled_at_ms: Some(100_000),
+            ..InstanceMetrics::default()
+        })).await.unwrap();
+        assert!(next.previous_sample.is_none());
+    }
 }

@@ -59,15 +59,23 @@
     let timer;
     let previous;
     let requesting = false;
+    let started = 0;
+    let bootstrap = false;
+    let bootstrapped = false;
     function schedule() {
       clearTimeout(timer);
-      if (!requesting && !cancellation.signal.aborted) timer = setTimeout(refresh, sampleInterval * 1000);
+      if (!requesting && !cancellation.signal.aborted) {
+        const delay = bootstrap ? 1000 : Math.max(250, sampleInterval * 1000 - (performance.now() - started));
+        timer = setTimeout(refresh, delay);
+      }
     }
     rescheduleLive = schedule;
     async function refresh() {
       requesting = true;
+      started = performance.now();
+      bootstrap = false;
       try {
-        const values = await api(`/api/instances/${instance}/metrics`, {
+        const { previous_sample: cachedBaseline, ...values } = await api(`/api/instances/${instance}/metrics`, {
           signal: AbortSignal.any([cancellation.signal, AbortSignal.timeout(15000)]),
           cache: 'no-store',
         });
@@ -75,21 +83,29 @@
         unavailable = values.cpu_time_ns == null && counters.every(([key]) => values[key] == null);
         if (!unavailable) {
           const time = performance.now();
-          const elapsed = values.sampled_at_ms != null && previous?.values.sampled_at_ms != null
-            ? values.sampled_at_ms - previous.values.sampled_at_ms
+          const now = Date.now();
+          const sampledAt = Number.isFinite(values.sampled_at_ms) ? values.sampled_at_ms : now;
+          const baseline = previous?.values ?? cachedBaseline;
+          const elapsed = Number.isFinite(values.sampled_at_ms) && Number.isFinite(baseline?.sampled_at_ms)
+            ? values.sampled_at_ms - baseline.sampled_at_ms
             : time - previous?.time;
-          if (previous == null || elapsed > 0) {
-            waiting = !previous || elapsed > instancePlotGap;
-            cpuPercent = cpuUtilization(values, previous?.values, elapsed, instancePlotGap);
+          if (!previous || elapsed > 0) {
+            waiting = !baseline || !(elapsed > 0 && elapsed <= instancePlotGap);
+            cpuPercent = cpuUtilization(values, baseline, elapsed, instancePlotGap);
             rates = Object.fromEntries(counters.map(([key]) => [
-              key, counterRate(values[key], previous?.values[key], elapsed, instancePlotGap)
+              key, counterRate(values[key], baseline?.[key], elapsed, instancePlotGap)
             ]));
-            const reported = values.sampled_at_ms;
-            const now = Date.now();
-            const sampledAt = Number.isFinite(reported) ? reported : now;
-            liveEnd = now;
-            liveRows = [...liveRows.filter(row => row.sampled_at_ms >= now - liveWindowMs),
+            if (!previous && !waiting && Number.isFinite(cachedBaseline?.sampled_at_ms)) {
+              liveRows = [cachedBaseline];
+            }
+            liveEnd = sampledAt;
+            liveRows = [...liveRows.filter(row => row.sampled_at_ms >= sampledAt - liveWindowMs),
               { ...values, sampled_at_ms: sampledAt }].slice(-601);
+            if (!bootstrapped) {
+              // Take the second measurement promptly when the controller has no recent baseline.
+              bootstrap = !baseline || waiting;
+              bootstrapped = true;
+            }
             current = values;
             previous = { values, time };
           }
@@ -204,7 +220,7 @@
       {@const metric = counters.find(([key]) => key === historyMetric)}
       {@const label = t(metric?.[1] ?? 'CPU usage')}
       <div class="chart-title"><strong>{label}</strong><small>{t('Live samples from this view, up to 10 minutes. Rates require two samples.')}</small></div>
-      {#if liveRows.length > 1}
+      {#if !waiting || liveRows.length > 1}
         {#key historyMetric}
           <HistoryChart points={instanceHistoryPoints(liveRows, historyMetric)} hours={1/6}
             end={liveEnd} {label} {t} maximumGap={instancePlotGap}
@@ -226,7 +242,7 @@
       {/if}
       {#key historyMetric}
         <HistoryChart points={[...historyPoints, ...livePoints]} hours={loadedHistoryHours}
-          end={Math.max(historyEnd, liveEnd)} {label} {t} maximumGap={instancePlotGap}
+          end={Math.max(historyEnd, liveEnd, latest)} {label} {t} maximumGap={instancePlotGap}
           format={(value) => historyMetric === 'cpu' ? formatMetricNumber(value) + '%' : format(value, metric?.[2]) + '/s'} />
       {/key}
       <SampleDetails {t} count={historyRows.length}>
