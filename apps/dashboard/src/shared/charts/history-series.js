@@ -3,10 +3,28 @@ export const legacyHistoryWindows = Object.freeze([1, 24]);
 const MAX_VM_SAMPLE_GAP_MS = 75_000;
 const EDGE_BUCKET_MS = 60_000;
 
+const MAX_COUNTER = (1n << 64n) - 1n;
+
+function counterInteger(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  }
+  if (typeof value !== 'string' || !/^[0-9]{1,20}$/.test(value)) return null;
+  const integer = BigInt(value);
+  return integer <= MAX_COUNTER ? integer : null;
+}
+
 export function counterRate(value, previous, elapsed, maximumGap = Infinity) {
-  if (!Number.isFinite(value) || !Number.isFinite(previous) || !Number.isFinite(elapsed) ||
-      elapsed <= 0 || elapsed > maximumGap || value < previous) return null;
-  return (value - previous) / (elapsed / 1000);
+  if (!Number.isFinite(elapsed) || elapsed <= 0 || elapsed > maximumGap) return null;
+  // Legacy responses carry JSON numbers. Preserve their existing behavior.
+  if (typeof value === 'number' && typeof previous === 'number') {
+    if (!Number.isFinite(value) || !Number.isFinite(previous) || value < previous) return null;
+    return (value - previous) / (elapsed / 1000);
+  }
+  const currentCounter = counterInteger(value);
+  const previousCounter = counterInteger(previous);
+  if (currentCounter === null || previousCounter === null || currentCounter < previousCounter) return null;
+  return Number(currentCounter - previousCounter) / (elapsed / 1000);
 }
 
 export function cpuUtilization(sample, previous, elapsed, maximumGap = Infinity) {

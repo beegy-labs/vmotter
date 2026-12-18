@@ -1,3 +1,4 @@
+import { counterRate } from './history-series.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { trafficWindow, periodResponseRate, instanceHistoryPoints, instancePlotGap, splitHistory, trafficHistoryPoints, trafficPlotGap } from './history-series.js';
@@ -51,4 +52,14 @@ test('traffic freshness allows the current and last completed minute, regardless
   assert.equal(trafficWindow([], 180000), null);
   assert.deepEqual(trafficWindow(rows, 180000), { latest: 60000, missing: false });
   assert.equal(trafficWindow(rows.reverse(), 180001).missing, true);
+});
+
+
+test('rates preserve one-unit deltas above the JavaScript safe integer limit', () => {
+  assert.equal(counterRate('18446744073709551615', '18446744073709551614', 1000), 1);
+  assert.equal(counterRate('9007199254740993', '9007199254740992', 500), 2);
+  assert.equal(counterRate('18446744073709551616', '1', 1000), null);
+  assert.equal(counterRate('1', '2', 1000), null);
+  assert.equal(counterRate(null, '2', 1000), null);
+  assert.equal(counterRate(20, 10, 500), 20);
 });
