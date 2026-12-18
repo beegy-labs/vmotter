@@ -71,8 +71,8 @@ async fn owned_ssh_target(app: &App, id: Uuid, project: String) -> Result<ssh::T
     .map_err(internal)?
 }
 
-pub(super) fn ssh_access(app: &App, headers: &HeaderMap) -> Result<Arc<ssh::Access>, ApiError> {
-    if !auth::same_origin(headers) || !app.auth.accepts_session(headers) {
+pub(super) async fn ssh_access(app: &App, headers: &HeaderMap) -> Result<Arc<ssh::Access>, ApiError> {
+    if !auth::same_origin(headers) || !app.auth.check_session(headers).await.map_err(internal)? {
         return Err((StatusCode::FORBIDDEN, "A console session is required."));
     }
     app.managed_ssh
@@ -140,7 +140,7 @@ pub(super) async fn issue_guest_password(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let access = ssh_access(&app, &headers)?;
+    let access = ssh_access(&app, &headers).await?;
     let target = ssh_target(&app, id).await?;
     let _permit = reserve_ssh_slot(&access)?;
     let password = access
@@ -325,7 +325,7 @@ pub(super) async fn ssh_certificate(
     headers: HeaderMap,
     Json(request): Json<SshCertificateRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let access = ssh_access(&app, &headers)?;
+    let access = ssh_access(&app, &headers).await?;
     let key = vmotter_worker::ed25519_key(&request.public_key).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
@@ -357,7 +357,7 @@ async fn browser_ssh_session(
     ),
     ApiError,
 > {
-    let access = ssh_access(app, headers)?;
+    let access = ssh_access(app, headers).await?;
     let permit = reserve_ssh_slot(&access)?;
     let target = ssh_target(app, id).await?;
     Ok((access, permit, target))

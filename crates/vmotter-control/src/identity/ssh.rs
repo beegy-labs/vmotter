@@ -151,7 +151,7 @@ impl Access {
         loop {
             tokio::select! {
                 received = socket.recv() => {
-                    if !auth.accepts_session(&headers) { break; }
+                    if !auth.check_session(&headers).await.unwrap_or(false) { break; }
                     match received {
                         Some(Ok(Message::Binary(data))) => timeout(SESSION_IO_TIMEOUT, guest.write_all(&data)).await??,
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
@@ -665,7 +665,7 @@ Match User ubuntu
         loop {
             tokio::select! {
                 received = socket.recv() => {
-                    if !auth.accepts_session(&headers) { break; }
+                    if !auth.check_session(&headers).await.unwrap_or(false) { break; }
                     match received {
                         Some(Ok(Message::Binary(data))) => timeout(SESSION_IO_TIMEOUT, stdin.write_all(&data)).await??,
                         Some(Ok(Message::Text(data))) => timeout(SESSION_IO_TIMEOUT, stdin.write_all(data.as_bytes())).await??,

@@ -4,6 +4,7 @@ mod startup;
 mod observation_policy;
 mod observation_modes;
 mod observation_registration;
+mod accounts;
 use startup::{Startup, load_startup};
 mod edge_routes;
 use edge_routes::{
@@ -531,6 +532,9 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/monitor/{resource}", get(admin_fleet::resources))
                 .route("/kubernetes/overview", get(admin_fleet::legacy_overview));
             let management = Router::new()
+                .route("/users", get(accounts::list).post(accounts::create))
+                .route(concat!("/users", "/{id}"), axum::routing::patch(accounts::update))
+                .route("/projects/{project}/members/{id}", axum::routing::put(accounts::set_member).delete(accounts::remove_member))
                 .route("/settings/patch-notes", get(patch_notes::admin_list).post(patch_notes::create))
                 .route("/settings/patch-notes/{id}", axum::routing::put(patch_notes::update))
                 .route("/settings/fleet-sites", get(fleet_registry::locations).post(fleet_registry::register_site))
@@ -559,10 +563,6 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/templates", get(list_all_templates).post(create_template))
                 .route("/settings/templates/{id}", axum::routing::put(update_template))
                 .route("/edge", get(edge_state).put(save_edge_policy))
-                .route(
-                    "/account/password",
-                    axum::routing::put(auth::change_password).with_state(auth.clone()),
-                )
                 .route(
                     "/workers/{name}/cpu-allocation",
                     axum::routing::put(set_cpu_allocation),
@@ -595,6 +595,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 let settings = serde_json::json!({
                     "surface": surface,
                     "monitor_capabilities": true,
+                    "managed_accounts": true,
                     "password_min_characters": auth::PASSWORD_MIN_CHARACTERS,
                     "password_max_bytes": auth::PASSWORD_MAX_BYTES,
                     "vm_name_max_length": vmotter_worker::MAX_VM_NAME_LENGTH,
@@ -629,7 +630,12 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 };
                 let api = if surface == "admin" { api } else { api.merge(project_compute.clone()) };
                 let api = api.route("/monitor-token", post(observation_policy::issue_token))
-                    .route("/monitor-capabilities", get(observation_modes::capabilities));
+                    .route("/monitor-capabilities", get(observation_modes::capabilities))
+                    .route("/account/password", axum::routing::put(auth::change_password).with_state(auth.clone()));
+                let api = if console || surface == "combined" {
+                    api.route("/account", get(accounts::current))
+                        .route("/account/project", post(accounts::change_project))
+                } else { api };
                 let api = match &tracer {
                     Some(tracer) => api.route_layer(from_fn_with_state(tracer.clone(), telemetry::trace_request)),
                     None => api,

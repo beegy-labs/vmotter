@@ -1,13 +1,59 @@
 <script>
+  import { onMount } from 'svelte';
   import PageHeader from '../../shared/ui/PageHeader.svelte';
-  let { t, changePassword, passwordMax, passwordMin, busy, currentPassword = $bindable(), newPassword = $bindable(), confirmPassword = $bindable() } = $props();
+  let { api, t, surface, managed, projectUser, changePassword, passwordMax, passwordMin, busy, currentPassword = $bindable(), newPassword = $bindable(), confirmPassword = $bindable() } = $props();
+  let account = $state(null);
+  let project = $state('');
+  let error = $state('');
+  let changing = $state(false);
+  onMount(async () => {
+    if (!managed || surface === 'admin') return;
+    try {
+      account = await api('/api/account');
+      project = account?.project ?? '';
+    } catch (failure) {
+      error = failure.message;
+    }
+  });
+  async function switchProject(event) {
+    event.preventDefault();
+    changing = true;
+    error = '';
+    try {
+      await api('/api/account/project', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: project }),
+      });
+      window.location.reload();
+    } catch (failure) {
+      error = failure.message;
+    } finally {
+      changing = false;
+    }
+  }
 </script>
 
-<PageHeader><div><h1>{t("Account")}</h1><p class="muted">{t("Administrator account")}</p></div></PageHeader>
+<PageHeader><h1>{t("Account")}</h1></PageHeader>
+{#if error}<p class="error" role="alert">{t(error)}</p>{/if}
+{#if account?.projects.length}
+  <section class="panel">
+    <div class="panel-heading"><h2>{t('Project membership')}</h2></div>
+    <form class="create-form" onsubmit={switchProject}>
+      <label>{t('Active project')}
+        <select bind:value={project}>
+          {#if !account.project}<option value="">{t('Select a project')}</option>{/if}
+          {#each account.projects as id (id)}<option value={id}>{id}</option>{/each}
+        </select>
+      </label>
+      <button class="secondary" disabled={changing || !project || project === account.project}>{t('Switch project')}</button>
+    </form>
+  </section>
+{/if}
+{#if managed || !projectUser}
 <section class="panel account-panel">
   <div class="panel-heading"><h2>{t("Change password")}</h2></div>
   <form class="create-form account-form" onsubmit={changePassword}>
-    <label>{t("Username")}<input name="username" value="admin" autocomplete="username" readonly /></label>
+    <label>{t("Username")}<input name="username" value={account?.username ?? (managed ? "" : "admin")} autocomplete="username" readonly /></label>
     <label>{t("Current password")}<input type="password" bind:value={currentPassword} autocomplete="current-password" maxlength={passwordMax} required /></label>
     <label>{t("New password")}<input type="password" bind:value={newPassword} autocomplete="new-password" minlength={passwordMin} maxlength={passwordMax} required /></label>
     <label>{t("Confirm new password")}<input type="password" bind:value={confirmPassword} autocomplete="new-password" minlength={passwordMin} maxlength={passwordMax} required /></label>
@@ -15,3 +61,4 @@
     <button class="primary" type="submit" disabled={busy}>{t("Change password")}</button>
   </form>
 </section>
+{/if}

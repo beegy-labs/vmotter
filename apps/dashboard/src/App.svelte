@@ -10,6 +10,7 @@
   import { createBalancerModel } from './features/networking/balancer-model.svelte.js';
   import { createLaunchModel } from './features/compute/launch-model.svelte.js';
   import LaunchInstance from './features/compute/LaunchInstance.svelte';
+  import ManagedUsers from './features/identity/ManagedUsers.svelte';
   import Account from './features/identity/Account.svelte';
   import CpuAllocation from './features/fleet/CpuAllocation.svelte';
   import { request } from './shared/api/client.js';
@@ -45,10 +46,12 @@
   let maxBalancerTargets = $derived(ui?.max_balancer_targets ?? 16);
   const passwordEncoder = new TextEncoder();
   let role = $state(null);
-  let readOnly = $derived(role === 'viewer');
+  let accountReadOnly = $state(false);
+  let managedAccount = $state(false);
+  let readOnly = $derived(role === 'viewer' || accountReadOnly);
   let projectUser = $derived(role === 'project');
   let observing = $derived(ui?.surface !== 'console');
-  let computing = $derived(!readOnly && ui?.surface !== 'admin');
+  let computing = $derived((!readOnly || projectUser) && ui?.surface !== 'admin');
   let management = $derived(!readOnly && observing);
   let adminSurface = $derived(ui?.surface === 'admin');
   let t = $derived.by(() => {
@@ -121,7 +124,7 @@
   let refreshing = $state(false);
   let refreshInFlight = false;
   $effect(() => {
-    if (page !== 'account') {
+    if (page !== 'account' && page !== 'profile') {
       currentPassword = '';
       newPassword = '';
       confirmPassword = '';
@@ -196,8 +199,10 @@
   async function loadDashboard() {
     const session = await api('/api/session');
     role = session.role;
+    accountReadOnly = !!session.read_only;
+    managedAccount = !!session.managed;
     if (projectUser) {
-      page = consolePageFromUrl() ?? 'instances';
+      page = consolePageFromUrl() ?? (readOnly ? 'instance-metrics' : 'instances');
       [instances, domainSettings] = await Promise.all([api('/api/instances'), api('/api/load-balancers/options')]);
       connected = true;
       loadPage(page);
@@ -400,7 +405,12 @@
   function consolePageFromUrl() {
     const params = new URLSearchParams(window.location.search);
     const view = params.get('view');
-    if (projectUser && !['instances', 'instance-metrics', 'ssh-keys', 'load-balancers', 'balancer-traffic', 'vks-access'].includes(view)) return null;
+    if (view === 'profile' && !managedAccount) return null;
+    if (projectUser) {
+      const allowed = readOnly ? ['instance-metrics', 'balancer-traffic', 'profile']
+        : ['instances', 'instance-metrics', 'ssh-keys', 'load-balancers', 'balancer-traffic', 'vks-access', 'profile'];
+      if (!allowed.includes(view)) return null;
+    }
     return consoleArea(view) === params.get('area') ? view : null;
   }
 
@@ -408,7 +418,7 @@
     if (!connected) return;
     const area = new URLSearchParams(window.location.search).get('area');
     if (computing && (!observing || !area || consolePageFromUrl())) {
-      page = consolePageFromUrl() ?? 'instances';
+      page = consolePageFromUrl() ?? (readOnly ? 'instance-metrics' : 'instances');
       loadPage(page);
       return;
     }
@@ -457,7 +467,7 @@
     error = '';
     const url = new URL(window.location.href);
     const scopeKeys = ['view', 'status', 'q', 'cluster', 'region', 'workload', 'node', 'nodeCluster', 'network', 'vpc', 'subnet', 'port', 'host', 'event', 'layout', 'worker', 'zone', 'site', 'role', 'state', 'offset', 'limit', 'pod', 'tab'];
-    if (computing && consoleArea(destination)) {
+    if ((computing || projectUser) && consoleArea(destination)) {
       for (const key of scopeKeys) url.searchParams.delete(key);
       url.searchParams.set('area', consoleArea(destination));
       url.searchParams.set('view', destination);
@@ -684,7 +694,7 @@
     </section>
   </main>
 {:else}
-  <Workspace surface={ui.surface} {readOnly} {projectUser} {page} titles={pageTitles} select={selectWorkspacePage} {t} {signOut} {busy} {languagePicker}>
+  <Workspace surface={ui.surface} {readOnly} {projectUser} {managedAccount} {page} titles={pageTitles} select={selectWorkspacePage} {t} {signOut} {busy} {languagePicker}>
       {#if error}<p class="error" role="alert">{t(error, { min: passwordMin, max: passwordMax })}</p>{/if}
       {#if page === 'instances'}
         <PageHeader>
@@ -851,8 +861,9 @@
         <SshAccess {api} {t} instances={networkTargets} managedOnly={projectUser} bind:id={sshAccessInstanceId} />
       {:else if page === 'patch-notes' && management}
         {@render deferredView(() => import('./features/patch-notes/PatchNotes.svelte'), { api, t })}
-      {:else if page === 'account'}
-        <Account {t} {changePassword} {passwordMax} {passwordMin} {busy} bind:currentPassword bind:newPassword bind:confirmPassword />
+      {:else if page === 'account' || page === 'profile'}
+        <Account {api} {t} managed={managedAccount} surface={ui.surface} {projectUser} {changePassword} {passwordMax} {passwordMin} {busy} bind:currentPassword bind:newPassword bind:confirmPassword />
+        {#if page === 'account' && management && !projectUser && ui.managed_accounts}<ManagedUsers {api} {t} {passwordMin} {passwordMax} />{/if}
       {:else}
         <PageHeader>
           <div><h1>{t("Access rules")}</h1><p class="muted">{t("Connect to VMs through a web hostname or a public TCP endpoint.")}</p></div>

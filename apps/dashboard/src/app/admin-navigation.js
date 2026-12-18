@@ -26,6 +26,7 @@ export const pageTitles = {
   domains: 'Domains',
   'patch-notes': 'Release notes',
   account: 'Account',
+  profile: 'My account',
   'worker-group': 'VKS worker groups',
   'vks-access': 'Project deployment access',
   connectivity: 'Network connectivity'
@@ -71,15 +72,19 @@ export const parentPage = {
   overview: 'vks', 'fleet-diagnostics': 'vks'
 };
 
-export function workspaceMenus(surface, readOnly, projectUser = false) {
+export function workspaceMenus(surface, readOnly, projectUser = false, managedAccount = false) {
+  const profile = managedAccount ? [[pageTitles.profile, 'profile']] : [];
   if (projectUser) return {
-    manage: client.manage.filter(([, page]) => page !== 'connectivity')
-      .map(group => group[1] === 'worker-group' ? [group[0], 'vks-access'] : group),
+    manage: [
+      ...(readOnly ? [] : client.manage.filter(([, page]) => page !== 'connectivity')
+        .map(group => group[1] === 'worker-group' ? [group[0], 'vks-access'] : group)),
+      ...profile
+    ],
     monitor: client.monitor
   };
   if (readOnly) return { monitor: admin.monitor };
   if (surface === 'admin') return admin;
-  if (surface === 'console') return client;
+  if (surface === 'console') return { ...client, manage: [...client.manage, ...profile] };
   return {
     manage: [...client.manage, ...admin.manage.map(group => group.filter(item => item !== 'connectivity'))],
     monitor: [...admin.monitor, ...client.monitor]
@@ -92,6 +97,7 @@ export function canOpenAdminPage(page, canManage) {
 }
 
 export function consoleArea(page) {
+  if (page === 'profile') return 'manage';
   return Object.keys(client).find(mode => client[mode].some(([, ...pages]) => pages.includes(page)));
 }
 

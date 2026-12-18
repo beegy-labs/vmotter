@@ -215,7 +215,7 @@ pub(super) async fn check_instance(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<Json<InternetCheck>, ApiError> {
-    let access = ssh_access(&app, &headers)?;
+    let access = ssh_access(&app, &headers).await?;
     let _permit = reserve_ssh_slot(&access)?;
     let target = ssh_target(&app, id).await?;
     let host = app

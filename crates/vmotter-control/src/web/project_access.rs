@@ -98,7 +98,7 @@ pub(super) async fn download(
     State(app): State<App>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    if !auth::same_origin(&headers) || !app.auth.accepts_session(&headers) {
+    if !auth::same_origin(&headers) || !app.auth.check_session(&headers).await.map_err(internal)? {
         return Err((StatusCode::FORBIDDEN, "A console session is required."));
     }
     let disabled = (

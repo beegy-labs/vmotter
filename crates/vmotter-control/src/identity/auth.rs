@@ -1,3 +1,4 @@
+use super::accounts;
 use anyhow::{Context, Result, ensure};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
@@ -34,6 +35,9 @@ pub(crate) enum Role {
     Viewer,
     Project,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReadOnly(pub(crate) bool);
 
 #[derive(Clone)]
 pub(crate) struct ProjectScope(pub(crate) String);
@@ -175,6 +179,13 @@ impl Auth {
     }
 
     async fn request_role(&self, headers: &HeaderMap) -> Result<Option<Role>> {
+        if let Some(cookie) = session_cookie(headers).filter(|cookie| accounts::managed_cookie(*cookie)) {
+            let key = session_hash(cookie);
+            return tokio::task::spawn_blocking(move || -> Result<_> {
+                Ok(accounts::session(&mut crate::storage::connect()?, &key)?
+                    .map(|session| session.role))
+            }).await?;
+        }
         if !self.shared_sessions {
             return Ok(self.session_role(headers));
         }
@@ -242,14 +253,19 @@ pub(crate) async fn project_session(headers: &HeaderMap) -> Result<Option<Projec
     let Some(session) = session_cookie(headers) else { return Ok(None); };
     let key = session_hash(session);
     tokio::task::spawn_blocking(move || -> Result<Option<ProjectScope>> {
-        Ok(crate::storage::connect()?.query_opt(
+        let mut db = crate::storage::connect()?;
+        if accounts::managed_cookie(session) {
+            return Ok(accounts::session(&mut db, &key)?.filter(|session| !session.read_only)
+                .and_then(|session| session.project).map(ProjectScope));
+        }
+        Ok(db.query_opt(
             "SELECT project_id FROM vmotter.project_sessions WHERE token_hash=$1 AND expires_at>now()",
             &[&&key[..]],
         )?.map(|row| ProjectScope(row.get(0))))
     }).await?
 }
 
-fn verify_argon2(password: &str, hash: &str) -> bool {
+pub(crate) fn verify_argon2(password: &str, hash: &str) -> bool {
     PasswordHash::new(hash).ok().is_some_and(|hash| {
         Argon2::default()
             .verify_password(password.as_bytes(), &hash)
@@ -311,10 +327,26 @@ pub(crate) async fn authenticate(
     next: Next,
 ) -> Response {
     let mut scope = None;
+    let mut read_only = false;
     let role = if auth.accepts_bearer(request.headers()) {
         Role::Admin
     } else {
-        let role = match auth.request_role(request.headers()).await {
+        let role = if let Some(cookie) = session_cookie(request.headers()).filter(|cookie| accounts::managed_cookie(*cookie)) {
+            let key = session_hash(cookie);
+            let active = tokio::task::spawn_blocking(move || -> Result<_> {
+                accounts::session(&mut crate::storage::connect()?, &key)
+            }).await;
+            match active {
+                Ok(Ok(Some(session))) if allow_project || session.role != Role::Project => {
+                    scope = session.project.map(ProjectScope);
+                    read_only = session.read_only;
+                    session.role
+                }
+                Ok(Ok(_)) => return (StatusCode::UNAUTHORIZED, "Sign in to VMOtter.").into_response(),
+                _ => return credential_error(StatusCode::SERVICE_UNAVAILABLE, "account_unavailable"),
+            }
+        } else {
+            match auth.request_role(request.headers()).await {
             Ok(Some(role)) => role,
             Ok(None) if allow_project => match project_session(request.headers()).await {
                 Ok(Some(project)) => {
@@ -332,11 +364,14 @@ pub(crate) async fn authenticate(
                 eprintln!("VMOtter session verification: {error:#}");
                 return credential_error(StatusCode::SERVICE_UNAVAILABLE, "account_unavailable");
             }
+        }
         };
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
             // Token issuance narrows a live read-only session and still requires same-origin.
-            let read_token = request.method() == Method::POST && request.uri().path() == "/monitor-token";
-            if role == Role::Viewer && !read_token {
+            let read_request = request.method() == Method::POST
+                && matches!(request.uri().path(), "/monitor-token" | "/account/project")
+                || request.method() == Method::PUT && request.uri().path() == "/account/password";
+            if (role == Role::Viewer || read_only) && !read_request {
                 return (StatusCode::FORBIDDEN, "This account has read-only access.").into_response();
             }
             if !same_origin(request.headers()) {
@@ -355,6 +390,7 @@ pub(crate) async fn authenticate(
         request.extensions_mut().insert(scope);
     }
     request.extensions_mut().insert(role);
+    request.extensions_mut().insert(ReadOnly(read_only || role == Role::Viewer));
     let mut response = next.run(request).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -370,8 +406,11 @@ pub(crate) async fn require_admin(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-pub(crate) async fn session(Extension(role): Extension<Role>) -> Json<serde_json::Value> {
-    Json(json!({ "role": role }))
+pub(crate) async fn session(
+    Extension(role): Extension<Role>, Extension(read_only): Extension<ReadOnly>, headers: HeaderMap,
+) -> Json<serde_json::Value> {
+    let managed = session_cookie(&headers).is_some_and(accounts::managed_cookie);
+    Json(json!({ "role": role, "read_only": read_only.0, "managed": managed }))
 }
 
 pub(crate) async fn login(
@@ -423,6 +462,20 @@ async fn login_on_surface(
         let _gate = gate;
         let mut db = crate::storage::connect()?;
         let mut tx = db.transaction()?;
+        match accounts::login(&mut tx, &input.username, &input.password, allow_viewer)? {
+            accounts::Login::Managed(cookie) => {
+                if let Some(previous) = previous {
+                    revoke_session(&mut tx, &previous)?;
+                }
+                tx.commit()?;
+                if let Some(previous) = previous {
+                    auth.sessions.lock().expect("session state").active.remove(&previous);
+                }
+                return Ok(Some(cookie));
+            }
+            accounts::Login::Rejected => return Ok(None),
+            accounts::Login::Legacy => {}
+        }
         let mut project = None;
         let role = match input.username.as_str() {
             "admin" => {
@@ -518,6 +571,16 @@ pub(crate) async fn change_password(
     if !same_origin(&headers) {
         return credential_error(StatusCode::FORBIDDEN, "invalid_origin");
     }
+    if let Some(cookie) = session_cookie(&headers).filter(|cookie| accounts::managed_cookie(*cookie)) {
+        return match tokio::task::spawn_blocking(move || accounts::change_password(
+            &session_hash(cookie), &input.current_password, &input.new_password,
+        )).await {
+            Ok(Ok(true)) => session_response(None),
+            Ok(Ok(false)) => credential_error(StatusCode::BAD_REQUEST, "incorrect_current_password"),
+            Ok(Err(accounts::Failure::Invalid)) => credential_error(StatusCode::BAD_REQUEST, "invalid_password_length"),
+            _ => credential_error(StatusCode::SERVICE_UNAVAILABLE, "account_unavailable"),
+        };
+    }
     let gate = auth.credential_gate.clone().lock_owned().await;
     if !auth.accepts_session(&headers) {
         return credential_error(StatusCode::UNAUTHORIZED, "sign_in_required");
@@ -561,7 +624,7 @@ pub(crate) async fn change_password(
             &[&hash],
         )?;
         tx.execute(
-            "DELETE FROM vmotter.admin_sessions WHERE role = 'admin'",
+            "DELETE FROM vmotter.admin_sessions",
             &[],
         )?;
         tx.commit()?;
@@ -588,7 +651,8 @@ fn credential_error(status: StatusCode, code: &'static str) -> Response {
 fn revoke_session(client: &mut impl postgres::GenericClient, key: &SessionHash) -> Result<()> {
     client.execute(
         "WITH admins AS (DELETE FROM vmotter.admin_sessions WHERE token_hash = $1),
-              viewers AS (DELETE FROM vmotter.viewer_sessions WHERE token_hash = $1)
+              viewers AS (DELETE FROM vmotter.viewer_sessions WHERE token_hash = $1),
+              managed AS (DELETE FROM vmotter.user_sessions WHERE token_hash = $1)
          DELETE FROM vmotter.project_sessions WHERE token_hash = $1",
         &[&&key[..]],
     )?;
@@ -623,7 +687,7 @@ pub(crate) async fn logout(
     session_response(None)
 }
 
-fn session_response(id: Option<Uuid>) -> Response {
+pub(crate) fn session_response(id: Option<Uuid>) -> Response {
     let value = match id {
         Some(id) => format!("{id}; Max-Age={SESSION_SECONDS}"),
         None => "; Max-Age=0".into(),

@@ -2,8 +2,8 @@
   import { tick } from 'svelte';
   import { workspaceMenus, parentPage } from './admin-navigation.js';
 
-  let { surface, readOnly, projectUser = false, page, titles, select, t, signOut, busy, languagePicker, children } = $props();
-  let menus = $derived(workspaceMenus(surface, readOnly, projectUser));
+  let { surface, readOnly, projectUser = false, managedAccount = false, page, titles, select, t, signOut, busy, languagePicker, children } = $props();
+  let menus = $derived(workspaceMenus(surface, readOnly, projectUser, managedAccount));
   let current = $derived(parentPage[page] ?? page);
   let mode = $derived(menus.monitor.some(([, ...items]) => items.includes(current)) ? 'monitor' : 'manage');
   let groups = $derived(menus[mode] ?? []);

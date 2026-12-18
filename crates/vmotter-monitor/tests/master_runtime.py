@@ -9,6 +9,7 @@ import ssl
 import subprocess
 import tempfile
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 import uuid
@@ -98,6 +99,7 @@ def main():
             return context
 
         master_settings = settings("master.json", {
+            "dashboard_hosts": {"console": "console.example.test", "admin": "admin.example.test"},
             "workers": {"node": {"ssh_target": "127.0.0.1", "binary": "/nonexistent/worker",
                                  "storage": "/nonexistent", "images": {"test": "/nonexistent/image"}}},
             "observation_master": {
@@ -249,6 +251,58 @@ def main():
         windows = json.loads(eventually(lambda: journal_rows(traffic_url, traffic_headers, "windows"), 200))["windows"]
         assert int(windows[0]["requests"]) == 11 and int(windows[0]["errors_5xx"]) == 2
         assert request(audit_url, headers=traffic_headers)[0] == 403
+        def update_json(url, payload, method="PUT", credentials=headers):
+            message = Request(dashboard + url, data=json.dumps(payload).encode(), headers=credentials, method=method)
+            try:
+                with urlopen(message, timeout=5) as result:
+                    return result.status, result.read(), result.headers
+            except HTTPError as error:
+                return error.code, error.read(), error.headers
+
+        users_api = "/api/users"
+        password = uuid.uuid4().hex
+        created = update_json(users_api, {"username": "fixture-user", "password": password}, "POST")
+        assert created[0] == 201, created[:2]
+        user = json.loads(created[1])
+        identity_path = users_api + "/" + user["id"]
+        first_project = "/api/projects/default/members/" + user["id"]
+        second_project = "/api/projects/other/members/" + user["id"]
+        membership = update_json(first_project, {"version": user["version"], "role": "viewer"})
+        assert membership[0] == 200, membership[:2]
+        assert update_json(second_project, {"version": user["version"], "role": "operator"})[0] == 409
+        membership_version = json.loads(membership[1])["version"]
+        membership = update_json(second_project, {"version": membership_version, "role": "operator"})
+        assert membership[0] == 200, membership[:2]
+        console = {"Host": "console.example.test", "Origin": "https://console.example.test",
+                   "Content-Type": "application/json"}
+        # The existing controller login rate limit is shared by its dashboard surfaces.
+        login_result = update_json("/api/login", {"username": "fixture-user", "password": password}, "POST", console)
+        assert login_result[0] == 200, login_result[:2]
+        console["Cookie"] = login_result[2]["Set-Cookie"].split(";")[0]
+        profile = json.loads(request(dashboard + "/api/account", headers=console)[1])
+        assert profile["project"] == "default" and profile["read_only"] and profile["projects"] == ["default", "other"]
+        assert update_json("/api/jobs", {}, "POST", console)[0] == 403
+        assert update_json("/api/monitor-token", {"project_id": "other", "scopes": ["metrics:read"]}, "POST", console)[0] == 404
+        project_token = json.loads(eventually(lambda: request(dashboard + "/api/monitor-token",
+            {"project_id": "default", "scopes": ["metrics:read"]}, console), 200))
+        project_auth = {"Authorization": "Bearer " + project_token["access_token"]}
+        eventually(lambda: request(metrics, headers=project_auth), 200)
+        switched = update_json("/api/account/project", {"project_id": "other"}, "POST", console)
+        assert switched[0] == 200, switched[:2]
+        assert request(dashboard + "/api/account", headers=console)[0] == 401
+        console["Cookie"] = switched[2]["Set-Cookie"].split(";")[0]
+        profile = json.loads(request(dashboard + "/api/account", headers=console)[1])
+        assert profile["project"] == "other" and not profile["read_only"]
+        eventually(lambda: request(metrics, headers=project_auth), 401)
+        updated = update_json(identity_path, {"version": json.loads(membership[1])["version"],
+                              "enabled": False}, "PATCH")
+        assert updated[0] == 200, updated[:2]
+        assert request(dashboard + "/api/account", headers=console)[0] == 401
+        created_admin = update_json(users_api, {"username": "fixture-owner", "password": password,
+                                                  "installation_role": "admin"}, "POST")
+        assert created_admin[0] == 201, created_admin[:2]
+        owner = json.loads(created_admin[1])
+        assert update_json(users_api + "/" + owner["id"], {"version": owner["version"], "enabled": False}, "PATCH")[0] == 409
         assert request(dashboard + "/api/logout", {}, headers)[0] == 200
         eventually(lambda: request(metrics, headers=authorization), 401)
 

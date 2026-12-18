@@ -261,14 +261,21 @@ fn parse_role(value: &str) -> AccountRole {
 }
 
 const SESSION_ROWS: &str = "
-    SELECT 'admin'::text AS role, token_hash, NULL::uuid AS project, expires_at
+    SELECT 'admin'::text AS role, token_hash, NULL::uuid AS project, expires_at, NULL::uuid AS user_id, 1::bigint AS version
     FROM vmotter.admin_sessions
     UNION ALL
-    SELECT 'viewer'::text, token_hash, NULL::uuid, expires_at
+    SELECT 'viewer'::text, token_hash, NULL::uuid, expires_at, NULL::uuid, 1::bigint
     FROM vmotter.viewer_sessions WHERE credential_fingerprint=$1
     UNION ALL
-    SELECT 'project'::text, session.token_hash, project.observation_id, session.expires_at
-    FROM vmotter.project_sessions session JOIN vmotter.projects project ON project.id=session.project_id";
+    SELECT 'project'::text, session.token_hash, project.observation_id, session.expires_at, u.id, coalesce(u.version,1)
+    FROM vmotter.project_sessions session JOIN vmotter.projects project ON project.id=session.project_id
+    LEFT JOIN vmotter.users u ON u.legacy_project=project.id
+    UNION ALL
+    SELECT CASE WHEN s.project_id IS NOT NULL THEN 'project' ELSE u.installation_role END,
+           s.token_hash,p.observation_id,s.expires_at,u.id,u.version
+    FROM vmotter.user_sessions s JOIN vmotter.users u ON s.user_id=u.id
+    LEFT JOIN vmotter.projects p ON p.id=s.project_id
+    WHERE u.enabled AND (p.id IS NOT NULL OR u.installation_role IS NOT NULL)";
 
 impl Master {
     async fn current(&self, now: u64) -> Result<Arc<Policy>, StatusCode> {
@@ -299,7 +306,7 @@ impl Master {
         let (senders, worker_sources) = self.registered_nodes(&mut tx, now)?;
         let (placements, metrics_access) =
             self.reconcile_placements(&mut tx, &worker_sources, now)?;
-        let rows = tx.query(&format!("SELECT role, token_hash, project, floor(extract(epoch FROM expires_at)*1000)::bigint FROM ({SESSION_ROWS}) sessions WHERE expires_at>clock_timestamp()"), &[&self.viewer_fingerprint.as_ref().map(|value| value.as_slice())])?;
+        let rows = tx.query(&format!("SELECT role, token_hash, project, floor(extract(epoch FROM expires_at)*1000)::bigint,user_id,version FROM ({SESSION_ROWS}) sessions WHERE expires_at>clock_timestamp()"), &[&self.viewer_fingerprint.as_ref().map(|value| value.as_slice())])?;
         let mut sessions = HashMap::new();
         for row in rows {
             let role = parse_role(row.get(0));
@@ -307,8 +314,10 @@ impl Master {
             let project: Option<Uuid> = row.get(2);
             let valid_until_ms: i64 = row.get(3);
             let grant = SessionGrant {
-                user_id: account_id(installation_id, role, project),
-                permission_version: 1,
+                user_id: row
+                    .get::<_, Option<Uuid>>(4)
+                    .unwrap_or_else(|| account_id(installation_id, role, project)),
+                permission_version: u64::try_from(row.get::<_, i64>(5))?,
                 valid_until_ms: valid_until_ms.try_into()?,
                 installation: if self.audit_read && role == AccountRole::Admin {
                     [Scope::Audit].into()
