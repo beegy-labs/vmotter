@@ -1,6 +1,9 @@
 """Integration fixture with local TLS, an isolated policy server and ClickHouse."""
 
 import base64
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import math
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
@@ -112,11 +115,22 @@ def main():
             installation, project, resource, job, user, session = (str(uuid.uuid4()) for _ in range(6))
             current = int(time.time() * 1000)
             force_stale = threading.Event()
+            storage_revoked = threading.Event()
+            management, query = port(), port()
 
             class Master(BaseHTTPRequestHandler):
                 def do_GET(self):
-                    assert self.path == "/api/internal/monitor/v1/state"
                     now = int(time.time() * 1000)
+                    if self.path == "/api/internal/monitor/v1/config":
+                        self.respond({
+                            "issued_at_ms": now, "valid_until_ms": now + 120_000,
+                            "source_id": "node", "collection_interval_ms": 1_000,
+                            "monitor_origins": [f"https://127.0.0.1:{management}"],
+                            "instances": [{"resource_id": resource, "generation": 1,
+                                           "store_metrics": not storage_revoked.is_set()}],
+                        })
+                        return
+                    assert self.path == "/api/internal/monitor/v1/state"
                     policy = {
                         "installation_id": installation, "revision": 1,
                         "issued_at_ms": now, "valid_until_ms": now + (0 if force_stale.is_set() else 8_000),
@@ -131,7 +145,10 @@ def main():
                                                "valid_until_ms": now + 30_000, "installation": [],
                                                "projects": {project: ["metrics:read", "history:read"]}}},
                     }
-                    body = json.dumps(policy).encode()
+                    self.respond(policy)
+
+                def respond(self, payload):
+                    body = json.dumps(payload).encode()
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
@@ -148,7 +165,6 @@ def main():
             server.socket = context.wrap_socket(server.socket, server_side=True)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            management, query = port(), port()
             password = directory / "empty"
             password.touch()
             connection = lambda name: {"endpoint": clickhouse, "database": database,
@@ -201,11 +217,76 @@ def main():
                 assert request(path)[0] == 401
                 status, body = request(path, headers=authorization)
                 assert status == 200 and json.loads(body)["cpu_time_ns"] == "18446744073709551615", (status, body)
+                if os.environ.get("VMOTTER_TEST_PERF") == "1":
+                    def timed_query(_):
+                        start = time.perf_counter()
+                        status, _ = request(path, headers=authorization)
+                        return status, (time.perf_counter() - start) * 1_000
+
+                    for concurrency in (1, 20):
+                        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                            results = list(pool.map(timed_query, range(100)))
+                        latencies = sorted(duration for status, duration in results if status == 200)
+                        assert latencies, results
+                        print(json.dumps({
+                            "concurrency": concurrency,
+                            "status_counts": dict(Counter(status for status, _ in results)),
+                            "p50_ms": round(latencies[math.ceil(len(latencies) * 0.5) - 1], 2),
+                            "p95_ms": round(latencies[math.ceil(len(latencies) * 0.95) - 1], 2),
+                        }))
                 claims["project_id"] = str(uuid.uuid4())
                 assert request(path, headers={"Authorization": "Bearer " + jwt(jwt_key, claims, directory)})[0] == 403
                 sql(f"REVOKE INSERT ON {database}.observation_metrics_v1 FROM {writer}")
                 assert request(internal + "/readyz/write", context=node_tls)[0] == 503
                 assert request(local + "/readyz/read")[0] == 200
+                node_binary = os.environ.get("VMOTTER_TEST_NODE")
+                if node_binary:
+                    collector = directory / "collector"
+                    collector.write_text(
+                        f"#!{os.sys.executable}\n"
+                        "import json, sys, time\n"
+                        "lease = json.load(sys.stdin)\n"
+                        "resource = lease['instances'][0]\n"
+                        "print(json.dumps({'host': None, 'instances': [{**resource, "
+                        "'sampled_at_ms': int(time.time() * 1000), 'cpu_time_ns': '41'}]}))\n"
+                    )
+                    collector.chmod(0o700)
+                    node_identity = directory / "node-identity"
+                    node_identity.write_bytes(Path(node_cert).read_bytes() + Path(node_key).read_bytes())
+                    spool = directory / "spool"
+                    spool.mkdir(mode=0o700)
+                    node_settings = directory / "node.json"
+                    node_settings.write_text(json.dumps({
+                        "master_origin": f"https://127.0.0.1:{server.server_port}",
+                        "ca_certificate": str(directory / "ca.crt"), "identity": str(node_identity),
+                        "collector": str(collector), "state_directory": str(spool),
+                    }))
+                    node = subprocess.Popen([node_binary, str(node_settings)])
+                    try:
+                        def queue_record():
+                            paths = list(spool.glob("*.batch"))
+                            return (200, json.loads(paths[0].read_text())["batches"][0]["records"][0]["event_id"]) if paths else (503, None)
+
+                        queued = eventually(queue_record, 200)
+                        sql(f"GRANT INSERT ON {database}.observation_metrics_v1 TO {writer}")
+                        def stored():
+                            count = int(sql(f"SELECT count() FROM observation_metrics_v1 WHERE event_id = '{queued}'", database))
+                            return (200 if count > 0 else 503, count)
+
+                        assert eventually(stored, 200) == 1
+                        sql(f"REVOKE INSERT ON {database}.observation_metrics_v1 FROM {writer}")
+                        revoked_event = eventually(queue_record, 200)
+                        storage_revoked.set()
+
+                        def purged():
+                            return (200 if not list(spool.glob("*.batch")) else 503, None)
+
+                        eventually(purged, 200)
+                        sql(f"GRANT INSERT ON {database}.observation_metrics_v1 TO {writer}")
+                        assert int(sql(f"SELECT count() FROM observation_metrics_v1 WHERE event_id = '{revoked_event}'", database)) == 0
+                    finally:
+                        node.terminate()
+                        node.wait(timeout=5)
                 force_stale.set()
                 body = eventually(lambda: request(path, headers=authorization), 503)
                 assert json.loads(body) == {"error": "policy_stale"}

@@ -135,6 +135,15 @@ async fn ready(runtime: &Runtime, write: bool) -> Result<Response, Failure> {
     Ok(no_store(Json(json!({"status":"ready"}))))
 }
 
+async fn common_ready(State(runtime): State<Shared>) -> Result<Response, Failure> {
+    policy(&runtime, now_ms()).await?;
+    let (read, write) = tokio::join!(runtime.store.ready(false), runtime.store.ready(true));
+    if !read || !write {
+        return Err(Failure::Unavailable);
+    }
+    Ok(no_store(Json(json!({"status":"ready"}))))
+}
+
 async fn read_ready(State(runtime): State<Shared>) -> Result<Response, Failure> {
     ready(&runtime, false).await
 }
@@ -326,7 +335,7 @@ async fn latest(
 pub fn management(runtime: Shared) -> Router {
     Router::new()
         .route("/livez", get(super::live))
-        .route("/readyz", get(write_ready))
+        .route("/readyz", get(common_ready))
         .route("/readyz/write", get(write_ready))
         .route("/ingest/v1/batches", post(ingest))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -336,7 +345,7 @@ pub fn management(runtime: Shared) -> Router {
 pub fn query(runtime: Shared) -> Router {
     Router::new()
         .route("/livez", get(super::live))
-        .route("/readyz", get(read_ready))
+        .route("/readyz", get(common_ready))
         .route("/readyz/read", get(read_ready))
         .route("/monitor/v1/instances/{job}/history", get(history))
         .route("/monitor/v1/instances/{job}/metrics", get(latest))

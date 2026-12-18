@@ -98,6 +98,11 @@ impl Spool {
         let destination = self
             .directory
             .join(format!("{timestamp:039}-{}.batch", first.batch_id));
+        self.persist(&bytes, &destination, false)?;
+        Ok(())
+    }
+
+    fn persist(&self, bytes: &[u8], destination: &Path, replace: bool) -> io::Result<()> {
         let temporary = self.directory.join("pending.tmp");
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
@@ -108,22 +113,27 @@ impl Spool {
         }
         let mut file = options.open(&temporary)?;
         let outcome = (|| {
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
-            fs::hard_link(&temporary, destination)?;
-            fs::remove_file(&temporary)?;
+            if replace {
+                fs::rename(&temporary, destination)?;
+            } else {
+                fs::hard_link(&temporary, destination)?;
+                fs::remove_file(&temporary)?;
+            }
             File::open(&self.directory)?.sync_all()
         })();
         if outcome.is_err() {
             let _ = fs::remove_file(temporary);
         }
-        outcome.map_err(Into::into)
+        outcome
     }
 
     pub fn oldest(&self) -> io::Result<Option<Pending>> {
-        let Some(path) = self.files()?.into_iter().next() else {
-            return Ok(None);
-        };
+        self.files()?.into_iter().next().map(Self::load).transpose()
+    }
+
+    fn load(path: PathBuf) -> io::Result<Pending> {
         let mut bytes = Vec::new();
         File::open(&path)?
             .take(MAX_BODY_BYTES as u64 + 1)
@@ -135,7 +145,41 @@ impl Spool {
             ));
         }
         let request = serde_json::from_slice(&bytes)?;
-        Ok(Some(Pending { path, request }))
+        Ok(Pending { path, request })
+    }
+
+    /// Atomically remove revoked batches from each queued request while
+    /// preserving the unchanged batches and their event IDs.
+    pub fn retain(&mut self, mut allowed: impl FnMut(&crate::Batch) -> bool) -> io::Result<usize> {
+        let mut removed = 0;
+        for path in self.files()? {
+            let mut pending = Self::load(path)?;
+            let previous = pending.request.batches.len();
+            pending.request.batches.retain(&mut allowed);
+            removed += previous - pending.request.batches.len();
+            if pending.request.batches.is_empty() {
+                self.discard(pending)?;
+            } else if pending.request.batches.len() != previous {
+                let revised = serde_json::to_vec(&pending.request)?;
+                self.persist(&revised, &pending.path, true)?;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Remove a request whose observations are no longer eligible to send.
+    pub fn discard(&mut self, pending: Pending) -> io::Result<()> {
+        if pending.path.parent() != Some(self.directory.as_path()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "spool owner mismatch",
+            ));
+        }
+        match fs::remove_file(pending.path) {
+            Ok(()) => File::open(&self.directory)?.sync_all(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn confirm(&mut self, pending: Pending, accepted: &Accepted) -> io::Result<bool> {
@@ -144,8 +188,7 @@ impl Spool {
         {
             return Ok(false);
         }
-        fs::remove_file(pending.path)?;
-        File::open(&self.directory)?.sync_all()?;
+        self.discard(pending)?;
         Ok(true)
     }
 }
@@ -159,7 +202,7 @@ mod tests {
     #[test]
     fn resumes_with_same_ids_and_requires_exact_confirmation() {
         let directory = tempfile::tempdir().unwrap();
-        let mut spool = Spool::open(directory.path(), 1024).unwrap();
+        let spool = Spool::open(directory.path(), 1024).unwrap();
         assert!(Spool::open(directory.path(), 1024).is_err());
         let batch_id = Uuid::from_u128(1);
         let request = Ingest {
@@ -177,7 +220,16 @@ mod tests {
                 }],
             }],
         };
-        spool.enqueue(&request).unwrap();
+        let mut mixed = request.clone();
+        let mut revoked = mixed.batches[0].clone();
+        revoked.batch_id = Uuid::from_u128(4);
+        revoked.records[0].event_id = Uuid::from_u128(5);
+        mixed.batches.push(revoked);
+        // Use a larger quota to exercise revocation and then resume with the original limit.
+        drop(spool);
+        let mut spool = Spool::open(directory.path(), 2048).unwrap();
+        spool.enqueue(&mixed).unwrap();
+        assert_eq!(spool.retain(|batch| batch.batch_id == batch_id).unwrap(), 1);
         drop(spool);
         let mut spool = Spool::open(directory.path(), 1024).unwrap();
         assert!(matches!(spool.enqueue(&request), Err(EnqueueError::Full)));
