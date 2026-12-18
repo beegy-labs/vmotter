@@ -47,6 +47,7 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/054_edge_lease_observations.sql"))?;
     transaction.batch_execute(include_str!("../migrations/055_worker_group_retirement.sql"))?;
     transaction.batch_execute(include_str!("../migrations/056_worker_group_cleanup.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/057_observation_project_identity.sql"))?;
     transaction.commit()?;
     Ok(())
 }
@@ -115,6 +116,54 @@ mod tests {
         assert_eq!(row.get::<_, String>("private_dns_label"), private);
         assert_eq!(row.get::<_, String>("public_dns_label"), public);
         assert_eq!(row.get::<_, String>("public_hostname"), hostname);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn observation_project_identity_survives_restart_and_changes_on_recreation() -> Result<()> {
+        initialize()?;
+        let mut client = connect()?;
+        let original: Uuid = client
+            .query_one(
+                "INSERT INTO vmotter.projects (id, owner) VALUES ('observation-test', 'test')
+             RETURNING observation_id",
+                &[],
+            )?
+            .get(0);
+        initialize()?;
+        let unchanged: Uuid = client
+            .query_one(
+                "UPDATE vmotter.projects SET owner = 'second' WHERE id = 'observation-test'
+             RETURNING observation_id",
+                &[],
+            )?
+            .get(0);
+        assert_eq!(original, unchanged);
+        let invalid = client.execute(
+            "UPDATE vmotter.projects SET observation_id = gen_random_uuid() WHERE id = 'observation-test'", &[],
+        ).unwrap_err();
+        assert_eq!(
+            invalid.code(),
+            Some(&postgres::error::SqlState::CHECK_VIOLATION)
+        );
+        client.execute(
+            "DELETE FROM vmotter.projects WHERE id = 'observation-test'",
+            &[],
+        )?;
+        let recreated: Uuid = client
+            .query_one(
+                "INSERT INTO vmotter.projects (id, owner) VALUES ('observation-test', 'test')
+             RETURNING observation_id",
+                &[],
+            )?
+            .get(0);
+        assert_ne!(original, recreated);
         Ok(())
     }
 }
