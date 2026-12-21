@@ -44,10 +44,13 @@ install -m 0755 "$binary" "$root/usr/bin/$daemon"
 install -m 0644 "$packaging/$daemon.service" "$root/lib/systemd/system/"
 if [ "$role" = monitor ]; then
     install -d "$root/usr/share/vmotter-monitor/sql"
-    install -m 0644 "$packaging/../../crates/vmotter-monitor/sql/metrics_v1.sql" "$root/usr/share/vmotter-monitor/sql/"
+    install -m 0644 "$packaging/../../crates/vmotter-monitor/sql/metrics_v1.sql" \
+        "$packaging/../../crates/vmotter-monitor/sql/journal_v1.sql" \
+        "$packaging/../../crates/vmotter-monitor/sql/logs_v1.sql" "$root/usr/share/vmotter-monitor/sql/"
 else
     install -d "$root/usr/lib/vmotter"
-    install -m 0755 "$packaging/../../scripts/collect-node-metrics.py" "$root/usr/lib/vmotter/"
+    install -m 0755 "$packaging/../../scripts/collect-node-metrics.py" \
+        "$packaging/../../scripts/collect-node-logs.py" "$root/usr/lib/vmotter/"
 fi
 cat >"$root/DEBIAN/control" <<CONTROL
 Package: vmotter-$role

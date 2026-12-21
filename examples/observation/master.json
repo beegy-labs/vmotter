@@ -1,0 +1,31 @@
+{
+  "workers": {
+    "node-a": {
+      "ssh_target": "vmotter@node-a.example.test",
+      "binary": "/usr/bin/vmotter",
+      "storage": "/var/lib/vmotter/instances",
+      "images": {
+        "ubuntu": "/var/lib/vmotter/images/ubuntu.qcow2"
+      }
+    }
+  },
+  "observation_master": {
+    "listen": "127.0.0.1:9444",
+    "tls": {
+      "ca_certificate": "/etc/vmotter/master/client-ca.crt",
+      "certificate": "/etc/vmotter/master/management.crt",
+      "private_key": "/etc/vmotter/master/management.key"
+    },
+    "issuer": "https://master.example.test",
+    "key_id": "master-1",
+    "signing_key": "/etc/vmotter/master/monitor-signing.der",
+    "monitor_origins": ["https://monitor.example.test:9443"],
+    "enrollment": {
+      "ca_certificate": "/etc/vmotter/master/client-ca.crt",
+      "ca_private_key": "/etc/vmotter/master/client-ca.key",
+      "trust_chain": "/etc/vmotter/master/client-ca.crt"
+    },
+    "audit_read": false,
+    "raw_log_read": false
+  }
+}

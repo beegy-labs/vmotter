@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh VMOtter %i service diagnostics
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=5s
+AccuracySec=1s
+RandomizedDelaySec=2s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,31 @@
+[Unit]
+Description=VMOtter Master and dashboard
+After=network-online.target postgresql.service
+Wants=network-online.target
+ConditionPathExists=/etc/vmotter/master/config.json
+ConditionPathExists=/etc/vmotter/master/environment
+
+[Service]
+Type=simple
+User=vmotter-master
+Group=vmotter-master
+EnvironmentFile=/etc/vmotter/master/environment
+Environment=HOME=/var/lib/vmotter/master
+ExecStart=/usr/bin/vmotter serve --bind 127.0.0.1:8088 --config /etc/vmotter/master/config.json --dashboard /usr/share/vmotter/dashboard
+Restart=on-failure
+RestartSec=5s
+StateDirectory=vmotter/master
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

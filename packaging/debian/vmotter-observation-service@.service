@@ -1,0 +1,32 @@
+[Unit]
+Description=Observe the registered VMOtter %i service
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/vmotter/service-observers/%i.json
+ConditionPathExists=/etc/vmotter/service-observers/%i.identity
+ConditionPathExists=/etc/vmotter/service-observers/%i.ca
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+LoadCredential=identity:/etc/vmotter/service-observers/%i.identity
+LoadCredential=ca:/etc/vmotter/service-observers/%i.ca
+ExecStart=/usr/bin/vmotter-observation-service /etc/vmotter/service-observers/%i.json
+TimeoutStartSec=20s
+StateDirectory=vmotter/service-observers/%i
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=128M
+CPUWeight=50
+TasksMax=32

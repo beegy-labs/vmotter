@@ -1,0 +1,20 @@
+[Unit]
+Description=Reconcile VMOtter Edge policy
+After=network-online.target nginx.service
+Wants=network-online.target
+ConditionPathExists=/etc/vmotter/edge/config.json
+ConditionPathExists=/etc/vmotter/edge/token
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/vmotter edge --config /etc/vmotter/edge/config.json --token-file /etc/vmotter/edge/token
+TimeoutStartSec=45s
+StateDirectory=vmotter/edge
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
