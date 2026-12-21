@@ -1,11 +1,17 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     io::{self, Read},
+    path::Path,
     time::Duration,
 };
 use uuid::Uuid;
 
-pub(crate) fn metrics(origin: &str, job: Uuid, hours: Option<u8>) -> Result<serde_json::Value> {
+pub(crate) fn metrics(
+    origin: &str,
+    job: Uuid,
+    hours: Option<u8>,
+    ca_certificate: Option<&Path>,
+) -> Result<serde_json::Value> {
     let origin = origin.trim_end_matches('/');
     let uri: ureq::http::Uri = origin.parse().context("enter the HTTPS Monitor origin")?;
     ensure!(
@@ -40,7 +46,20 @@ pub(crate) fn metrics(origin: &str, job: Uuid, hours: Option<u8>) -> Result<serd
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')),
         "invalid Monitor access token"
     );
+    #[allow(
+        deprecated,
+        reason = "the CLI's standalone ssh-client build enables the ring provider"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut tls = ureq::tls::TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(std::sync::Arc::new(provider));
+    if let Some(path) = ca_certificate {
+        let pem = std::fs::read(path).context("read Monitor CA certificate")?;
+        let ca = ureq::tls::Certificate::from_pem(&pem).context("parse Monitor CA certificate")?;
+        tls = tls.root_certs(ureq::tls::RootCerts::new_with_certs(&[ca]));
+    }
     let agent = ureq::Agent::config_builder()
+        .tls_config(tls.build())
         .proxy(None)
         .max_redirects(0)
         .max_redirects_will_error(true)

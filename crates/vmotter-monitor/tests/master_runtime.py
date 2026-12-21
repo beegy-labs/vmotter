@@ -357,8 +357,18 @@ else:
             thread = threading.Thread(target=proxy.serve_forever, daemon=True)
             thread.start()
             try:
+                proxy_origin = f"https://127.0.0.1:{proxy.server_port}"
+                cli = [os.environ.get("VMOTTER_TEST_MASTER", "target/debug/vmotter"),
+                       "monitor-metrics", job, "--origin", proxy_origin]
+                secret = token["access_token"].encode()
+                untrusted = subprocess.run(cli, input=secret, capture_output=True)
+                assert untrusted.returncode and b"panicked" not in untrusted.stderr
+                latest = json.loads(invoke(*cli, "--ca-certificate", ca, data=secret))
+                assert latest["cpu_time_ns"].isdigit(), latest
+                history = json.loads(invoke(*cli, "--ca-certificate", ca, "--history-hours", "24", data=secret))
+                assert history["points"], history
                 subprocess.run(["node", browser], input=json.dumps({
-                    "dashboard": f"https://127.0.0.1:{proxy.server_port}", "cookie": cookie, "job": job,
+                    "dashboard": proxy_origin, "cookie": cookie, "job": job,
                 }).encode(), check=True)
             finally:
                 proxy.shutdown()

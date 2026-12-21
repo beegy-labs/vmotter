@@ -103,6 +103,9 @@ enum Command {
         origin: String,
         #[arg(long)]
         history_hours: Option<u8>,
+        /// Trust a PEM CA certificate for a private Monitor endpoint
+        #[arg(long)]
+        ca_certificate: Option<PathBuf>,
     },
     /// Compare legacy raw VM samples with a Monitor history response for the same window
     #[cfg(feature = "ssh-client")]
@@ -290,8 +293,9 @@ fn main() -> Result<()> {
             job,
             origin,
             history_hours,
+            ca_certificate,
         } => {
-            monitor::metrics(&origin, job, history_hours)?
+            monitor::metrics(&origin, job, history_hours, ca_certificate.as_deref())?
         }
         #[cfg(feature = "ssh-client")]
         Command::MonitorCompare { legacy, monitor, from_ms, to_ms, tolerance_percent } =>

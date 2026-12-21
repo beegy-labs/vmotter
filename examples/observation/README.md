@@ -64,3 +64,7 @@ Use VM and load balancer observation policies to switch from legacy to shadow an
 vmotter monitor-compare --legacy legacy.json --monitor monitor.json \
   --from-ms "$WINDOW_START_MS" --to-ms "$WINDOW_END_MS"
 ```
+
+For a Monitor query origin using an installation CA, pass its PEM certificate
+with `vmotter monitor-metrics --ca-certificate /etc/vmotter/monitor-ca.pem`.
+The command reads the scoped access token from standard input.
