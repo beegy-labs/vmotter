@@ -1,6 +1,6 @@
 //! A bounded spool for observation requests. A sender owns one spool directory.
 
-use crate::{Accepted, Ingest, MAX_BODY_BYTES};
+use crate::{Accepted, Ingest, MAX_BODY_BYTES, MAX_RECORDS, VERSION};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -23,6 +23,23 @@ pub struct Pending {
 }
 
 impl Pending {
+    pub fn request(&self) -> &Ingest {
+        &self.request
+    }
+}
+
+pub struct EvictedSamples {
+    pub records: usize,
+    pub from_ms: u64,
+    pub to_ms: u64,
+}
+
+pub struct PendingGroup {
+    paths: Vec<PathBuf>,
+    request: Ingest,
+}
+
+impl PendingGroup {
     pub fn request(&self) -> &Ingest {
         &self.request
     }
@@ -80,16 +97,66 @@ impl Spool {
     }
 
     pub fn enqueue(&mut self, request: &Ingest) -> Result<(), EnqueueError> {
+        self.enqueue_with_policy(request, false).map(|_| ())
+    }
+
+    pub fn enqueue_recent(
+        &mut self,
+        request: &Ingest,
+    ) -> Result<Option<EvictedSamples>, EnqueueError> {
+        self.enqueue_with_policy(request, true)
+    }
+
+    fn enqueue_with_policy(
+        &mut self,
+        request: &Ingest,
+        evict_oldest: bool,
+    ) -> Result<Option<EvictedSamples>, EnqueueError> {
         let first = request.batches.first().ok_or(EnqueueError::Invalid)?;
         let bytes = serde_json::to_vec(request).map_err(|_| EnqueueError::Invalid)?;
         if bytes.len() > MAX_BODY_BYTES {
             return Err(EnqueueError::TooLarge);
         }
-        let used = self.files()?.into_iter().try_fold(0_u64, |total, path| {
-            Ok::<_, io::Error>(total.saturating_add(fs::metadata(path)?.len()))
-        })?;
-        if used.saturating_add(bytes.len() as u64) > self.limit {
+        if bytes.len() as u64 > self.limit {
             return Err(EnqueueError::Full);
+        }
+        let files = self
+            .files()?
+            .into_iter()
+            .map(|path| {
+                let size = fs::metadata(&path)?.len();
+                Ok::<_, io::Error>((path, size))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let used = files
+            .iter()
+            .fold(0_u64, |total, (_, size)| total.saturating_add(*size));
+        let mut excess = used
+            .saturating_add(bytes.len() as u64)
+            .saturating_sub(self.limit);
+        if excess > 0 && !evict_oldest {
+            return Err(EnqueueError::Full);
+        }
+        let mut obsolete = Vec::new();
+        let mut evicted = EvictedSamples {
+            records: 0,
+            from_ms: u64::MAX,
+            to_ms: 0,
+        };
+        for (path, size) in files {
+            if excess == 0 {
+                break;
+            }
+            let pending = Self::load(path)?;
+            for batch in pending.request.batches {
+                for sample in batch.records {
+                    evicted.records += 1;
+                    evicted.from_ms = evicted.from_ms.min(sample.sampled_at_ms);
+                    evicted.to_ms = evicted.to_ms.max(sample.sampled_at_ms);
+                }
+            }
+            excess = excess.saturating_sub(size);
+            obsolete.push(pending.path);
         }
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -99,7 +166,10 @@ impl Spool {
             .directory
             .join(format!("{timestamp:039}-{}.batch", first.batch_id));
         self.persist(&bytes, &destination, false)?;
-        Ok(())
+        if !obsolete.is_empty() {
+            self.discard_paths(obsolete)?;
+        }
+        Ok((evicted.records > 0).then_some(evicted))
     }
 
     fn persist(&self, bytes: &[u8], destination: &Path, replace: bool) -> io::Result<()> {
@@ -131,6 +201,46 @@ impl Spool {
 
     pub fn oldest(&self) -> io::Result<Option<Pending>> {
         self.files()?.into_iter().next().map(Self::load).transpose()
+    }
+
+    /// Group a bounded prefix of the disk queue without changing its batch IDs.
+    pub fn oldest_group(&self) -> io::Result<Option<PendingGroup>> {
+        let mut paths = Vec::new();
+        let mut batches = Vec::new();
+        let mut bytes = 0;
+        let mut records = 0;
+        for path in self.files()?.into_iter().take(64) {
+            let size = fs::metadata(&path)?.len();
+            if !paths.is_empty() && bytes + size > MAX_BODY_BYTES as u64 {
+                break;
+            }
+            let pending = Self::load(path)?;
+            let count = pending
+                .request
+                .batches
+                .iter()
+                .map(|batch| batch.records.len())
+                .sum::<usize>();
+            if !paths.is_empty() && records + count > MAX_RECORDS {
+                break;
+            }
+            bytes += size;
+            records += count;
+            paths.push(pending.path);
+            batches.extend(pending.request.batches);
+        }
+        Ok((!paths.is_empty()).then_some(PendingGroup {
+            paths,
+            request: Ingest {
+                version: VERSION,
+                batches,
+            },
+        }))
+    }
+
+    /// Retire completed files together after delivery has resolved every batch.
+    pub fn discard_group(&mut self, group: PendingGroup) -> io::Result<()> {
+        self.discard_paths(group.paths)
     }
 
     fn load(path: PathBuf) -> io::Result<Pending> {
@@ -169,17 +279,24 @@ impl Spool {
 
     /// Remove a request whose observations are no longer eligible to send.
     pub fn discard(&mut self, pending: Pending) -> io::Result<()> {
-        if pending.path.parent() != Some(self.directory.as_path()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "spool owner mismatch",
-            ));
+        self.discard_paths([pending.path])
+    }
+
+    fn discard_paths(&self, paths: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
+        for path in paths {
+            if path.parent() != Some(self.directory.as_path()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "spool owner mismatch",
+                ));
+            }
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
-        match fs::remove_file(pending.path) {
-            Ok(()) => File::open(&self.directory)?.sync_all(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        File::open(&self.directory)?.sync_all()
     }
 
     pub fn confirm(&mut self, pending: Pending, accepted: &Accepted) -> io::Result<bool> {
@@ -260,5 +377,75 @@ mod tests {
                 .unwrap()
         );
         assert!(spool.oldest().unwrap().is_none());
+    }
+
+    #[test]
+    fn groups_spooled_records_without_changing_event_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spool = Spool::open(directory.path(), DEFAULT_LIMIT_BYTES).unwrap();
+        let batches: Vec<_> = (1..=3)
+            .map(|id| Batch {
+                batch_id: Uuid::from_u128(id),
+                source_id: "node".into(),
+                resource_id: Uuid::from_u128(10),
+                generation: 1,
+                kind: Kind::InstanceMetrics,
+                records: vec![Sample {
+                    event_id: Uuid::from_u128(id + 20),
+                    sampled_at_ms: id as u64,
+                    counters: Counters::default(),
+                }],
+            })
+            .collect();
+        for batch in &batches {
+            spool
+                .enqueue(&Ingest {
+                    version: VERSION,
+                    batches: vec![batch.clone()],
+                })
+                .unwrap();
+        }
+        let group = spool.oldest_group().unwrap().unwrap();
+        for (expected, actual) in batches.iter().zip(&group.request().batches) {
+            assert_eq!(actual.batch_id, expected.batch_id);
+            assert_eq!(actual.records, expected.records);
+        }
+        assert_eq!(group.request().batches.len(), batches.len());
+        spool.discard_group(group).unwrap();
+        assert!(spool.oldest_group().unwrap().is_none());
+    }
+
+    #[test]
+    fn at_capacity_recent_enqueue_preserves_newest_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let request = |id| Ingest {
+            version: VERSION,
+            batches: vec![Batch {
+                batch_id: Uuid::from_u128(id),
+                source_id: "node".into(),
+                resource_id: Uuid::from_u128(10),
+                generation: 1,
+                kind: Kind::InstanceMetrics,
+                records: vec![Sample {
+                    event_id: Uuid::from_u128(id + 20),
+                    sampled_at_ms: id as u64,
+                    counters: Counters::default(),
+                }],
+            }],
+        };
+        let first = request(1);
+        let latest = request(2);
+        let limit = serde_json::to_vec(&latest).unwrap().len() as u64;
+        let mut spool = Spool::open(directory.path(), limit).unwrap();
+        assert!(spool.enqueue_recent(&first).unwrap().is_none());
+        let loss = spool.enqueue_recent(&latest).unwrap().unwrap();
+        assert_eq!((loss.records, loss.from_ms, loss.to_ms), (1, 1, 1));
+        drop(spool);
+        let spool = Spool::open(directory.path(), limit).unwrap();
+        let pending = spool.oldest_group().unwrap().unwrap();
+        assert_eq!(
+            pending.request().batches[0].records,
+            latest.batches[0].records
+        );
     }
 }

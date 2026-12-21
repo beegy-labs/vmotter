@@ -218,7 +218,7 @@ fn make_batch(kind: Kind, sample: CounterSample, source_id: &str) -> Batch {
 }
 
 enum Delivery {
-    Accepted(Accepted),
+    Accepted,
     Rejected,
     Retry,
 }
@@ -243,7 +243,7 @@ async fn send(client: &Client, lease: &Lease, request: &Ingest) -> Result<Delive
                     accepted.confirms(request),
                     "incomplete observation confirmation"
                 );
-                return Ok(Delivery::Accepted(accepted));
+                return Ok(Delivery::Accepted);
             }
             StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::PAYLOAD_TOO_LARGE => {
                 return Ok(Delivery::Rejected);
@@ -255,11 +255,7 @@ async fn send(client: &Client, lease: &Lease, request: &Ingest) -> Result<Delive
     Ok(Delivery::Retry)
 }
 
-async fn deliver(
-    client: &Client,
-    lease: &Lease,
-    request: &Ingest,
-) -> Result<Option<(Accepted, usize)>> {
+async fn deliver(client: &Client, lease: &Lease, request: &Ingest) -> Result<Option<usize>> {
     let eligible: Vec<_> = request
         .batches
         .iter()
@@ -267,7 +263,6 @@ async fn deliver(
         .cloned()
         .collect();
     let mut rejected = request.batches.len() - eligible.len();
-    let mut accepted_ids = Vec::new();
     let mut chunks = vec![eligible.as_slice()];
     while let Some(chunk) = chunks.pop() {
         if chunk.is_empty() {
@@ -281,7 +276,7 @@ async fn deliver(
             batches: chunk.to_vec(),
         };
         match send(client, lease, &envelope).await? {
-            Delivery::Accepted(ack) => accepted_ids.extend(ack.accepted),
+            Delivery::Accepted => {}
             Delivery::Retry => return Ok(None),
             Delivery::Rejected if chunk.len() == 1 => rejected += 1,
             Delivery::Rejected => {
@@ -290,12 +285,7 @@ async fn deliver(
             }
         }
     }
-    Ok(Some((
-        Accepted {
-            accepted: accepted_ids,
-        },
-        rejected,
-    )))
+    Ok(Some(rejected))
 }
 
 #[tokio::main]
@@ -392,7 +382,7 @@ async fn main() -> Result<()> {
                         let mut helper = tokio::process::Command::new(&serial.helper)
                             .stdin(Stdio::piped())
                             .stdout(Stdio::null())
-                            .stderr(Stdio::null())
+                            .stderr(Stdio::inherit())
                             .kill_on_drop(true)
                             .spawn()?;
                         let input = serde_json::to_vec(&serde_json::json!({
@@ -462,13 +452,19 @@ async fn main() -> Result<()> {
                                 version: VERSION,
                                 batches: chunk.to_vec(),
                             };
-                            if request.validate(now_ms()?).is_ok()
-                                && spool.enqueue(&request).is_err()
-                            {
-                                eprintln!(
-                                    "Node spool could not persist {} metric samples",
+                            if request.validate(now_ms()?).is_err() {
+                                continue;
+                            }
+                            match spool.enqueue_recent(&request) {
+                                Ok(Some(evicted)) => eprintln!(
+                                    "Node metric spool evicted {} samples with timestamps {} through {} ms",
+                                    evicted.records, evicted.from_ms, evicted.to_ms
+                                ),
+                                Err(error) => eprintln!(
+                                    "Node could not enqueue {} metric samples: {error:?}",
                                     chunk.len()
-                                );
+                                ),
+                                Ok(None) => {}
                             }
                         }
                     }
@@ -484,7 +480,7 @@ async fn main() -> Result<()> {
         let mut backoff = 1_u64;
         loop {
             let lease = lease_rx.borrow_and_update().clone();
-            let pending = spool.lock().await.oldest()?;
+            let pending = spool.lock().await.oldest_group()?;
             let Some((lease, pending)) = lease.zip(pending) else {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
@@ -498,15 +494,13 @@ async fn main() -> Result<()> {
                 Err(error) => Err(error),
             };
             match outcome {
-                Ok(Some((ack, 0))) => {
-                    spool.lock().await.confirm(pending, &ack)?;
-                    backoff = 1;
-                }
-                Ok(Some((_, rejected))) => {
-                    spool.lock().await.discard(pending)?;
-                    eprintln!(
-                        "Node dropped {rejected} permanently rejected or revoked metric batches"
-                    );
+                Ok(Some(rejected)) => {
+                    spool.lock().await.discard_group(pending)?;
+                    if rejected != 0 {
+                        eprintln!(
+                            "Node dropped {rejected} permanently rejected or revoked metric batches"
+                        );
+                    }
                     backoff = 1;
                 }
                 Ok(None) | Err(_) => {

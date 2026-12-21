@@ -230,6 +230,20 @@ def deliver(db, settings, service=False):
             break
 
 
+def trim_serial_overflow(db):
+    count, = db.execute("SELECT count(*) FROM pending").fetchone()
+    if count <= MAX_PENDING:
+        return
+    # SQLite row IDs break timestamp ties in the same order the log was read.
+    old = db.execute(
+        "SELECT rowid,observed_at FROM pending ORDER BY observed_at,rowid LIMIT ?",
+        (count - MAX_PENDING,),
+    ).fetchall()
+    db.executemany("DELETE FROM pending WHERE rowid=?", [(rowid,) for rowid, _ in old])
+    print(f"Node serial spool evicted {len(old)} records with timestamps {old[0][1]} through {old[-1][1]} ms",
+          file=sys.stderr)
+
+
 def run(settings):
     import libvirt
 
@@ -257,8 +271,7 @@ def run(settings):
                 if resource not in allowed:
                     db.execute("DELETE FROM cursor WHERE resource=?", (resource,))
             db.execute("DELETE FROM pending WHERE observed_at<?", (now - MAX_AGE_MS,))
-        count, = db.execute("SELECT count(*) FROM pending").fetchone()
-        if allowed and count < MAX_PENDING:
+        if allowed:
             connection = libvirt.openReadOnly("qemu:///system")
             if connection is not None:
                 try:
@@ -271,13 +284,14 @@ def run(settings):
                         ]
                     for resource in resources[:16]:
                         generation = allowed[resource]
-                        if count >= MAX_PENDING or now_ms() >= lease["valid_until_ms"]:
+                        if now_ms() >= lease["valid_until_ms"]:
                             break
                         try:
                             path = serial_path(connection, resource)
                             if path:
                                 with open_console(root, path) as file, db:
-                                    count += spool(db, file, lease["source_id"], resource, generation, now, MAX_PENDING - count, resource in raw_allowed)
+                                    spool(db, file, lease["source_id"], resource, generation, now, MAX_LINES_PER_FILE, resource in raw_allowed)
+                                    trim_serial_overflow(db)
                         except (OSError, ValueError, libvirt.libvirtError, ElementTree.ParseError):
                             pass
                         with db:

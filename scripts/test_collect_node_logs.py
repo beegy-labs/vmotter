@@ -1,10 +1,13 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("node_logs", Path(__file__).with_name("collect-node-logs.py"))
 logs = importlib.util.module_from_spec(spec)
@@ -69,6 +72,22 @@ class SerialLogs(unittest.TestCase):
                 logs.spool(db, source, "node", "vm", 1, 1000, 100, raw=True)
                 self.assertEqual([row[0] for row in db.execute("SELECT text FROM pending ORDER BY rowid")],
                                  [expected for _, expected in cases])
+
+    def test_full_serial_queue_evicts_oldest_records_in_arrival_order(self):
+        with contextlib.closing(sqlite3.connect(":memory:")) as db, patch.object(logs, "MAX_PENDING", 2):
+            db.executescript(logs.SCHEMA)
+            db.executemany("INSERT INTO pending VALUES(?,?,?,?,?,?)", [
+                ("first", "vm", 1, 500, "kernel_panic", "screened text"),
+                ("second", "vm", 1, 500, "other", None),
+                ("third", "vm", 1, 600, "other", None),
+            ])
+            warning = io.StringIO()
+            with contextlib.redirect_stderr(warning), db:
+                logs.trim_serial_overflow(db)
+            self.assertEqual(db.execute("SELECT id FROM pending ORDER BY rowid").fetchall(),
+                             [("second",), ("third",)])
+            self.assertIn("evicted 1 records with timestamps 500 through 500 ms", warning.getvalue())
+            self.assertNotIn("screened text", warning.getvalue())
 
     def test_edge_records_require_active_endpoint_and_a_closed_minute(self):
         import uuid
