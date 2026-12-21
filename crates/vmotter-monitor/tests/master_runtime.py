@@ -107,7 +107,7 @@ def main():
         def identity(cert):
             return {
                 "certificate_sha256": list(hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path(cert).read_text())).digest()),
-                "valid_until_ms": int(time.time() * 1000) + 120_000,
+                "valid_until_ms": int(time.time() * 1000) + 3_600_000,
             }
 
         def settings(name, content):

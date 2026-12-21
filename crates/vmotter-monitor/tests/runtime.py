@@ -37,6 +37,7 @@ def request(url, data=None, headers=None, context=None):
 
 
 def eventually(check, expected):
+    result = None
     for _ in range(100):
         try:
             result = check()
@@ -47,7 +48,7 @@ def eventually(check, expected):
         except OSError:
             pass
         time.sleep(0.1)
-    raise AssertionError(f"expected status {expected}")
+    raise AssertionError(f"expected status {expected}, last response {result!r}")
 
 
 def certificate(directory, name, purpose, serial):
@@ -77,6 +78,50 @@ def jwt(key, claims, directory):
     signature = invoke("openssl", "pkeyutl", "-sign", "-inkey", str(key),
                        "-rawin", "-in", str(signing_input))
     return (body + b"." + encode(signature)).decode()
+
+
+def storage_outage(clickhouse, local, management, context, spool, queue_record, sql, database):
+    container = os.environ.get("VMOTTER_TEST_OUTAGE_CONTAINER")
+    if not container:
+        return
+    seconds = int(os.environ.get("VMOTTER_TEST_OUTAGE_SECONDS", "300"))
+    podman = ["podman", "--connection", os.environ["VMOTTER_TEST_PODMAN_CONNECTION"]]
+    metadata, = json.loads(invoke(*podman, "inspect", container))
+    port = str(urlsplit(clickhouse).port)
+    assert container.startswith("mon-outage-") and seconds >= 1
+    assert metadata["Config"]["Labels"]["io.vmotter.test.disposable"] == "true"
+    assert metadata["HostConfig"]["PortBindings"]["8123/tcp"] == [{"HostIp": "127.0.0.1", "HostPort": port}]
+    invoke(*podman, "stop", "--time", "10", container)
+    began = time.monotonic()
+    queue = []
+    try:
+        assert request(local + "/readyz/read")[0] == 503
+        assert request(management + "/readyz/write", context=context)[0] == 503
+        eventually(queue_record, 200)
+        time.sleep(max(0, seconds - (time.monotonic() - began)))
+        for path in spool.glob("*.batch"):
+            payload = json.loads(path.read_text())
+            queue.extend(record["event_id"] for batch in payload["batches"] for record in batch["records"])
+        assert queue
+    finally:
+        invoke(*podman, "start", container)
+    downtime = time.monotonic() - began
+    eventually(lambda: request(local + "/readyz/read"), 200)
+
+    def recovered():
+        event_ids = ", ".join(f"'{uuid.UUID(event)}'" for event in queue)
+        count = int(sql(f"SELECT uniqExact(event_id) FROM observation_metrics_v1 WHERE event_id IN ({event_ids})", database))
+        return (200 if count == len(set(queue)) else 503, count)
+
+    # The sender's retry delay is capped at 30 seconds, so allow one full retry delay.
+    end = time.monotonic() + 45
+    while True:
+        status, count = recovered()
+        if status == 200:
+            break
+        assert time.monotonic() < end, f"stored {count} of {len(queue)} queued events"
+        time.sleep(0.25)
+    print(json.dumps({"outage_seconds": round(downtime,2), "replayed_distinct_events": count}), flush=True)
 
 
 def main():
@@ -117,6 +162,20 @@ def main():
             force_stale = threading.Event()
             storage_revoked = threading.Event()
             management, query = port(), port()
+            duration = int(os.environ.get("VMOTTER_TEST_LOAD_SECONDS", "0"))
+            from load import fleet, measure
+            simulated = fleet() if duration > 0 else []
+            synthetic = {
+                resource_id: [{
+                    "job_id": job_id, "resource_id": resource_id, "project_id": project,
+                    "source_id": f"synthetic-{index}", "generation": 1, "from_ms": current - 60_000,
+                    "store_metrics": True,
+                }]
+                for index, resources in enumerate(simulated) for job_id, resource_id in resources
+            }
+            synthetic_access = {entry[0]["job_id"]: {"metrics": True, "history": True}
+                                for entry in synthetic.values()}
+            synthetic_hosts = {f"synthetic-{index}": str(uuid.uuid4()) for index in range(len(simulated))}
 
             class Master(BaseHTTPRequestHandler):
                 def do_GET(self):
@@ -145,6 +204,12 @@ def main():
                                                "valid_until_ms": now + 30_000, "installation": [],
                                                "projects": {project: ["metrics:read", "history:read"]}}},
                     }
+                    policy["placements"].update(synthetic)
+                    policy["metrics_access"].update(synthetic_access)
+                    policy["senders"].update({source: {
+                        "role": "node", "host_id": host, "certificate_sha256": fingerprint,
+                        "valid_until_ms": now + 30_000, "host_collector": False,
+                    } for source, host in synthetic_hosts.items()})
                     self.respond(policy)
 
                 def respond(self, payload):
@@ -234,6 +299,39 @@ def main():
                             "p50_ms": round(latencies[math.ceil(len(latencies) * 0.5) - 1], 2),
                             "p95_ms": round(latencies[math.ceil(len(latencies) * 0.95) - 1], 2),
                         }))
+                if os.environ.get("VMOTTER_TEST_HISTORY_PERF") == "1":
+                    finish = int(time.time() * 1000) - 5000
+                    begin = finish - 86_400_000
+                    sql(f"INSERT INTO observation_metrics_v1 "
+                        "(installation_id,project_id,resource_id,generation,kind,source_id,event_id,sampled_at_ms,received_at_ms,cpu_time_ns,vcpus) "
+                        f"SELECT toUUID('{installation}'),toUUID('{project}'),toUUID('{resource}'),1,'instance_metrics','node',"
+                        f"generateUUIDv4(),{begin}+number*5000,{finish},number*2500000000,2 FROM numbers(17280)", database)
+                    history_url = f"{local}/monitor/v1/instances/{job}/history?from_ms={begin}&to_ms={finish}"
+
+                    def history_query(_):
+                        before = time.perf_counter()
+                        status, output = request(history_url, headers=authorization)
+                        if status == 200:
+                            assert len(json.loads(output)["points"]) <= 3000
+                        return status, (time.perf_counter() - before) * 1_000
+
+                    with ThreadPoolExecutor(max_workers=12) as pool:
+                        results = list(pool.map(history_query, range(50)))
+                    timings = sorted(duration for status, duration in results if status == 200)
+                    p95 = round(timings[math.ceil(len(timings)*0.95)-1],2) if timings else None
+                    counts = dict(Counter(status for status, _ in results))
+                    print(json.dumps({"history_samples": 17280, "status_counts": counts, "p95_ms": p95}), flush=True)
+                    assert len(timings) == len(results) and p95 <= 2000, counts
+                if duration > 0:
+                    def sign():
+                        now = int(time.time())
+                        return jwt(jwt_key, {**claims, "iat": now, "exp": now + 120}, directory)
+
+                    measure(request, sign, simulated, internal, local, node_tls, duration,
+                            hot_target=os.environ.get("VMOTTER_TEST_LOAD_HOT") == "1")
+                    now = int(time.time())
+                    claims.update({"iat": now, "exp": now + 120})
+                    authorization = {"Authorization": "Bearer " + jwt(jwt_key, claims, directory)}
                 claims["project_id"] = str(uuid.uuid4())
                 assert request(path, headers={"Authorization": "Bearer " + jwt(jwt_key, claims, directory)})[0] == 403
                 sql(f"REVOKE INSERT ON {database}.observation_metrics_v1 FROM {writer}")
@@ -274,6 +372,7 @@ def main():
                             return (200 if count > 0 else 503, count)
 
                         assert eventually(stored, 200) == 1
+                        storage_outage(clickhouse, local, internal, node_tls, spool, queue_record, sql, database)
                         sql(f"REVOKE INSERT ON {database}.observation_metrics_v1 FROM {writer}")
                         revoked_event = eventually(queue_record, 200)
                         storage_revoked.set()

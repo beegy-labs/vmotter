@@ -34,7 +34,8 @@ FROM
 GROUP BY generation, sampled_at_ms
 HAVING uniqExact(source_event_id) = 1 AND uniqExact(sample) = 1
 ORDER BY sampled_at_ms, event_id
-SETTINGS max_execution_time = 2,
+SETTINGS max_threads = 1,
+         max_execution_time = 2,
          max_rows_to_read = 1000000,
          max_result_rows = 86402,
          output_format_json_quote_64bit_integers = 1

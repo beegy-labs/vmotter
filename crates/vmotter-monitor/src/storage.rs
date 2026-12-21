@@ -15,6 +15,8 @@ use vmotter_observation::{
 const INSERT: &str = "INSERT INTO observation_metrics_v1 FORMAT JSONEachRow\n";
 const RANGE: &str = include_str!("../sql/metrics_range_v1.sql");
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const METRICS_FLUSH_INTERVAL_MS: u64 = 400;
+const WRITE_CONNECTIONS: usize = 12;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,7 +90,7 @@ impl Connection {
             return Ok(permit);
         }
         let _waiting = self.waiting.try_acquire().map_err(|_| StorageError::Busy)?;
-        tokio::time::timeout(Duration::from_millis(100), self.permits.acquire())
+        tokio::time::timeout(Duration::from_millis(250), self.permits.acquire())
             .await
             .map_err(|_| StorageError::Busy)?
             .map_err(|_| StorageError::Unavailable)
@@ -220,7 +222,7 @@ impl MetricsStore {
         Ok(Self {
             legacy_reader: None,
             reader: Connection::new(reader, 8)?,
-            writer: Connection::new(writer, 4)?,
+            writer: Connection::new(writer, WRITE_CONNECTIONS)?,
         })
     }
 
@@ -360,14 +362,20 @@ impl MetricsStore {
             .writer
             .post(
                 &[
-                    ("async_insert", "0".into()),
+                    ("async_insert", "1".into()),
+                    ("wait_for_async_insert", "1".into()),
+                    ("async_insert_use_adaptive_busy_timeout", "0".into()),
+                    (
+                        "async_insert_busy_timeout_ms",
+                        METRICS_FLUSH_INTERVAL_MS.to_string(),
+                    ),
                     ("wait_end_of_query", "1".into()),
                 ],
                 body,
             )
             .await?;
-        // A successful synchronous INSERT has an empty response. Hold the
-        // permit until ClickHouse finishes and reject exception bodies.
+        // ClickHouse can coalesce small Node batches, but each request waits for
+        // its flush before we acknowledge any events. Reject exception bodies.
         if response
             .chunk()
             .await
