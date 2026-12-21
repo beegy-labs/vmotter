@@ -14,6 +14,7 @@ use vmotter_observation::{
     Accepted, Batch, Counters, Ingest, Kind, MAX_BODY_BYTES, MAX_RECORDS, Sample, VERSION,
     policy::{Lease, POLICY_REVISION_HEADER},
     queue::{DEFAULT_LIMIT_BYTES, Spool},
+    tls::management_origin,
 };
 
 const MAX_LEASE_MS: u64 = 300_000;
@@ -55,7 +56,7 @@ impl LeaseChecks for Lease {
             && self
                 .monitor_origins
                 .iter()
-                .all(|origin| endpoint(origin, "/ingest/v1/batches").is_ok())
+                .all(|origin| management_origin(origin).is_ok())
     }
 
     fn permits(&self, batch: &Batch) -> bool {
@@ -111,22 +112,6 @@ fn now_ms() -> Result<u64> {
         .duration_since(UNIX_EPOCH)?
         .as_millis()
         .try_into()?)
-}
-
-fn endpoint(origin: &str, path: &str) -> Result<Url> {
-    let mut url = Url::parse(origin).context("invalid observation service origin")?;
-    ensure!(
-        url.scheme() == "https"
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "observation service requires an HTTPS origin"
-    );
-    url.set_path(path);
-    Ok(url)
 }
 
 async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
@@ -226,7 +211,8 @@ enum Delivery {
 async fn send(client: &Client, lease: &Lease, request: &Ingest) -> Result<Delivery> {
     let body = serde_json::to_vec(request)?;
     for origin in &lease.monitor_origins {
-        let endpoint = endpoint(origin, "/ingest/v1/batches")?;
+        let mut endpoint = management_origin(origin)?;
+        endpoint.set_path("/ingest/v1/batches");
         let request_builder = client
             .post(endpoint)
             .header("Content-Type", "application/json")
@@ -314,7 +300,8 @@ async fn main() -> Result<()> {
         settings.ca_certificate.clone(),
         settings.identity.clone(),
     )?);
-    let config = endpoint(&settings.master_origin, "/api/internal/monitor/v1/config")?;
+    let mut config = management_origin(&settings.master_origin)?;
+    config.set_path("/api/internal/monitor/v1/config");
     let spool = Spool::open(&settings.state_directory, DEFAULT_LIMIT_BYTES)?;
     let (lease_tx, mut lease_rx) = tokio::sync::watch::channel(None::<Lease>);
     let spool = std::sync::Arc::new(tokio::sync::Mutex::new(spool));

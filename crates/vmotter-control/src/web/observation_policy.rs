@@ -53,6 +53,8 @@ pub(super) struct Settings {
     previous_keys: HashMap<String, [u8; 32]>,
     monitor_origins: Vec<String>,
     #[serde(default)]
+    monitor_locations: BTreeMap<String, MonitorLocation>,
+    #[serde(default)]
     monitors: Vec<ClientIdentity>,
     enrollment: Option<Issuer>,
     #[serde(default)]
@@ -61,6 +63,13 @@ pub(super) struct Settings {
     raw_log_read: bool,
     #[serde(default)]
     nodes: BTreeMap<String, Node>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct MonitorLocation {
+    region_id: Uuid,
+    zone_id: Uuid,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +94,7 @@ pub(super) struct Master {
     key: Ed25519KeyPair,
     keys: HashMap<String, [u8; 32]>,
     monitor_origins: Vec<String>,
+    monitor_locations: BTreeMap<String, MonitorLocation>,
     monitors: HashMap<[u8; 32], u64>,
     nodes: BTreeMap<String, Node>,
     viewer_fingerprint: Option<[u8; 32]>,
@@ -143,16 +153,22 @@ impl Settings {
         ensure!(
             !self.monitor_origins.is_empty()
                 && self.monitor_origins.len() <= 16
-                && self.monitor_origins.iter().all(|origin| origin
-                    .parse::<axum::http::Uri>()
-                    .is_ok_and(|uri| uri.scheme_str() == Some("https")
-                        && uri
-                            .authority()
-                            .is_some_and(|host| !host.as_str().contains('@'))
-                        && uri.path() == "/"
-                        && uri.query().is_none()
-                        && !origin.contains('#'))),
+                && self
+                    .monitor_origins
+                    .iter()
+                    .all(|origin| tls::management_origin(origin).is_ok()),
             "configure HTTPS Monitor origins"
+        );
+        ensure!(
+            self.monitor_locations.is_empty()
+                || (self.monitor_locations.len() == self.monitor_origins.len()
+                    && self.monitor_origins.iter().all(|origin| self
+                        .monitor_locations
+                        .get(origin)
+                        .is_some_and(
+                            |location| !location.region_id.is_nil() && !location.zone_id.is_nil()
+                        ))),
+            "configure a region and zone for each Monitor origin"
         );
         let key_bytes =
             fs::read(self.signing_key).context("read Master observation signing key")?;
@@ -170,6 +186,7 @@ impl Settings {
             key,
             keys,
             monitor_origins: self.monitor_origins,
+            monitor_locations: self.monitor_locations,
             monitors: self
                 .monitors
                 .into_iter()
@@ -418,7 +435,8 @@ impl Master {
                 from_minute_ms:(row.get::<_,i64>(3).max(0) as u64).div_ceil(60_000)*60_000,
             })
         }).collect();
-        let mut traffic_routes = HashMap::<Uuid, Vec<vmotter_observation::traffic::TrafficRoute>>::new();
+        let mut traffic_routes =
+            HashMap::<Uuid, Vec<vmotter_observation::traffic::TrafficRoute>>::new();
         for row in tx.query(
             "SELECT balancer_id,from_minute_ms,until_minute_ms
              FROM vmotter.observation_direct_traffic_routes
@@ -428,10 +446,15 @@ impl Master {
         )? {
             let balancer = row.get(0);
             if balancers.contains_key(&balancer) {
-                traffic_routes.entry(balancer).or_default().push(vmotter_observation::traffic::TrafficRoute {
-                    from_minute_ms: u64::try_from(row.get::<_, i64>(1))?,
-                    until_minute_ms: row.get::<_, Option<i64>>(2).map(u64::try_from).transpose()?,
-                });
+                traffic_routes.entry(balancer).or_default().push(
+                    vmotter_observation::traffic::TrafficRoute {
+                        from_minute_ms: u64::try_from(row.get::<_, i64>(1))?,
+                        until_minute_ms: row
+                            .get::<_, Option<i64>>(2)
+                            .map(u64::try_from)
+                            .transpose()?,
+                    },
+                );
             }
         }
         let mut policy = Policy {
@@ -788,6 +811,48 @@ async fn state(
     ))
 }
 
+fn ordered_origins(
+    origins: &[String],
+    locations: &BTreeMap<String, MonitorLocation>,
+    sender_location: MonitorLocation,
+) -> Vec<String> {
+    let (same_zone, other_zone): (Vec<_>, Vec<_>) = origins
+        .iter()
+        .filter(|origin| locations[*origin].region_id == sender_location.region_id)
+        .partition(|origin| locations[*origin].zone_id == sender_location.zone_id);
+    same_zone.into_iter().chain(other_zone).cloned().collect()
+}
+
+async fn sender_origins(master: &Master, host_id: Uuid) -> Result<Vec<String>, StatusCode> {
+    if master.monitor_locations.is_empty() {
+        return Ok(master.monitor_origins.clone());
+    }
+    let location = task::spawn_blocking(move || -> Result<Option<MonitorLocation>> {
+        let mut db = crate::storage::connect()?;
+        let mut tx = db.transaction()?;
+        tx.batch_execute("SET LOCAL statement_timeout='2500ms'")?;
+        let row = tx.query_opt(
+            "SELECT z.region_id,z.id FROM vmotter.fleet_hosts h
+             JOIN vmotter.fleet_sites s ON s.id=h.site_id
+             JOIN vmotter.network_zones z ON z.id=s.zone_id WHERE h.id=$1",
+            &[&host_id],
+        )?;
+        Ok(row.map(|row| MonitorLocation {
+            region_id: row.get(0),
+            zone_id: row.get(1),
+        }))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let origins = ordered_origins(&master.monitor_origins, &master.monitor_locations, location);
+    if origins.is_empty() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(origins)
+}
+
 async fn config(
     State(master): State<Arc<Master>>,
     peer: Option<Extension<VerifiedCertificate>>,
@@ -796,14 +861,50 @@ async fn config(
     let Extension(peer) = peer.ok_or(StatusCode::UNAUTHORIZED)?;
     let now = epoch_ms();
     let policy = master.current(now).await?;
-    let (source_id, sender) = policy
+    let sender = policy
         .snapshot
         .senders
         .iter()
-        .find(|(_, sender)| sender.certificate_sha256 == peer.0 && sender.valid_until_ms > now)
-        .ok_or(StatusCode::FORBIDDEN)?;
+        .find(|(_, sender)| sender.certificate_sha256 == peer.0 && sender.valid_until_ms > now);
+    let Some((source_id, sender)) = sender else {
+        if master.authority.is_none() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        // Issuance commits before the client installs the credential and before
+        // the background policy refresh. Either side can observe the change first.
+        // Keep the queued samples without granting a lease to an old credential.
+        let pending = task::spawn_blocking(move || -> Result<bool> {
+            let mut db = crate::storage::connect()?;
+            let mut tx = db.transaction()?;
+            tx.batch_execute("SET LOCAL statement_timeout='2500ms'")?;
+            Ok(tx
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM vmotter.observation_registration
+                 WHERE certificate_until_ms>$2 AND NOT revoked AND role<>'monitor'
+                 AND (certificate_sha256=$1
+                      OR (previous_sha256=$1 AND previous_until_ms>$2)))",
+                    &[&&peer.0[..], &(now as i64)],
+                )?
+                .get(0))
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return Err(if pending {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::FORBIDDEN
+        });
+    };
+    let monitor_origins = sender_origins(&master, sender.host_id).await?;
+    let origin_hash = digest::digest(&digest::SHA256, monitor_origins.join("\n").as_bytes());
+    let origin_tag: String = origin_hash
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let tag = format!(
-        "\"{}-{}-{}\"",
+        "\"{}-{}-{}-{origin_tag}\"",
         source_id, policy.snapshot.revision, policy.snapshot.issued_at_ms
     );
     if headers
@@ -906,7 +1007,7 @@ async fn config(
                 }
                 .to_owned(),
             }),
-            monitor_origins: master.monitor_origins.clone(),
+            monitor_origins,
             collection_interval_ms: DEFAULT_COLLECTION_MS,
             instances,
             host: sender.host_collector.then_some(Resource {
@@ -1069,6 +1170,32 @@ pub(super) async fn issue_token(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prefers_sender_zone_and_excludes_other_regions() {
+        let local = super::MonitorLocation {
+            region_id: uuid::Uuid::from_u128(1),
+            zone_id: uuid::Uuid::from_u128(2),
+        };
+        let regional = super::MonitorLocation {
+            zone_id: uuid::Uuid::from_u128(3),
+            ..local
+        };
+        let remote = super::MonitorLocation {
+            region_id: uuid::Uuid::from_u128(4),
+            zone_id: uuid::Uuid::from_u128(5),
+        };
+        let origins = ["remote", "regional", "local-first", "local-second"].map(String::from);
+        let locations = origins
+            .iter()
+            .cloned()
+            .zip([remote, regional, local, local])
+            .collect();
+        assert_eq!(
+            super::ordered_origins(&origins, &locations, local),
+            ["local-first", "local-second", "regional"]
+        );
+    }
+
     use super::*;
     use ring::rand::SystemRandom;
 
@@ -1100,6 +1227,7 @@ mod tests {
             keys: HashMap::from([("test".into(), key.public_key().as_ref().try_into()?)]),
             key,
             monitor_origins: vec!["https://monitor.example.test/".into()],
+            monitor_locations: BTreeMap::new(),
             monitors: HashMap::new(),
             authority: None,
             audit_read: false,

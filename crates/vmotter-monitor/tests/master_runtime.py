@@ -553,7 +553,14 @@ else:
                 return 202, body
             return status, body
 
+        eventually(edge_lease, 200)
+        previous_edge_context = edge_context
+        replacement = json.loads(invoke(os.sys.executable, "scripts/observation-identity.py", "renew",
+            "--origin", master_origin, "--ca", ca, "--identity", str(edge_pem)))
+        assert replacement["source_id"] == source
+        edge_context = client(edge_pem, edge_pem)
         edge_policy = json.loads(eventually(edge_lease, 200))
+        eventually(lambda: request(lease, context=previous_edge_context), 503)
         assert edge_policy["source_id"] == source and edge_policy["instances"] == []
         service_id = edge_policy["service"]["resource_id"]
         data = {"version": 1, "source_id": source, "resource_id": service_id, "generation": 1,

@@ -172,6 +172,19 @@ async fn ingest(
         Err(vmotter_observation::Invalid::Limit) => return Err(Failure::TooLarge),
         Err(_) => return Err(Failure::Invalid),
     }
+    // An observer can reload a renewed certificate before the next policy
+    // refresh. Treat identity mismatch as retryable, without accepting a batch.
+    if request.batches.iter().any(|batch| {
+        policy
+            .snapshot
+            .senders
+            .get(&batch.source_id)
+            .is_some_and(|sender| {
+                sender.valid_until_ms > now && sender.certificate_sha256 != peer.0
+            })
+    }) {
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
+    }
     let ack = runtime
         .store
         .insert(&request, &policy.snapshot, &peer.0, now)

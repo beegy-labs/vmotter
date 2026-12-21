@@ -101,3 +101,48 @@ pub fn certificate_fingerprint(der: &[u8]) -> [u8; 32] {
         .try_into()
         .expect("SHA-256 produces 32 bytes")
 }
+
+/// Parse a management HTTPS origin before attaching an API path.
+pub fn management_origin(origin: &str) -> anyhow::Result<url::Url> {
+    let uri: axum::http::Uri = origin.parse()?;
+    anyhow::ensure!(
+        uri.scheme_str() == Some("https")
+            && uri
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
+            && uri.path() == "/"
+            && uri.query().is_none()
+            && !origin.contains(['#', '\\']),
+        "observation service requires an HTTPS origin"
+    );
+    Ok(url::Url::parse(origin)?)
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::management_origin;
+
+    #[test]
+    fn accepts_only_https_origins_without_credentials_or_api_paths() {
+        for origin in [
+            "https://localhost:9443",
+            "https://[::1]:9443/",
+            "https://monitor.example/",
+        ] {
+            assert!(management_origin(origin).is_ok(), "{origin}");
+        }
+        for origin in [
+            "http://monitor.example",
+            "https://@monitor.example",
+            "https://user@monitor.example",
+            "https://monitor.example/a/..",
+            "https://monitor.example/?",
+            "https://monitor.example/#",
+            "https://monitor.example:65536",
+            "https://[broken]",
+            "/",
+        ] {
+            assert!(management_origin(origin).is_err(), "{origin}");
+        }
+    }
+}

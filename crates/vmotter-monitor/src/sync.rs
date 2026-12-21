@@ -6,6 +6,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 use vmotter_monitor::client::ManagementClient;
 pub use vmotter_observation::policy::Policy;
+use vmotter_observation::tls::management_origin;
 
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -36,17 +37,7 @@ pub fn now_ms() -> u64 {
 
 impl PolicySync {
     pub fn new(settings: MasterSettings) -> Result<Self> {
-        let mut endpoint = Url::parse(&settings.origin).context("invalid Master origin")?;
-        ensure!(
-            endpoint.scheme() == "https"
-                && endpoint.path() == "/"
-                && endpoint.host().is_some()
-                && endpoint.username().is_empty()
-                && endpoint.password().is_none()
-                && endpoint.fragment().is_none()
-                && endpoint.query().is_none(),
-            "use an HTTPS Master origin"
-        );
+        let mut endpoint = management_origin(&settings.origin).context("invalid Master origin")?;
         ensure!(
             !settings.installation_id.is_nil() && !settings.issuer.is_empty(),
             "missing Master identity"
