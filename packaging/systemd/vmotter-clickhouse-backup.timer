@@ -1,0 +1,9 @@
+[Unit]
+Description=Schedule hourly VMOtter ClickHouse backups
+
+[Timer]
+OnCalendar=hourly
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

@@ -955,5 +955,11 @@
   "Worker cleanup failed. Check the worker and retry.": "ワーカーのクリーンアップに失敗しました。状態を確認して再試行してください。",
   "Rows per page": "ページあたりの行数",
   "Pod details": "Pod の詳細",
-  "The selected pod is outside this page.": "選択した Pod は現在のページにありません。"
+  "The selected pod is outside this page.": "選択した Pod は現在のページにありません。",
+  "Backup and recovery": "バックアップと復旧",
+  "Backup status unavailable": "バックアップの状態を取得できません",
+  "Last backup completed": "最終バックアップ完了",
+  "Backup capture started": "バックアップ取得開始",
+  "Last restore test": "最終復元テスト",
+  "Verified recovery point": "検証済みの復旧時点"
 }

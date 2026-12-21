@@ -955,5 +955,11 @@
   "Worker cleanup failed. Check the worker and retry.": "工作节点清理失败。请检查其状态后重试。",
   "Rows per page": "每页行数",
   "Pod details": "Pod 详情",
-  "The selected pod is outside this page.": "所选 Pod 不在当前页。"
+  "The selected pod is outside this page.": "所选 Pod 不在当前页。",
+  "Backup and recovery": "备份与恢复",
+  "Backup status unavailable": "无法获取备份状态",
+  "Last backup completed": "最近备份完成时间",
+  "Backup capture started": "备份采集开始时间",
+  "Last restore test": "最近恢复演练",
+  "Verified recovery point": "已验证的恢复时间点"
 }

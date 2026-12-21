@@ -13,13 +13,13 @@ case "$role" in
     monitor)
         daemon=vmotter-monitor
         account=vmotter-monitor
-        dependencies='adduser, ca-certificates, libc6, libgcc-s1'
+        dependencies="vmotter-cli (= $version), adduser, ca-certificates, libc6, libgcc-s1"
         description='Independent VMOtter observation service'
         ;;
     node)
         daemon=vmotter-node-observer
         account=vmotter-node
-        dependencies='adduser, ca-certificates, libc6, libgcc-s1, libvirt-daemon-system, python3-libvirt'
+        dependencies="vmotter-cli (= $version), adduser, ca-certificates, libc6, libgcc-s1, qemu-utils, libvirt-daemon-system, libvirt-clients, virtinst, openssh-server, curl, python3-libvirt"
         description='VMOtter Node observation service'
         ;;
     *) printf 'Unsupported role %s\n' "$role" >&2; exit 2 ;;
@@ -27,15 +27,18 @@ esac
 dpkg --validate-version "$version"
 architecture=$(dpkg --print-architecture)
 case "$architecture" in
-    amd64) machine='Advanced Micro Devices X86-64' ;;
-    arm64) machine='AArch64' ;;
+    amd64) machine='Advanced Micro Devices X86-64'; emulator=qemu-system-x86 ;;
+    arm64) machine='AArch64'; emulator=qemu-system-arm ;;
     *) printf 'Unsupported architecture %s\n' "$architecture" >&2; exit 2 ;;
 esac
+if [ "$role" = node ]; then
+    dependencies="$dependencies, $emulator"
+fi
 LC_ALL=C readelf -h "$binary" | awk -v expected="$machine" '
     /^  Machine:/ { sub(/^  Machine:[[:space:]]*/, ""); matched = ($0 == expected) }
     END { exit !matched }
 '
-packaging=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+packaging=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 install -d "$output" "$root/DEBIAN" "$root/usr/bin" "$root/lib/systemd/system" \
@@ -43,6 +46,9 @@ install -d "$output" "$root/DEBIAN" "$root/usr/bin" "$root/lib/systemd/system" \
 install -m 0755 "$binary" "$root/usr/bin/$daemon"
 install -m 0644 "$packaging/$daemon.service" "$root/lib/systemd/system/"
 if [ "$role" = monitor ]; then
+    install -D -m 0755 "$packaging/../../scripts/monitor-backup.py" "$root/usr/lib/vmotter/monitor-backup"
+    install -m 0644 "$packaging/../systemd/vmotter-clickhouse-backup.service" \
+        "$packaging/../systemd/vmotter-clickhouse-backup.timer" "$root/lib/systemd/system/"
     install -d "$root/usr/share/vmotter-monitor/sql"
     install -m 0644 "$packaging/../../crates/vmotter-monitor/sql/metrics_v1.sql" \
         "$packaging/../../crates/vmotter-monitor/sql/journal_v1.sql" \

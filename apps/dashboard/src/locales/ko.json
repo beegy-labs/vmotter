@@ -955,5 +955,11 @@
   "Worker cleanup failed. Check the worker and retry.": "워커를 정리하지 못했습니다. 상태를 확인한 뒤 다시 시도하세요.",
   "Rows per page": "페이지당 행 수",
   "Pod details": "파드 상세",
-  "The selected pod is outside this page.": "선택한 파드가 현재 페이지에 없습니다."
+  "The selected pod is outside this page.": "선택한 파드가 현재 페이지에 없습니다.",
+  "Backup and recovery": "백업 및 복구",
+  "Backup status unavailable": "백업 상태를 확인할 수 없습니다",
+  "Last backup completed": "마지막 백업 완료",
+  "Backup capture started": "백업 데이터 수집 시작",
+  "Last restore test": "마지막 복원 시험",
+  "Verified recovery point": "검증된 복구 시점"
 }

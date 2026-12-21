@@ -1,0 +1,9 @@
+[Unit]
+Description=Schedule daily VMOtter PostgreSQL base backups
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 UTC
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

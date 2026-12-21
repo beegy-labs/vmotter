@@ -1,0 +1,16 @@
+[Unit]
+Description=Back up VMOtter PostgreSQL using the configured pgBackRest repository
+After=postgresql.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/pgbackrest/conf.d/vmotter.conf
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+ExecStart=/usr/lib/vmotter/postgres-backup postgres-backup
+StateDirectory=vmotter/postgres-backup
+StateDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes

@@ -11,6 +11,7 @@ User=vmotter-master
 Group=vmotter-master
 EnvironmentFile=/etc/vmotter/master/environment
 Environment=HOME=/var/lib/vmotter/master
+ExecCondition=/bin/sh -c '! /usr/bin/systemctl is-active --quiet vmotter.service'
 ExecStart=/usr/bin/vmotter serve --bind 127.0.0.1:8088 --config /etc/vmotter/master/config.json --dashboard /usr/share/vmotter/dashboard
 Restart=on-failure
 RestartSec=5s

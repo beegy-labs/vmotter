@@ -1,0 +1,10 @@
+[Unit]
+Description=Check expiry of VMOtter observation identity for %i
+
+[Timer]
+OnCalendar=hourly
+Persistent=yes
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

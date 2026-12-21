@@ -1,0 +1,19 @@
+[Unit]
+Description=Back up VMOtter ClickHouse telemetry to its configured backup disk
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/vmotter/backup/clickhouse.json
+
+[Service]
+Type=oneshot
+User=vmotter-monitor
+Group=vmotter-monitor
+ExecStart=/usr/lib/vmotter/monitor-backup backup --config /etc/vmotter/backup/clickhouse.json
+TimeoutStartSec=56min
+StateDirectory=vmotter/backup
+StateDirectoryMode=0750
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateTmp=yes

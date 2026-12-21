@@ -244,6 +244,10 @@ else:
         assert request(renewal_url, {"csr": next_csr}, json_headers, renewed_tls)[0] == 403
 
         caps = dashboard + "/api/monitor-capabilities?resource_id=" + job
+        backup_url = dashboard + "/api/monitor/backup-status"
+        backup_status, backup_report = request(backup_url, headers=headers)
+        assert backup_status == 200 and set(json.loads(backup_report)) == {"clickhouse", "postgres", "restore"}
+        assert request(backup_url)[0] == 401
         assert json.loads(request(caps, headers=headers)[1])["features"]["metrics"] == "legacy"
         legacy_url = dashboard + f"/api/instances/{job}/metrics"
         legacy = json.loads(eventually(lambda: request(legacy_url, headers=headers), 200))
@@ -457,6 +461,7 @@ else:
         console["Cookie"] = login_result[2]["Set-Cookie"].split(";")[0]
         profile = json.loads(request(dashboard + "/api/account", headers=console)[1])
         assert profile["project"] == "default" and profile["read_only"] and profile["projects"] == ["default", "other"]
+        assert request(backup_url, headers=console)[0] == 404
         assert update_json("/api/jobs", {}, "POST", console)[0] == 403
         assert update_json("/api/monitor-token", {"project_id": "other", "scopes": ["metrics:read"]}, "POST", console)[0] == 404
         project_token = json.loads(eventually(lambda: request(dashboard + "/api/monitor-token",

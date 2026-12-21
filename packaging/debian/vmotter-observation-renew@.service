@@ -1,0 +1,17 @@
+[Unit]
+Description=Renew VMOtter observation identity for %i
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/vmotter/observation-renew/%i.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/vmotter-observation-identity renew-if-due --config /etc/vmotter/observation-renew/%i.json
+TimeoutStartSec=60s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/vmotter -/var/lib/vmotter
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

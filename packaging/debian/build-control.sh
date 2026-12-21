@@ -22,7 +22,7 @@ LC_ALL=C readelf -h "$binary" | awk -v expected="$machine" '
 '
 test -f "$dashboard/index.html"
 test -d "$dashboard/assets"
-packaging=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+packaging=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 workspace=$(mktemp -d)
 trap 'rm -rf -- "$workspace"' EXIT
 install -d "$output"
@@ -35,15 +35,20 @@ for role in cli master edge; do
             install -D -m 0755 "$binary" "$root/usr/bin/vmotter"
             install -D -m 0755 "$packaging/../../scripts/observation-identity.py" "$root/usr/bin/vmotter-observation-identity"
             install -D -m 0755 "$packaging/../../scripts/collect-node-logs.py" "$root/usr/bin/vmotter-observation-service"
+            install -D -m 0755 "$packaging/../../scripts/monitor-backup.py" "$root/usr/lib/vmotter/postgres-backup"
             install -d "$root/lib/systemd/system" "$root/etc/vmotter/service-observers"
             install -m 0644 "$packaging/vmotter-observation-service@.service" \
-                "$packaging/vmotter-observation-service@.timer" "$root/lib/systemd/system/"
+                "$packaging/vmotter-observation-service@.timer" \
+                "$packaging/vmotter-observation-renew@.service" \
+                "$packaging/vmotter-observation-renew@.timer" "$root/lib/systemd/system/"
             dependencies='ca-certificates, libc6, libgcc-s1, openssl, python3'
             description='VMOtter command line tools'
             ;;
         master)
             install -d "$root/etc/vmotter/master" "$root/usr/share/vmotter/dashboard"
             install -D -m 0644 "$packaging/vmotter-master.service" "$root/lib/systemd/system/vmotter-master.service"
+            install -m 0644 "$packaging/../systemd/vmotter-postgres-backup.service" \
+                "$packaging/../systemd/vmotter-postgres-backup.timer" "$root/lib/systemd/system/"
             install -m 0644 "$dashboard/index.html" "$dashboard/apple-touch-icon.png" \
                 "$dashboard/favicon-32.png" "$dashboard/vmotter-mark.png" "$root/usr/share/vmotter/dashboard/"
             cp -R "$dashboard/assets" "$root/usr/share/vmotter/dashboard/"

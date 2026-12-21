@@ -12,7 +12,7 @@ case "$fingerprint" in
     ''|*[!0-9A-Fa-f]*) printf '%s\n' 'Use the signing key fingerprint' >&2; exit 2 ;;
 esac
 case "${#fingerprint}" in 40|64) ;; *) exit 2 ;; esac
-parent=$(CDPATH= cd -- "$(dirname -- "$destination")" && pwd)
+parent=$(CDPATH='' cd -- "$(dirname -- "$destination")" && pwd)
 destination="$parent/$(basename -- "$destination")"
 test ! -e "$destination"
 test ! -L "$destination"

@@ -1,0 +1,35 @@
+# Single-region Monitor operations
+
+Install `vmotter-master`, `vmotter-node`, `vmotter-edge` and `vmotter-monitor` on the machines providing those roles. Install multiple roles on one host if needed. APT installs the matching shared CLI package. A new Node still needs an authorized SSH account with system libvirt access, a KVM network, images and a worker entry on the Master. Point its worker binary at `/usr/bin/vmotter`. Retain the existing worker name during an upgrade. The packaged observer runs independently of the worker CLI.
+
+Configure each role before enabling its unit. For an existing Master using `vmotter.service`, prepare and validate the new settings, stop and disable the legacy unit during the cutover, and then enable `vmotter-master.service`. The packaged unit skips startup while the legacy service is active. Keep the legacy unit and configuration available for rollback.
+
+## Management LAN and certificates
+
+Keep public web traffic on the existing web ingress. Allow the registered Node and Edge addresses to reach Master policy and Monitor ingestion on TCP 9444 and 9443. Bind the LAN relay to the management address and the second relay to the controller's management NIC if the services listen on loopback. Restrict both relays to explicit upstream source addresses. Keep the query listener separate. Use internal DNS names present in the server certificate SANs and distribute the new trust chain before changing DNS or origins.
+
+Set `monitor_origins` to the published Monitor HTTPS origins. For regional routing, set `monitor_locations` to an object keyed by every origin with `region_id` and `zone_id` matching Master inventory. Each sender needs a registered host site. The lease lists its zone first, followed by other origins in its region. List order is preserved within each group. Omitting the object preserves global origin order.
+
+Enroll a role once with `vmotter-observation-identity enroll`. Keep the combined PEM and the renewal configuration in administrator-controlled directories. Establish read access for the collector at enrollment and preserve it on renewal. For each identity, create a root-owned file such as `/etc/vmotter/observation-renew/node.json` with these keys.
+
+```json
+{
+  "origin": "https://master.internal.example:9444",
+  "ca": "/etc/vmotter/node/master-ca.pem",
+  "client_ca": "/etc/vmotter/node/observer-ca.pem",
+  "identity": "/etc/vmotter/node/observer.pem"
+}
+```
+
+Enable `vmotter-observation-renew@node.timer` and check its paired service journal. Use a separate instance for each identity. Active Node and Monitor clients reload their credentials. Expired credentials require a new authorized enrollment. Test each role's renewal and revocation before increasing collection.
+
+## Backups and recovery
+
+Use an independently recoverable repository outside the control and database hosts. Test credentials and retention from a separate restore environment. Separate expiration and recovery privileges from the scheduled backup account. Document the backup destination's independent retention or deletion protection. Record WAL lag and ClickHouse backup start and finish times independently.
+
+- **PostgreSQL.** Install pgBackRest on the PostgreSQL host and configure stanza `vmotter` in `/etc/pgbackrest/conf.d/vmotter.conf`. Configure an independent repository, enable `archive_mode`, and use `archive_command = 'pgbackrest --stanza=vmotter archive-push %p'` with an archive timeout below the agreed recovery target. Run `stanza-create` and `check` as the PostgreSQL OS user before enabling `vmotter-postgres-backup.timer`. Follow the [pgBackRest guide](https://pgbackrest.org/user-guide.html) to restore into an empty cluster with `--type=time --target=<timestamp>`. Keep Master and all external ingress disconnected until account and certificate revocation state is reconciled against current records and old sessions are invalidated.
+- **ClickHouse.** Configure a [native backup disk](https://clickhouse.com/docs/operations/backup) backed by the independent repository and allow it for backup operations. Install the ClickHouse client in the Monitor package host. Configure `/etc/vmotter/backup/clickhouse.json` with `client_config` (path to the ClickHouse client settings protected for the service account), `database`, `disk` and `state_directory` (default unit uses `/var/lib/vmotter/backup`). Run `vmotter-clickhouse-backup.service` first, then enable its hourly timer. The first backup of each UTC day is full and later backups reference that full backup. Protect the daily base as long as any incremental depends on it. The telemetry bundle excludes the serial log table.
+- **ClickHouse restore.** From an isolated host with the restore credentials, run `/usr/lib/vmotter/monitor-backup restore --config <restore-config> --backup <backup-id> --target vmotter_restore_rehearsal`. The source database name in the configuration must match the backup. The command creates a fresh database. Compare event IDs, counts and traffic totals with the expected recovery point before enabling queries.
+- **Admin status.** Publish the bounded JSON reports atomically under `/etc/vmotter/backup-status`, readable by Master. Copy `clickhouse.json` from the ClickHouse backup state directory and `postgres.json` from `/var/lib/vmotter/postgres-backup`. Publish `restore.json` after a restore exercise with `status` (`ok` or `failed`), ISO timestamp `tested_at`, optional `recovery_point_at`, and optional `elapsed_seconds`. Base backup completion by itself cannot establish the latest PostgreSQL recovery point.
+
+Record the source timestamp, restore start and finish, and access checks. Verify failed backups and missing incremental bases trigger an alert. Run a shadow comparison on one authorized VM and one LB after restoration and LAN tests pass. Compare event IDs, missing samples, timing and traffic totals. Keep an earlier deployable configuration and replay state before broadening the rollout.

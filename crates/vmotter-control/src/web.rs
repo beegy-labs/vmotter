@@ -3,6 +3,7 @@ mod patch_notes;
 mod startup;
 mod observation_policy;
 mod observation_modes;
+mod observation_backup;
 mod observation_audit;
 mod observation_registration;
 mod accounts;
@@ -535,6 +536,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/monitor/{resource}", get(admin_fleet::resources))
                 .route("/kubernetes/overview", get(admin_fleet::legacy_overview));
             let management = Router::new()
+                .route("/monitor/backup-status", get(observation_backup::status))
                 .route("/users", get(accounts::list).post(accounts::create))
                 .route(concat!("/users", "/{id}"), axum::routing::patch(accounts::update))
                 .route("/projects/{project}/members/{id}", axum::routing::put(accounts::set_member).delete(accounts::remove_member))

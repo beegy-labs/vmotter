@@ -30,9 +30,12 @@ def openssl(*arguments):
 
 
 def replace(identity, content):
+    owner = identity.stat() if identity.exists() else None
     try:
         with tempfile.NamedTemporaryFile(dir=identity.parent, mode="wb", delete=False) as output:
             name = output.name
+            if owner is not None and os.geteuid() == 0:
+                os.fchown(output.fileno(), owner.st_uid, owner.st_gid)
             os.fchmod(output.fileno(), 0o600)
             output.write(content)
             output.flush()
@@ -110,20 +113,50 @@ def issue(options):
         os.close(lock)
 
 
+def renew_if_due(config):
+    settings = json.loads(config.read_text())
+    options = argparse.Namespace(
+        mode="renew",
+        origin=settings["origin"],
+        identity=Path(settings["identity"]),
+        ca=Path(settings["ca"]),
+        client_ca=Path(settings["client_ca"]) if settings.get("client_ca") else None,
+    )
+    if not options.identity.is_absolute() or options.identity.is_symlink():
+        raise ValueError("invalid identity file")
+    # The issued leaf lives for one day. Check hourly and rotate six hours before expiry.
+    result = subprocess.run(
+        ["openssl", "x509", "-in", options.identity, "-noout", "-checkend", "21600"],
+        capture_output=True, timeout=8,
+    )
+    if result.returncode != 0:
+        return issue(options)
+    return None
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("enroll", "renew"))
-    parser.add_argument("--origin", required=True)
-    parser.add_argument("--ca", required=True, type=Path, help="CA that authenticates the Master HTTPS server")
+    parser.add_argument("mode", choices=("enroll", "renew", "renew-if-due"))
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--origin")
+    parser.add_argument("--ca", type=Path, help="CA that authenticates the Master HTTPS server")
     parser.add_argument("--client-ca", type=Path, help="CA that signs observer client credentials, defaults to --ca")
-    parser.add_argument("--identity", required=True, type=Path)
+    parser.add_argument("--identity", type=Path)
     parser.add_argument("--registration-id", type=uuid.UUID)
     options = parser.parse_args()
-    if (options.mode == "enroll") != (options.registration_id is not None):
-        parser.error("enroll requires a registration ID")
+    if options.mode == "renew-if-due":
+        if options.config is None or any((options.origin, options.ca, options.client_ca,
+                                          options.identity, options.registration_id)):
+            parser.error("renew-if-due requires only --config")
+    elif options.config or not all((options.origin, options.ca, options.identity)):
+        parser.error("enroll and renew require --origin, --ca and --identity")
+    elif (options.mode == "enroll") != (options.registration_id is not None):
+        parser.error("only enroll requires --registration-id")
     try:
-        print(json.dumps(issue(options)))
+        grant = renew_if_due(options.config) if options.mode == "renew-if-due" else issue(options)
+        if grant is not None:
+            print(json.dumps(grant))
     except HTTPError as error:
         sys.exit(f"Observation identity request returned HTTP {error.code}")
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):

@@ -1,39 +1,17 @@
 <script>
   import CapacityMeter from '../../shared/ui/CapacityMeter.svelte';
-  import { observationOptions, observationRefreshMs } from "../../shared/observability/observation.js";
+  import { pollObservation } from '../../shared/observability/observation.js';
   import { onMount } from 'svelte';
   import { formatBytes } from '../../shared/format/format-metrics.js';
 
   let { api, t } = $props();
-  let report = $state(null);
-  let busy = $state(false);
-  let error = $state('');
-  let denied = $state(false);
-  let controller;
-
-  async function refresh() {
-    if (busy || denied) return;
-    controller = new AbortController();
-    const request = controller;
-    busy = true;
-    try {
-      report = await api('/api/monitor/log-storage', observationOptions(request.signal));
-      error = '';
-    } catch (failure) {
-      if (request.signal.aborted) return;
-      denied = failure.status === 403;
-      if (denied) report = null;
-      error = denied ? 'You do not have permission to view this resource.' : failure.message;
-    } finally {
-      busy = false;
-    }
-  }
-
-  onMount(() => {
-    void refresh();
-    const timer = setInterval(refresh, observationRefreshMs);
-    return () => { clearInterval(timer); controller?.abort(); };
-  });
+  const observation = $state({ report: null, busy: false, error: null, denied: false });
+  let { report, busy, error: failure, denied } = $derived(observation);
+  let error = $derived(denied ? 'You do not have permission to view this resource.' : failure?.message);
+  const { refresh, start } = pollObservation(
+    observation, options => api('/api/monitor/log-storage', options),
+  );
+  onMount(start);
 </script>
 
 {#snippet freshness(observation)}

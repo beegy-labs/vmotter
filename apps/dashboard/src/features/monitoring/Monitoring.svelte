@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import PageHeader from '../../shared/ui/PageHeader.svelte';
   import LogStorageStatus from './LogStorageStatus.svelte';
+  import BackupStatus from './BackupStatus.svelte';
   let { api, t } = $props();
   let overview = $state(null);
   let count = $state(0);
@@ -79,6 +80,7 @@
 </PageHeader>
 
 <LogStorageStatus {api} {t} />
+<BackupStatus {api} {t} />
 {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
 {#if overview}
   {#if overview.deployment_error}<p role="alert">{t(overview.deployment_error)}</p>{/if}
