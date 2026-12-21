@@ -89,7 +89,7 @@ impl PolicySync {
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(
-                chunk.len() <= 256 * 1024 - bytes.len(),
+                chunk.len() <= vmotter_observation::journal::MAX_PAGE_BYTES - bytes.len(),
                 "Master journal response exceeds limit"
             );
             bytes.extend_from_slice(&chunk);

@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const MAX_PAGE_BYTES: usize = 256 * 1024;
+pub const MAX_PAGE_ENTRIES: i64 = 250;
+
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {

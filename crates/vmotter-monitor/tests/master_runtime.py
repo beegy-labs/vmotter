@@ -635,6 +635,24 @@ else:
                 return status, body
 
             eventually(preserved_direct_history, 200)
+        cursor = int(pg("SELECT coalesce(max(id),0) FROM vmotter.observation_journal"))
+        ids = pg(f"""WITH inserted AS (
+            INSERT INTO vmotter.observation_journal(kind,resource_id,action,data)
+            SELECT 'audit','{resource}','fixture_journal_paging',jsonb_build_object('value',repeat('x',4096))
+            FROM generate_series(1,125)
+            RETURNING id
+        ) SELECT id FROM inserted ORDER BY id""").splitlines()
+        expected_ids = sorted(int(value) for value in ids)
+        copied_ids = []
+        journal_url = master_origin + "/api/internal/monitor/v1/journal"
+        while len(copied_ids) < len(expected_ids):
+            body = eventually(lambda: request(journal_url + f"?after={cursor}", context=monitor_tls), 200)
+            assert len(body) <= 256 * 1024
+            page = json.loads(body)
+            assert page and page[0]["id"] > cursor
+            copied_ids.extend(item["id"] for item in page if item["action"] == "fixture_journal_paging")
+            cursor = page[-1]["id"]
+        assert copied_ids == expected_ids
         assert request(dashboard + "/api/logout", {}, headers)[0] == 200
         eventually(lambda: request(metrics, headers=authorization), 401)
 

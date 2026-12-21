@@ -1,5 +1,5 @@
 use std::{sync::Arc, time::Duration};
-use vmotter_observation::journal::Entry;
+use vmotter_observation::journal::{Entry, MAX_PAGE_ENTRIES};
 
 use crate::api::Runtime;
 
@@ -26,7 +26,10 @@ async fn copy_page(runtime: &Runtime, checkpoint: &mut Option<i64>) -> anyhow::R
             .map_err(|_| anyhow::anyhow!("cursor unavailable"))?,
     };
     let page: Vec<Entry> = runtime.policy.journal(after).await?;
-    anyhow::ensure!(page.len() <= 250, "Master journal page exceeds limit");
+    anyhow::ensure!(
+        page.len() <= MAX_PAGE_ENTRIES as usize,
+        "Master journal page exceeds limit"
+    );
     let mut last = after;
     for entry in &page {
         anyhow::ensure!(

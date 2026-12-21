@@ -763,35 +763,56 @@ async fn journal(
     if query.after < 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let items = task::spawn_blocking(
-        move || -> Result<Vec<vmotter_observation::journal::Entry>> {
-            let rows = crate::storage::connect()?.query(
-                "SELECT id,kind,project_id,resource_id,action,occurred_at_ms,data::text
-             FROM vmotter.observation_journal WHERE id>$1 ORDER BY id LIMIT 250",
-                &[&query.after],
-            )?;
-            Ok(rows
-                .into_iter()
-                .map(|row| vmotter_observation::journal::Entry {
-                    id: row.get(0),
-                    kind: match row.get::<_, &str>(1) {
-                        "event" => vmotter_observation::journal::Kind::Event,
-                        "traffic" => vmotter_observation::journal::Kind::Traffic,
-                        _ => vmotter_observation::journal::Kind::Audit,
-                    },
-                    data: row.get(6),
-                    project_id: row.get(2),
-                    resource_id: row.get(3),
-                    action: row.get(4),
-                    occurred_at_ms: row.get(5),
-                })
-                .collect())
-        },
-    )
+    use vmotter_observation::journal::{Entry, Kind, MAX_PAGE_BYTES, MAX_PAGE_ENTRIES};
+
+    let body = task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let rows = crate::storage::connect()?.query(
+            "SELECT id,kind,project_id,resource_id,action,occurred_at_ms,data::text
+             FROM vmotter.observation_journal WHERE id>$1 ORDER BY id LIMIT $2",
+            &[&query.after, &MAX_PAGE_ENTRIES],
+        )?;
+        let mut body = vec![b'['];
+        for row in rows {
+            let entry = Entry {
+                id: row.get(0),
+                kind: match row.get::<_, &str>(1) {
+                    "event" => Kind::Event,
+                    "traffic" => Kind::Traffic,
+                    _ => Kind::Audit,
+                },
+                data: row.get(6),
+                project_id: row.get(2),
+                resource_id: row.get(3),
+                action: row.get(4),
+                occurred_at_ms: row.get(5),
+            };
+            let encoded = serde_json::to_vec(&entry)?;
+            let needs_comma = body.len() > 1;
+            if body.len() + usize::from(needs_comma) + encoded.len() + 1 > MAX_PAGE_BYTES {
+                ensure!(
+                    needs_comma,
+                    "single observation journal entry exceeds page limit"
+                );
+                break;
+            }
+            if needs_comma {
+                body.push(b',');
+            }
+            body.extend(encoded);
+        }
+        body.push(b']');
+        Ok(body)
+    })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(items)))
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        body,
+    ))
 }
 
 async fn state(
