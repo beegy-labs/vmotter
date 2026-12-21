@@ -10,6 +10,8 @@
   import { createBalancerModel } from './features/networking/balancer-model.svelte.js';
   import { createLaunchModel } from './features/compute/launch-model.svelte.js';
   import LaunchInstance from './features/compute/LaunchInstance.svelte';
+  import InstallationObservation from './features/monitoring/InstallationObservation.svelte';
+  import ObservationPolicies from './features/monitoring/ObservationPolicies.svelte';
   import ManagedUsers from './features/identity/ManagedUsers.svelte';
   import Account from './features/identity/Account.svelte';
   import CpuAllocation from './features/fleet/CpuAllocation.svelte';
@@ -746,6 +748,10 @@
         <LogStorageStatus {api} {t} />
       {:else if page === 'monitoring' && management}
         <Monitoring {api} {t} />
+        {#if ui?.monitor_enabled}
+          <ObservationPolicies {api} {jobs} {t} />
+          <InstallationObservation {api} {t} />
+        {/if}
       {:else if page === 'templates'}
         <InstanceTemplates {api} {t} {images} limits={ui?.vm_size_limits} />
       {:else if observing && page === 'fleet'}

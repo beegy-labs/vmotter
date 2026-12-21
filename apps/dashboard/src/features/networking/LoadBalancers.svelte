@@ -54,7 +54,7 @@
             </tr>
         </tbody>
       </table></div>
-    {#if pool.id}<LoadBalancerHistory windows={ui?.history_windows_hours} id={pool.id} {api} {t} />{/if}
+    {#if pool.id}<LoadBalancerHistory monitorCapabilities={ui?.monitor_capabilities} windows={ui?.history_windows_hours} id={pool.id} {api} {t} />{/if}
   </section>
 {:else}
 <PageHeader>

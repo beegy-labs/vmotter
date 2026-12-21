@@ -45,6 +45,11 @@ async fn copy_page(runtime: &Runtime, checkpoint: &mut Option<i64>) -> anyhow::R
             .insert_journal(installation, &page)
             .await
             .map_err(|_| anyhow::anyhow!("journal write unavailable"))?;
+        runtime
+            .store
+            .save_journal_cursor(installation, last)
+            .await
+            .map_err(|_| anyhow::anyhow!("journal cursor write unavailable"))?;
     }
     *checkpoint = Some(last);
     Ok(())

@@ -1,3 +1,4 @@
+use crate::identity::auth;
 use super::{ApiError, App, observation_policy::Master};
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -122,6 +123,7 @@ pub(super) struct Registration {
 
 pub(super) async fn register(
     State(app): State<App>,
+    principal: Option<axum::Extension<auth::Principal>>,
     Json(input): Json<Registration>,
 ) -> Result<impl IntoResponse, ApiError> {
     let master = app
@@ -129,7 +131,7 @@ pub(super) async fn register(
         .as_ref()
         .filter(|master| master.authority.is_some())
         .ok_or((StatusCode::NOT_FOUND, "Observation enrollment is disabled."))?;
-    if !matches!(input.role.as_str(), "node" | "monitor")
+    if !matches!(input.role.as_str(), "node" | "monitor" | "master" | "edge")
         || (input.host_collector && input.role != "node")
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid observation role."));
@@ -158,6 +160,12 @@ pub(super) async fn register(
             "INSERT INTO vmotter.observation_registration(id,host_id,role,token_hash,expires_at_ms,host_collector)
              VALUES($1,$2,$3,$4,$5,$6)",
             &[&id, &input.host_id, &input.role, &token_hash.as_ref(), &expiry, &input.host_collector])?;
+        let actor = auth::audit_actor(&mut tx, principal.map(|axum::Extension(actor)| actor.0))?;
+        let detail = serde_json::json!({"actor_id": actor, "host_id": input.host_id, "role": input.role});
+        tx.query_one(
+            "SELECT vmotter.append_observation_journal('audit',NULL,$1,'observation_registration_created',NULL,$2)",
+            &[&id, &detail],
+        )?;
         tx.commit()?;
         Ok(created)
     }).await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
@@ -175,6 +183,7 @@ pub(super) async fn register(
 
 pub(super) async fn revoke(
     State(app): State<App>,
+    principal: Option<axum::Extension<auth::Principal>>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     if app
@@ -186,15 +195,29 @@ pub(super) async fn revoke(
         return Err((StatusCode::NOT_FOUND, "Observation enrollment is disabled."));
     }
     let updated = task::spawn_blocking(move || -> Result<_> {
-        Ok(crate::storage::connect()?.execute(
-            "UPDATE vmotter.observation_registration SET revoked=true WHERE id=$1",
+        let mut db = crate::storage::connect()?;
+        let mut tx = db.transaction()?;
+        let Some(row) = tx.query_opt(
+            "SELECT host_id,role,revoked FROM vmotter.observation_registration WHERE id=$1 FOR UPDATE",
             &[&id],
-        )?)
+        )? else { return Ok(false); };
+        if !row.get::<_, bool>(2) {
+            tx.execute("UPDATE vmotter.observation_registration SET revoked=true WHERE id=$1", &[&id])?;
+            let actor = auth::audit_actor(&mut tx, principal.map(|axum::Extension(actor)| actor.0))?;
+            let detail = serde_json::json!({"actor_id": actor, "host_id": row.get::<_, Uuid>(0),
+                "role": row.get::<_, &str>(1), "before": {"revoked": false}, "after": {"revoked": true}});
+            tx.query_one(
+                "SELECT vmotter.append_observation_journal('audit',NULL,$1,'observation_registration_revoked',NULL,$2)",
+                &[&id, &detail],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     })
     .await
     .map_err(|_| unavailable())?
     .map_err(|_| unavailable())?;
-    if updated == 0 {
+    if !updated {
         return Err((
             StatusCode::NOT_FOUND,
             "Observation registration unavailable.",
@@ -330,8 +353,12 @@ fn persist_certificate(
         (pem, expiry)
     };
     tx.commit()?;
+    let source = match role {
+        "master" | "edge" => format!("{role}.{host}"),
+        _ => host.to_string(),
+    };
     Ok(Some(serde_json::json!({
-        "registration_id": id, "source_id": host, "role": role, "certificate": certificate,
+        "registration_id": id, "source_id": source, "role": role, "certificate": certificate,
         "trust_chain": authority.chain, "valid_until_ms": valid_until_ms,
     })))
 }

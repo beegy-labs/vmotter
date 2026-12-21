@@ -53,6 +53,13 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/060_observation_registration.sql"))?;
     transaction.batch_execute(include_str!("../migrations/061_observation_journal.sql"))?;
     transaction.batch_execute(include_str!("../migrations/062_monitor_accounts.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/063_observation_logs.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/064_observation_balancer_modes.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/065_observation_transition_history.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/066_observation_service_roles.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/067_observation_direct_traffic.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/068_observation_audit_fields.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/069_observation_traffic_routes.sql"))?;
     transaction.commit()?;
     Ok(())
 }

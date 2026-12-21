@@ -3,6 +3,7 @@ mod patch_notes;
 mod startup;
 mod observation_policy;
 mod observation_modes;
+mod observation_audit;
 mod observation_registration;
 mod accounts;
 use startup::{Startup, load_startup};
@@ -326,8 +327,9 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
         "Gateway DNS publication requires the Cloudflare credential key"
     );
     let auth = Arc::new(Auth::from_env(config.shared_observations)?);
+    let observation_private_suffix = private_balancer_suffix(&config).map(str::to_owned);
     let observation_master = config.observation_master.take()
-        .map(|settings| settings.prepare(auth.viewer_fingerprint())).transpose()?;
+        .map(|settings| settings.prepare(auth.viewer_fingerprint(), observation_private_suffix)).transpose()?;
     let app = App {
         log_storage: Arc::default(),
         fleet: Arc::default(),
@@ -519,6 +521,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/monitor/installation", get(installation::overview))
                 .route("/monitor/installation/flows", get(installation::flows))
                 .route("/monitor/summary", get(admin_fleet::summary))
+                .route("/monitor/services", get(observation_policy::services))
                 .route("/monitor/clusters", get(admin_fleet::clusters))
                 .route("/monitor/log-storage", get(log_storage::status))
                 .route("/monitor/networks", get(network_evidence::list))
@@ -542,6 +545,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/internal-network", get(internal_network::list).post(internal_network::register))
                 .route("/settings/observation/registrations", post(observation_registration::register))
                 .route("/settings/observation/registrations/{id}", axum::routing::delete(observation_registration::revoke))
+                .route("/settings/observation/load-balancers/{id}", axum::routing::put(observation_modes::update_balancer))
                 .route("/settings/observation/instances/{id}", axum::routing::put(observation_modes::update))
                 .route("/settings/project-accounts/{project}", axum::routing::put(project_accounts::save).delete(project_accounts::remove))
                 .route("/settings/project-quota/{project}", get(managed_network::project_quota).put(managed_network::update_project_quota))
@@ -595,6 +599,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 let settings = serde_json::json!({
                     "surface": surface,
                     "monitor_capabilities": true,
+                    "monitor_enabled": app.observation_master.is_some(),
                     "managed_accounts": true,
                     "password_min_characters": auth::PASSWORD_MIN_CHARACTERS,
                     "password_max_bytes": auth::PASSWORD_MAX_BYTES,

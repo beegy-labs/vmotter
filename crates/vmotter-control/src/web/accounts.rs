@@ -1,7 +1,7 @@
 use super::{ApiError, internal};
 use crate::identity::{accounts, auth};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -31,9 +31,10 @@ pub(super) async fn list() -> Result<Json<Vec<accounts::User>>, ApiError> {
 }
 
 pub(super) async fn create(
+    principal: Option<Extension<auth::Principal>>,
     Json(input): Json<accounts::Create>,
 ) -> Result<impl IntoResponse, ApiError> {
-    task::spawn_blocking(move || accounts::create(input))
+    task::spawn_blocking(move || accounts::create(input, principal.map(|Extension(actor)| actor.0)))
         .await
         .map_err(internal)?
         .map(|user| (StatusCode::CREATED, Json(user)))
@@ -41,14 +42,17 @@ pub(super) async fn create(
 }
 
 pub(super) async fn update(
+    principal: Option<Extension<auth::Principal>>,
     Path(id): Path<Uuid>,
     Json(input): Json<accounts::Update>,
 ) -> Result<Json<accounts::User>, ApiError> {
-    task::spawn_blocking(move || accounts::update(id, input))
-        .await
-        .map_err(internal)?
-        .map(Json)
-        .map_err(failure)
+    task::spawn_blocking(move || {
+        accounts::update(id, input, principal.map(|Extension(actor)| actor.0))
+    })
+    .await
+    .map_err(internal)?
+    .map(Json)
+    .map_err(failure)
 }
 
 #[derive(Deserialize)]
@@ -63,11 +67,18 @@ pub(super) struct Version {
 }
 
 pub(super) async fn set_member(
+    principal: Option<Extension<auth::Principal>>,
     Path((project, id)): Path<(String, Uuid)>,
     Json(input): Json<Membership>,
 ) -> Result<Json<accounts::User>, ApiError> {
     task::spawn_blocking(move || {
-        accounts::membership(id, &project, Some(input.role), input.version)
+        accounts::membership(
+            id,
+            &project,
+            Some(input.role),
+            input.version,
+            principal.map(|Extension(actor)| actor.0),
+        )
     })
     .await
     .map_err(internal)?
@@ -76,14 +87,23 @@ pub(super) async fn set_member(
 }
 
 pub(super) async fn remove_member(
+    principal: Option<Extension<auth::Principal>>,
     Path((project, id)): Path<(String, Uuid)>,
     Query(input): Query<Version>,
 ) -> Result<Json<accounts::User>, ApiError> {
-    task::spawn_blocking(move || accounts::membership(id, &project, None, input.version))
-        .await
-        .map_err(internal)?
-        .map(Json)
-        .map_err(failure)
+    task::spawn_blocking(move || {
+        accounts::membership(
+            id,
+            &project,
+            None,
+            input.version,
+            principal.map(|Extension(actor)| actor.0),
+        )
+    })
+    .await
+    .map_err(internal)?
+    .map(Json)
+    .map_err(failure)
 }
 
 pub(super) async fn current(

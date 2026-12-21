@@ -14,6 +14,7 @@ uuid.workspace = true
 vmotter-control = { path = "../vmotter-control" }
 vmotter-worker = { path = "../vmotter-worker" }
 vmotter-edge = { path = "../vmotter-edge" }
+vmotter-observation = { path = "../vmotter-observation", optional = true }
 serde = { workspace = true, optional = true }
 tempfile = { version = "3", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
@@ -25,4 +26,4 @@ futures-util = { version = "0.3", features = ["sink"], optional = true }
 
 [features]
 default = ["ssh-client"]
-ssh-client = ["dep:serde", "dep:tempfile", "dep:rpassword", "dep:rustls", "dep:ureq", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
+ssh-client = ["dep:vmotter-observation", "dep:serde", "dep:tempfile", "dep:rpassword", "dep:rustls", "dep:ureq", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]

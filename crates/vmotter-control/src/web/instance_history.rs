@@ -192,7 +192,7 @@ pub(super) async fn collect(app: App) {
     let mut pending: VecDeque<Sample> = VecDeque::new();
     loop {
         interval.tick().await;
-        match task::spawn_blocking(jobs::list_instances).await {
+        match task::spawn_blocking(jobs::list_legacy_history_instances).await {
             Ok(Ok(instances)) => {
                 let mut probed = task::JoinSet::new();
                 for job in instances
@@ -274,15 +274,12 @@ pub(super) async fn history(
     let unavailable = (StatusCode::NOT_FOUND, "Instance history is not enabled.");
     let config = app.config.instance_history.as_ref().ok_or(unavailable)?;
     let hours = query.hours()?;
-    let job = task::spawn_blocking(move || jobs::get_in_project(id, &project))
+    let job = task::spawn_blocking(move || jobs::get_legacy_observation(id, &project, true))
         .await
         .map_err(internal)?
         .map_err(internal)?
         .filter(|job| job.status == "succeeded" && job.deletion_state.is_none())
         .ok_or(unavailable)?;
-    if !super::observation_modes::legacy_allowed(&app, id, true).await? {
-        return Err(unavailable);
-    }
     let vm = instance_uuid(&job)
         .filter(|vm| config.instances.contains(vm))
         .ok_or(unavailable)?;

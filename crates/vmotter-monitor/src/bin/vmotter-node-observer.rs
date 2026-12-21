@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use reqwest::{Certificate, Client, Identity, StatusCode, Url};
+use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use std::{
     env, fs,
@@ -9,6 +9,7 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
+use vmotter_monitor::client::ManagementClient;
 use vmotter_observation::{
     Accepted, Batch, Counters, Ingest, Kind, MAX_BODY_BYTES, MAX_RECORDS, Sample, VERSION,
     policy::{Lease, POLICY_REVISION_HEADER},
@@ -25,6 +26,14 @@ struct Settings {
     identity: PathBuf,
     collector: PathBuf,
     state_directory: PathBuf,
+    serial_logs: Option<SerialSettings>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SerialSettings {
+    helper: PathBuf,
+    log_root: PathBuf,
 }
 
 trait LeaseChecks {
@@ -132,15 +141,32 @@ async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<V
     Ok(bytes)
 }
 
-async fn refresh(client: &Client, config: &Url) -> Result<Lease> {
-    let response = client
-        .get(config.clone())
-        .send()
-        .await?
-        .error_for_status()?;
+enum Refresh {
+    Updated(Box<Lease>, Option<reqwest::header::HeaderValue>),
+    Unchanged,
+    Revoked,
+}
+
+async fn refresh(
+    client: &Client,
+    config: &Url,
+    tag: Option<&reqwest::header::HeaderValue>,
+) -> Result<Refresh> {
+    let mut request = client.get(config.clone());
+    if let Some(tag) = tag {
+        request = request.header(reqwest::header::IF_NONE_MATCH, tag);
+    }
+    let response = request.send().await?;
+    match response.status() {
+        StatusCode::NOT_MODIFIED => return Ok(Refresh::Unchanged),
+        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => return Ok(Refresh::Revoked),
+        _ => {}
+    }
+    let response = response.error_for_status()?;
+    let tag = response.headers().get(reqwest::header::ETAG).cloned();
     let lease: Lease = serde_json::from_slice(&bounded_body(response, MAX_BODY_BYTES).await?)?;
     ensure!(lease.valid(now_ms()?), "invalid observation lease");
-    Ok(lease)
+    Ok(Refresh::Updated(Box::new(lease), tag))
 }
 
 async fn collect(program: &Path, lease: &Lease) -> Result<Collection> {
@@ -288,15 +314,16 @@ async fn main() -> Result<()> {
         settings.collector.is_absolute(),
         "collector path must be absolute"
     );
-    let client = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .tls_certs_only(Certificate::from_pem_bundle(&fs::read(
-            settings.ca_certificate,
-        )?)?)
-        .identity(Identity::from_pem(&fs::read(settings.identity)?)?)
-        .timeout(Duration::from_secs(4))
-        .build()?;
+    if let Some(serial) = &settings.serial_logs {
+        ensure!(
+            serial.helper.is_absolute() && serial.log_root.is_absolute(),
+            "serial helper and log root require absolute paths"
+        );
+    }
+    let client = std::sync::Arc::new(ManagementClient::new(
+        settings.ca_certificate.clone(),
+        settings.identity.clone(),
+    )?);
     let config = endpoint(&settings.master_origin, "/api/internal/monitor/v1/config")?;
     let spool = Spool::open(&settings.state_directory, DEFAULT_LIMIT_BYTES)?;
     let (lease_tx, mut lease_rx) = tokio::sync::watch::channel(None::<Lease>);
@@ -305,29 +332,94 @@ async fn main() -> Result<()> {
     let collector_client = client.clone();
     let policy_spool = spool.clone();
     let policy = tokio::spawn(async move {
+        let jitter = ring::rand::generate::<[u8; 2]>(&ring::rand::SystemRandom::new())
+            .map(|value| u64::from(u16::from_le_bytes(value.expose())) % 5000)
+            .unwrap_or(0);
+        tokio::time::sleep(Duration::from_millis(jitter)).await;
+        let mut tag = None;
         loop {
-            if let Ok(lease) = refresh(&collector_client, &config).await {
-                let changed = lease_tx.borrow().as_ref().is_none_or(|previous| {
-                    previous.source_id != lease.source_id
-                        || previous.instances != lease.instances
-                        || previous.host != lease.host
-                        || previous.replay != lease.replay
-                });
-                if changed {
-                    let mut spool = policy_spool.lock().await;
-                    let removed = spool.retain(|batch| lease.permits_replay(batch))?;
-                    if removed != 0 {
-                        eprintln!("Node dropped {removed} revoked metric batches");
+            if let Ok(client) = collector_client.current() {
+                match refresh(&client, &config, tag.as_ref()).await {
+                    Ok(Refresh::Updated(lease, latest_tag)) => {
+                        let lease = *lease;
+                        let changed = lease_tx.borrow().as_ref().is_none_or(|previous| {
+                            previous.source_id != lease.source_id
+                                || previous.instances != lease.instances
+                                || previous.host != lease.host
+                                || previous.replay != lease.replay
+                        });
+                        if changed {
+                            let mut spool = policy_spool.lock().await;
+                            let removed = spool.retain(|batch| lease.permits_replay(batch))?;
+                            if removed != 0 {
+                                eprintln!("Node dropped {removed} revoked metric batches");
+                            }
+                            lease_tx.send_replace(Some(lease));
+                        } else {
+                            lease_tx.send_replace(Some(lease));
+                        }
+                        tag = latest_tag;
                     }
-                    lease_tx.send_replace(Some(lease));
-                } else {
-                    lease_tx.send_replace(Some(lease));
+                    Ok(Refresh::Revoked) => {
+                        let mut spool = policy_spool.lock().await;
+                        let removed = spool.retain(|_| false)?;
+                        if removed != 0 {
+                            eprintln!("Node dropped {removed} revoked metric batches");
+                        }
+                        lease_tx.send_replace(None);
+                        tag = None;
+                    }
+                    Ok(Refresh::Unchanged) | Err(_) => {}
                 }
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
+    });
+    let _serial = settings.serial_logs.map(|serial| {
+        let serial_rx = lease_rx.clone();
+        let ca_certificate = settings.ca_certificate.clone();
+        let identity = settings.identity.clone();
+        let state_directory = settings.state_directory.clone();
+        tokio::spawn(async move {
+            loop {
+                let lease = serial_rx.borrow().clone();
+                if let Some(lease) =
+                    lease.filter(|lease| now_ms().is_ok_and(|now| lease.valid(now)))
+                {
+                    let outcome = tokio::time::timeout(Duration::from_secs(4), async {
+                        let mut helper = tokio::process::Command::new(&serial.helper)
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .kill_on_drop(true)
+                            .spawn()?;
+                        let input = serde_json::to_vec(&serde_json::json!({
+                            "lease": lease, "ca_certificate": ca_certificate,
+                            "identity": identity, "state_directory": state_directory,
+                            "log_root": serial.log_root,
+                        }))?;
+                        let mut stdin = helper
+                            .stdin
+                            .take()
+                            .context("serial helper stdin unavailable")?;
+                        stdin.write_all(&input).await?;
+                        drop(stdin);
+                        ensure!(
+                            helper.wait().await?.success(),
+                            "serial diagnostic helper failed"
+                        );
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .await;
+                    if !matches!(outcome, Ok(Ok(()))) {
+                        eprintln!("Node serial diagnostics delayed");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        })
     });
     let mut collector_rx = lease_rx.clone();
     let collector = tokio::spawn(async move {
@@ -401,7 +493,11 @@ async fn main() -> Result<()> {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
-            match deliver(&client, &lease, pending.request()).await {
+            let outcome = match client.current() {
+                Ok(client) => deliver(&client, &lease, pending.request()).await,
+                Err(error) => Err(error),
+            };
+            match outcome {
                 Ok(Some((ack, 0))) => {
                     spool.lock().await.confirm(pending, &ack)?;
                     backoff = 1;

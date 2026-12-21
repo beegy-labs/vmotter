@@ -2,15 +2,17 @@
 
 from contextlib import ExitStack
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import ssl
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 import uuid
 
@@ -24,7 +26,7 @@ def main():
     parsed = urlsplit(clickhouse)
     assert parsed.scheme == "http" and parsed.hostname == "127.0.0.1", "use disposable loopback ClickHouse"
     database = "master_test_" + uuid.uuid4().hex
-    reader, writer = database + "_r", database + "_w"
+    reader, writer, legacy_reader = database + "_r", database + "_w", database + "_legacy"
 
     def pg(statement):
         return invoke("psql", "-XAt", "-v", "ON_ERROR_STOP=1", postgres, "-c", statement).decode().strip()
@@ -50,16 +52,31 @@ def main():
                         process.kill()
                         process.wait()
             stack.callback(stop)
+            return process, stop
 
         ch(f"CREATE DATABASE {database}")
         stack.callback(ch, f"DROP DATABASE IF EXISTS {database} SYNC")
         ch(Path(__file__).resolve().parents[1].joinpath("sql/metrics_v1.sql").read_text(), True)
-        ch(Path(__file__).resolve().parents[1].joinpath("sql/journal_v1.sql").read_text(), True)
+        journal_schema = Path(__file__).resolve().parents[1].joinpath("sql/journal_v1.sql").read_text()
+        for statement in journal_schema.split(";"):
+            if statement.strip():
+                ch(statement, True)
+        ch(Path(__file__).resolve().parents[1].joinpath("sql/logs_v1.sql").read_text(), True)
         for user, privilege in [(reader, "SELECT"), (writer, "INSERT")]:
             ch(f"CREATE USER {user} IDENTIFIED WITH no_password")
             stack.callback(ch, f"DROP USER IF EXISTS {user}")
             ch(f"GRANT {privilege} ON {database}.observation_metrics_v1 TO {user}")
             ch(f"GRANT {privilege} ON {database}.observation_journal_v1 TO {user}")
+            ch(f"GRANT {privilege} ON {database}.observation_journal_checkpoint_v1 TO {user}")
+            ch(f"GRANT {privilege} ON {database}.observation_traffic_fragments_v1 TO {user}")
+            ch(f"GRANT {privilege} ON {database}.observation_serial_logs_v1 TO {user}")
+
+        legacy_schema = Path(__file__).resolve().parents[3].joinpath("examples/clickhouse/instance_samples.sql").read_text()
+        legacy_table = legacy_schema.split("CREATE TABLE IF NOT EXISTS vmotter.instance_samples", 1)[1].split(";", 1)[0]
+        ch("CREATE TABLE IF NOT EXISTS instance_samples" + legacy_table, True)
+        ch(f"CREATE USER {legacy_reader} IDENTIFIED WITH no_password")
+        stack.callback(ch, f"DROP USER IF EXISTS {legacy_reader}")
+        ch(f"GRANT SELECT ON {database}.instance_samples TO {legacy_reader}")
 
         ca = str(directory / "ca.crt")
         invoke("openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
@@ -67,6 +84,14 @@ def main():
         master_key, master_cert = certificate(directory, "master", "serverAuth", 1)
         monitor_key, monitor_cert = certificate(directory, "monitor", "serverAuth,clientAuth", 2)
         node_key, node_cert = certificate(directory, "node", "clientAuth", 3)
+        replicas = []
+        if os.environ.get("VMOTTER_TEST_SCALE") == "1":
+            for index in range(2):
+                replica_key, replica_cert = certificate(directory, f"replica-{index}", "serverAuth,clientAuth", 4 + index)
+                replica_identity = directory / f"replica-{index}-identity"
+                replica_identity.write_bytes(Path(replica_cert).read_bytes() + Path(replica_key).read_bytes())
+                replicas.append((replica_key, replica_cert, replica_identity))
+
         monitor_identity = directory / "monitor-identity"
         monitor_identity.write_bytes(Path(monitor_cert).read_bytes() + Path(monitor_key).read_bytes())
         signing = directory / "signing.der"
@@ -100,22 +125,43 @@ def main():
 
         master_settings = settings("master.json", {
             "dashboard_hosts": {"console": "console.example.test", "admin": "admin.example.test"},
+            "instance_history": {"endpoint": clickhouse, "instances": [resource]},
             "workers": {"node": {"ssh_target": "127.0.0.1", "binary": "/nonexistent/worker",
                                  "storage": "/nonexistent", "images": {"test": "/nonexistent/image"}}},
             "observation_master": {
                 "listen": f"127.0.0.1:{master}", "tls": tls(master_cert, master_key), "issuer": "fixture",
                 "key_id": "fixture", "signing_key": str(signing), "monitor_origins": [ingest_origin],
-                "monitors": [identity(monitor_cert)], "audit_read": True,
+                "monitors": [identity(monitor_cert)] + [identity(cert) for _, cert, _ in replicas], "audit_read": True, "raw_log_read": True,
                 "enrollment": {"ca_certificate": ca, "ca_private_key": str(directory / "ca.key"), "trust_chain": ca},
                 "nodes": {"node": {"host_id": host, "identity": identity(node_cert)}},
             },
         })
-        static = directory / "static"
-        static.mkdir()
-        (static / "index.html").touch()
-        start(os.environ.get("VMOTTER_TEST_MASTER", "target/debug/vmotter"), "serve",
-              "--config", master_settings, "--bind", f"127.0.0.1:{http}", "--dashboard", str(static),
-              env={**os.environ, "VMOTTER_ADMIN_TOKEN": admin})
+        if browser := os.environ.get("VMOTTER_TEST_BROWSER_DRIVER"):
+            static = Path(os.environ["VMOTTER_TEST_DASHBOARD"])
+            assert static.joinpath("index.html").is_file()
+        else:
+            static = directory / "static"
+            static.mkdir()
+            (static / "index.html").touch()
+        requests_file = directory / "legacy-metrics-calls"
+        fake_ssh = directory / "ssh"
+        fake_ssh.write_text(f"""#!{os.sys.executable}
+import json, sys, time
+if 'instance-metrics' in ' '.join(sys.argv):
+    with open({str(requests_file)!r}, "a") as calls:
+        print("read", file=calls)
+    print(json.dumps({{"sampled_at_ms": int(time.time() * 1000), "cpu_time_ns": 41, "vcpus": 2}}))
+else:
+    sys.exit(1)
+""")
+        fake_ssh.chmod(0o700)
+        def run_master():
+            return start(os.environ.get("VMOTTER_TEST_MASTER", "target/debug/vmotter"), "serve",
+                         "--config", master_settings, "--bind", f"127.0.0.1:{http}", "--dashboard", str(static),
+                         env={**os.environ, "VMOTTER_ADMIN_TOKEN": admin,
+                              "PATH": str(directory) + os.pathsep + os.environ["PATH"]})
+
+        _, stop_master = run_master()
         eventually(lambda: request(dashboard + "/ui/config"), 200)
         pg(f"DELETE FROM vmotter.fleet_host_events; UPDATE vmotter.fleet_hosts SET id='{host}' WHERE worker_name='node'")
         pg("INSERT INTO vmotter.projects(id,owner) VALUES ('other','fixture')")
@@ -136,7 +182,7 @@ def main():
             "runtime": {"management_tls": tls(monitor_cert, monitor_key),
                         "master": {"origin": master_origin, "identity": str(monitor_identity),
                                    "ca_certificate": ca, "issuer": "fixture", "installation_id": installation},
-                        "reader": connection(reader), "writer": connection(writer), "journal": True},
+                        "reader": connection(reader), "writer": connection(writer), "legacy_reader": connection(legacy_reader), "journal": True, "logs": True},
         }))
         node_tls = client(node_cert, node_key)
         monitor_tls = client(monitor_cert, monitor_key)
@@ -153,9 +199,9 @@ def main():
             cookie = result.headers["Set-Cookie"].split(";")[0]
         headers = {"Content-Type": "application/json", "Origin": dashboard, "Cookie": cookie}
 
-        def set_mode(job_id, mode):
+        def set_mode(job_id, mode, serial=None, raw=None, store=None):
             method = Request(dashboard + "/api/settings/observation/instances/" + job_id,
-                             data=json.dumps({"metrics": mode, "history": mode}).encode(), headers=headers, method="PUT")
+                             data=json.dumps({"metrics": mode, "history": mode, "serial_logs": serial, "raw_serial_logs": raw, "store_metrics": store}).encode(), headers=headers, method="PUT")
             with urlopen(method, timeout=5) as result:
                 assert result.status == 204
 
@@ -199,6 +245,23 @@ def main():
 
         caps = dashboard + "/api/monitor-capabilities?resource_id=" + job
         assert json.loads(request(caps, headers=headers)[1])["features"]["metrics"] == "legacy"
+        legacy_url = dashboard + f"/api/instances/{job}/metrics"
+        legacy = json.loads(eventually(lambda: request(legacy_url, headers=headers), 200))
+        assert legacy["cpu_time_ns"] == 41
+        set_mode(job, "shadow")
+        assert json.loads(request(caps, headers=headers)[1])["features"]["metrics"] == "shadow"
+        assert request(legacy_url, headers=headers)[0] == 200
+        shadow_token = json.loads(eventually(lambda: request(dashboard + "/api/monitor-token",
+            {"project_id": "default", "scopes": ["metrics:read"]}, headers), 200))
+        shadow_metrics = query_origin + f"/monitor/v1/instances/{job}/metrics"
+        shadow_auth = {"Authorization": "Bearer " + shadow_token["access_token"]}
+        eventually(lambda: request(shadow_metrics, headers=shadow_auth), 404)
+        legacy_start = int(pg(f"SELECT from_ms FROM vmotter.observation_history_routes WHERE job_id='{job}' AND legacy"))
+        for stamp, cpu in [(legacy_start + 100, 1000), (legacy_start + 1100, 500001000)]:
+            ch(f"INSERT INTO instance_samples (project_id,vm_id,sampled_at_ms,cpu_time_ns,vcpus) "
+               f"VALUES ('default','{resource}',{stamp},{cpu},2),"
+               f"('other','{resource}',{stamp},{cpu * 2000},2)", True)
+        time.sleep(max(0, (legacy_start + 1200 - int(time.time()*1000))/1000))
         set_mode(job, "monitor")
         set_mode(foreign_job, "monitor")
         assert json.loads(request(caps, headers=headers)[1])["features"]["metrics"] == "monitor"
@@ -223,7 +286,88 @@ def main():
         assert request(ingest_origin + "/ingest/v1/batches", batch, {"Content-Type": "application/json"}, node_tls)[0] == 200
         assert json.loads(request(metrics, headers=authorization)[1])["cpu_time_ns"] == "9007199254740993"
         assert request(query_origin + f"/monitor/v1/instances/{foreign_job}/metrics", headers=authorization)[0] == 404
-        assert request(query_origin + f"/monitor/v1/instances/{job}/history?hours=24", headers=authorization)[0] == 200
+        assert len(requests_file.read_text().splitlines()) > 0
+        reads_before = requests_file.read_text()
+        assert request(metrics, headers=authorization)[0] == 200
+        assert requests_file.read_text() == reads_before
+        set_mode(job, "legacy", store=True)
+        eventually(lambda: request(metrics, headers=authorization), 404)
+        assert request(legacy_url, headers=headers)[0] == 200
+        set_mode(job, "monitor")
+        assert json.loads(eventually(lambda: request(metrics, headers=authorization), 200))["cpu_time_ns"] == "9007199254740993"
+        if replicas:
+            stops = []
+            replica_addresses = []
+            for index, (replica_key, replica_cert, replica_identity) in enumerate(replicas):
+                management_port, query_port = port(), port()
+                _, stop = start(os.environ.get("VMOTTER_TEST_MONITOR", "target/debug/vmotter-monitor"),
+                    settings(f"replica-{index}.json", {
+                        "management_listen": f"127.0.0.1:{management_port}", "query_listen": f"127.0.0.1:{query_port}",
+                        "runtime": {"management_tls": tls(replica_cert, replica_key),
+                                    "master": {"origin": master_origin, "identity": str(replica_identity),
+                                               "ca_certificate": ca, "issuer": "fixture", "installation_id": installation},
+                                    "reader": connection(reader), "writer": connection(writer)},
+                    }))
+                stops.append(stop)
+                replica_query = f"http://127.0.0.1:{query_port}/monitor/v1/instances/{job}/metrics"
+                assert json.loads(eventually(lambda: request(replica_query, headers=authorization), 200))["cpu_time_ns"] == "9007199254740993"
+                replica_addresses.append(f"https://127.0.0.1:{management_port}")
+            assert request(replica_addresses[-1] + "/ingest/v1/batches", batch, {"Content-Type": "application/json"}, node_tls)[0] == 200
+            for stop in stops:
+                stop()
+            assert json.loads(request(metrics, headers=authorization)[1])["cpu_time_ns"] == "9007199254740993"
+            print("verified Monitor 1 -> 3 -> 1 on shared ClickHouse", flush=True)
+        if browser:
+            newer = {**batch, "batches": [{**batch["batches"][0], "batch_id": str(uuid.uuid4()), "records": [
+                {"event_id": str(uuid.uuid4()), "sampled_at_ms": int(time.time()*1000),
+                 "cpu_time_ns": "9007204254740993", "vcpus": 2},
+            ]}]}
+            assert request(ingest_origin + "/ingest/v1/batches", newer, {"Content-Type":"application/json"}, node_tls)[0] == 200
+            class BrowserProxy(BaseHTTPRequestHandler):
+                def forward(self):
+                    monitor = self.path.startswith("/monitor/v1/")
+                    upstream = (query_origin if monitor else dashboard) + self.path
+                    headers = {key: value for key, value in self.headers.items()
+                               if key.lower() not in ({"connection", "cookie"} if monitor else {"connection"})}
+                    data = self.rfile.read(int(self.headers.get("Content-Length", "0"))) if self.command != "GET" else None
+                    message = Request(upstream, data=data, headers=headers, method=self.command)
+                    try:
+                        response = urlopen(message, timeout=10)
+                    except HTTPError as error:
+                        response = error
+                    with response:
+                        body = response.read()
+                        self.send_response(response.code)
+                        for key in ("Cache-Control", "Content-Type", "Set-Cookie"):
+                            if key in response.headers:
+                                self.send_header(key, response.headers[key])
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                do_GET = do_POST = do_PUT = forward
+
+                def log_message(self, *_):
+                    pass
+
+            proxy = ThreadingHTTPServer(("127.0.0.1", 0), BrowserProxy)
+            proxy_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            proxy_context.load_cert_chain(master_cert, master_key)
+            proxy.socket = proxy_context.wrap_socket(proxy.socket, server_side=True)
+            thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+            thread.start()
+            try:
+                subprocess.run(["node", browser], input=json.dumps({
+                    "dashboard": f"https://127.0.0.1:{proxy.server_port}", "cookie": cookie, "job": job,
+                }).encode(), check=True)
+            finally:
+                proxy.shutdown()
+                proxy.server_close()
+            set_mode(job, "monitor")
+        history_url = query_origin + f"/monitor/v1/instances/{job}/history?hours=24"
+        history = json.loads(eventually(lambda: request(history_url, headers=authorization), 200))
+        assert any(point["cpu_percent"] is not None and 24 <= point["cpu_percent"] <= 26
+                   for point in history["points"]), "legacy history was missing or crossed project ownership"
         audit = json.loads(eventually(lambda: request(dashboard + "/api/monitor-token",
             {"scope_type": "installation", "scopes": ["audit:read"]}, headers), 200))
         audit_headers = {"Authorization": "Bearer " + audit["access_token"]}
@@ -236,10 +380,26 @@ def main():
                 return 202, body
             return status, body
 
-        audit_items = json.loads(eventually(lambda: journal_rows(audit_url, audit_headers), 200))["items"]
-        assert sum(entry["action"] == "instance_observation_policy_changed" for entry in audit_items) == 2
+        expected_audit = int(pg("SELECT count(*) FROM vmotter.observation_journal WHERE action='instance_observation_policy_changed'"))
+
+        def complete_audit():
+            status, body = request(audit_url, headers=audit_headers)
+            if status == 200 and sum(entry["action"] == "instance_observation_policy_changed"
+                                     for entry in json.loads(body)["items"]) != expected_audit:
+                return 202, body
+            return status, body
+
+        assert expected_audit > 0
+        audited = json.loads(eventually(complete_audit, 200))["items"]
+        assert any(entry["data"] and json.loads(entry["data"]).get("actor_id")
+                   and json.loads(entry["data"]).get("after", {}).get("metrics") == "monitor"
+                   for entry in audited if entry["action"] == "instance_observation_policy_changed")
         balancer = str(uuid.uuid4())
         pg(f"INSERT INTO vmotter.load_balancer_identities(id,hostname,project_id) VALUES ('{balancer}','traffic.test','default')")
+        mode_request = Request(dashboard + "/api/settings/observation/load-balancers/" + balancer,
+                               data=b'{"traffic":"monitor"}', headers=headers, method="PUT")
+        with urlopen(mode_request, timeout=5) as result:
+            assert result.status == 204
         minute = int(time.time()) // 60 * 60 - 60
         counters = json.dumps({"requests": 11, "errors_5xx": 2, "received_bytes": 900, "sent_bytes": 721})
         pg(f"INSERT INTO vmotter.load_balancer_samples_pending(project_id,load_balancer_id,hostname,window_start,counters) "
@@ -273,6 +433,12 @@ def main():
         membership_version = json.loads(membership[1])["version"]
         membership = update_json(second_project, {"version": membership_version, "role": "operator"})
         assert membership[0] == 200, membership[:2]
+        actor = pg(f"SELECT data->>'actor_id' FROM vmotter.observation_journal "
+                   f"WHERE action='user_created' AND resource_id='{user['id']}'")
+        uuid.UUID(actor)
+        assert pg(f"SELECT count(*) FROM vmotter.observation_journal WHERE action='project_membership_changed' "
+                  f"AND resource_id='{user['id']}' AND project_id IS NOT NULL "
+                  f"AND data->>'actor_id'='{actor}' AND data#>>'{{before,role}}' IS NULL") == "2"
         console = {"Host": "console.example.test", "Origin": "https://console.example.test",
                    "Content-Type": "application/json"}
         # The existing controller login rate limit is shared by its dashboard surfaces.
@@ -303,8 +469,201 @@ def main():
         assert created_admin[0] == 201, created_admin[:2]
         owner = json.loads(created_admin[1])
         assert update_json(users_api + "/" + owner["id"], {"version": owner["version"], "enabled": False}, "PATCH")[0] == 409
+        set_mode(job, "disabled", True)
+        logs_grant = json.loads(eventually(lambda: request(dashboard + "/api/monitor-token",
+            {"project_id": "default", "scopes": ["logs:read"]}, headers), 200))
+        logs_headers = {"Authorization": "Bearer " + logs_grant["access_token"]}
+        logs_url = query_origin + f"/monitor/v1/instances/{job}/logs"
+        eventually(lambda: request(logs_url, headers=logs_headers), 200)
+        lease_state = json.loads(request(lease, context=node_tls)[1])
+        serial = next(item for item in lease_state["serial_logs"] if item["resource_id"] == resource)
+        assert all(item["resource_id"] != resource for item in lease_state["instances"])
+        entry = {"event_id": str(uuid.uuid4()), "observed_at_ms": int(time.time() * 1000), "code": "kernel_panic"}
+        serial_batch = {"version": 1, "source_id": host, "resource_id": resource,
+                        "generation": serial["generation"], "records": [entry]}
+        ingest_headers = {**json_headers, "X-VMotter-Policy-Revision": str(lease_state["revision"])}
+        invalid_batch = {**serial_batch, "records": [{**entry, "code": "synthetic-credential-text"}]}
+        assert request(ingest_origin + "/ingest/v1/serial", invalid_batch, ingest_headers, node_tls)[0] == 400
+        for _ in range(2):
+            assert request(ingest_origin + "/ingest/v1/serial", serial_batch, ingest_headers, node_tls)[0] == 200
+        assert json.loads(eventually(lambda: journal_rows(logs_url, logs_headers), 200))["items"] == [entry]
+        set_mode(job, "disabled", True, True)
+        raw_token = json.loads(eventually(lambda: request(dashboard + "/api/monitor-token",
+            {"project_id": "default", "scopes": ["logs:raw"]}, headers), 200))
+        raw_headers = {"Authorization": "Bearer " + raw_token["access_token"]}
+        previous_generation = serial["generation"]
+
+        def raw_lease():
+            status, body = request(lease, context=node_tls)
+            if status == 200:
+                result = json.loads(body)
+                generation = next(item["generation"] for item in result["serial_logs"] if item["resource_id"] == resource)
+                if resource not in result["raw_serial_logs"] or generation == previous_generation:
+                    return 202, body
+            return status, body
+
+        raw_state = json.loads(eventually(raw_lease, 200))
+        generation = next(item["generation"] for item in raw_state["serial_logs"] if item["resource_id"] == resource)
+        entry = {"event_id": str(uuid.uuid4()), "observed_at_ms": int(time.time() * 1000),
+                 "code": "boot", "text": "Booting Linux 6.1"}
+        raw_ingest = {**serial_batch, "generation": generation, "records": [entry]}
+        raw_ingest_headers = {**json_headers, "X-VMotter-Policy-Revision": str(raw_state["revision"])}
+        assert request(ingest_origin + "/ingest/v1/serial",
+                       {**raw_ingest, "records": [{**entry, "text": "password=synthetic-credential"}]},
+                       raw_ingest_headers, node_tls)[0] in (400, 503)
+        eventually(lambda: request(ingest_origin + "/ingest/v1/serial", raw_ingest, raw_ingest_headers, node_tls), 200)
+        bounds = {"raw": "true", "from_ms": entry["observed_at_ms"] - 60_000,
+                  "to_ms": int(time.time() * 1000) + 1, "request_id": str(uuid.uuid4())}
+        time.sleep(0.05)
+        raw_url = logs_url + "?" + urlencode(bounds)
+        assert request(raw_url, headers=logs_headers)[0] == 403
+        original = json.loads(eventually(lambda: request(raw_url, headers=raw_headers), 200))
+        assert original["items"] == [entry]
+        assert json.loads(request(raw_url, headers=raw_headers)[1]) == original
+        assert pg("SELECT count(*) FROM vmotter.observation_audit_access") == "1"
+        assert request(logs_url + "?" + urlencode({**bounds, "export": "true"}), headers=raw_headers)[0] == 409
+        pg("ALTER TABLE vmotter.observation_audit_access ADD CONSTRAINT fixture_denied CHECK (false) NOT VALID")
+        blocked = request(logs_url + "?" + urlencode({**bounds, "request_id": str(uuid.uuid4())}), headers=raw_headers)
+        assert blocked[0] == 503 and b"Booting Linux" not in blocked[1], blocked
+        pg("ALTER TABLE vmotter.observation_audit_access DROP CONSTRAINT fixture_denied")
+        set_mode(job, "disabled", False)
+        eventually(lambda: request(logs_url, headers=logs_headers), 404)
+        edge_grant = json.loads(eventually(lambda: request(dashboard + "/api/settings/observation/registrations",
+            {"host_id": host, "role": "edge"}, headers), 201))
+        edge_pem = directory / "edge-observer.pem"
+        result = invoke(os.sys.executable, "scripts/observation-identity.py", "enroll",
+            "--origin", master_origin, "--ca", ca, "--identity", str(edge_pem),
+            "--registration-id", edge_grant["registration_id"], data=edge_grant["registration_token"].encode())
+        source = json.loads(result)["source_id"]
+        edge_context = client(edge_pem, edge_pem)
+
+        def edge_lease():
+            status, body = request(lease, context=edge_context)
+            if status == 200 and not json.loads(body).get("service"):
+                return 202, body
+            return status, body
+
+        edge_policy = json.loads(eventually(edge_lease, 200))
+        assert edge_policy["source_id"] == source and edge_policy["instances"] == []
+        service_id = edge_policy["service"]["resource_id"]
+        data = {"version": 1, "source_id": source, "resource_id": service_id, "generation": 1,
+                "records": [{"event_id": str(uuid.uuid4()), "observed_at_ms": int(time.time()*1000),
+                             "code": "service_failure"}]}
+        edge_metadata = {**json_headers, "X-VMotter-Policy-Revision": str(edge_policy["revision"])}
+        eventually(lambda: request(ingest_origin + "/ingest/v1/service-logs", data, edge_metadata, edge_context), 200)
+        service_token = json.loads(eventually(lambda: request(dashboard + "/api/monitor-token",
+            {"scope_type": "installation", "scopes": ["logs:read", "metrics:read"]}, headers), 200))
+        service_headers = {"Authorization": "Bearer " + service_token["access_token"]}
+        service_url = query_origin + f"/monitor/v1/services/{service_id}/logs"
+        assert json.loads(eventually(lambda: journal_rows(service_url, service_headers), 200))["items"] == data["records"]
+        assert request(service_url, headers=logs_headers)[0] == 403
+        event = {"event_id": str(uuid.uuid4()), "sampled_at_ms": int(time.time()*1000), "service_errors": "3"}
+        envelope = {"version": 1, "batches": [{"source_id": source, "batch_id": str(uuid.uuid4()),
+                     "resource_id": service_id, "generation": 1, "kind": "service_metrics", "records": [event]}]}
+        assert request(ingest_origin + "/ingest/v1/batches", envelope, edge_metadata, edge_context)[0] == 200
+        service_metrics = query_origin + f"/monitor/v1/services/{service_id}/metrics"
+        assert json.loads(request(service_metrics, headers=service_headers)[1])["current"]["service_errors"] == "3"
+        # Exercise two authenticated Edge identities and a replay of a durable fragment.
+        another_host = str(uuid.uuid4())
+        pg(f"INSERT INTO vmotter.fleet_hosts(id,worker_name) VALUES('{another_host}','other-edge')")
+        another_grant = json.loads(eventually(lambda: request(dashboard + "/api/settings/observation/registrations",
+            {"host_id": another_host, "role": "edge"}, headers), 201))
+        another_pem = directory / "another-edge.pem"
+        second = json.loads(invoke(os.sys.executable, "scripts/observation-identity.py", "enroll",
+            "--origin", master_origin, "--ca", ca, "--identity", str(another_pem),
+            "--registration-id", another_grant["registration_id"], data=another_grant["registration_token"].encode()))
+        another_context = client(another_pem, another_pem)
+        direct = update_json("/api/settings/observation/load-balancers/" + balancer,
+                             {"traffic": "monitor", "direct_edge": True})
+        assert direct[0] == 204, direct[:2]
+        pg(f"UPDATE vmotter.observation_balancer_policy SET direct_since_ms={minute*1000} WHERE balancer_id='{balancer}'")
+        for index, (sender, context) in enumerate([(source, edge_context), (second["source_id"], another_context)]):
+            def transport_policy():
+                code, body = request(lease, context=context)
+                if code == 200 and balancer not in json.loads(body)["traffic_endpoints"]:
+                    return 202, body
+                return code, body
+            latest = json.loads(eventually(transport_policy, 200))
+            edge_headers = {**json_headers, "X-VMotter-Policy-Revision": str(latest["revision"])}
+            fragment = {"event_id": str(uuid.uuid4()), "balancer_id": balancer, "hostname": "traffic.test",
+                        "minute_ms": minute*1000, "requests": str(3 + index), "errors_5xx": str(index),
+                        "received_bytes": "100", "sent_bytes": "50"}
+            traffic_payload = {"version": 1, "source_id": sender, "records": [fragment]}
+            endpoint = ingest_origin + "/ingest/v1/traffic"
+            eventually(lambda: request(endpoint, traffic_payload, edge_headers, context), 200)
+            assert request(endpoint, traffic_payload, edge_headers, context)[0] == 200
+            assert request(endpoint, {**traffic_payload, "records": [{**fragment, "hostname": "unowned.example.test"}]},
+                           edge_headers, context)[0] == 403
+        result = json.loads(eventually(lambda: journal_rows(traffic_url, traffic_headers, "windows"), 200))
+        assert result["expected_edges"] == 2
+        assert int(result["windows"][0]["requests"]) == 7 and int(result["windows"][0]["observed_edges"]) == 2
+        balancer_policy = "/api/settings/observation/load-balancers/" + balancer
+        for mode, direct_edge in [("legacy", False), ("monitor", False), ("monitor", True)]:
+            assert update_json(balancer_policy, {"traffic": mode, "direct_edge": direct_edge})[0] == 204
+            if mode == "legacy":
+                eventually(lambda: request(traffic_url, headers=traffic_headers), 404)
+                continue
+
+            def preserved_direct_history():
+                status, body = journal_rows(traffic_url, traffic_headers, "windows")
+                if status == 200:
+                    rows = json.loads(body)["windows"]
+                    if len(rows) != 1 or int(rows[0]["requests"]) != 7:
+                        return 202, body
+                return status, body
+
+            eventually(preserved_direct_history, 200)
         assert request(dashboard + "/api/logout", {}, headers)[0] == 200
         eventually(lambda: request(metrics, headers=authorization), 401)
+
+        if os.getenv("VMOTTER_TEST_MASTER_OUTAGE") == "1":
+            with urlopen(login, timeout=5) as result:
+                headers["Cookie"] = result.headers["Set-Cookie"].split(";")[0]
+            set_mode(job, "monitor", False, False)
+            live_token = json.loads(eventually(lambda: request(dashboard + "/api/monitor-token",
+                {"project_id": "default", "scopes": ["metrics:read"]}, headers), 200))
+            live_auth = {"Authorization": "Bearer " + live_token["access_token"]}
+            eventually(lambda: request(metrics, headers=live_auth), 200)
+            node_identity = directory / "node-outage.pem"
+            node_identity.write_bytes(Path(node_cert).read_bytes() + Path(node_key).read_bytes())
+            node_identity.chmod(0o600)
+            node_state = directory / "node-outage-spool"
+            node_state.mkdir()
+            observed = directory / "node-outage-collections"
+            observed.touch()
+            collector = directory / "node-outage-collector"
+            collector.write_text(f"""#!{os.sys.executable}
+import json, sys, time
+lease = json.load(sys.stdin)
+stamp = int(time.time() * 1000)
+with open({str(observed)!r}, "a") as calls:
+    print(stamp, file=calls)
+print(json.dumps({{"instances": [{{"resource_id": p["resource_id"], "generation": p["generation"],
+    "sampled_at_ms": stamp, "cpu_time_ns": str(stamp * 1000000), "vcpus": 2}}
+    for p in lease["instances"]], "host": None}}))
+""")
+            collector.chmod(0o700)
+            start(os.environ.get("VMOTTER_TEST_NODE", "target/debug/vmotter-node-observer"),
+                  settings("node-outage.json", {"master_origin": master_origin, "ca_certificate": ca,
+                      "identity": str(node_identity), "collector": str(collector),
+                      "state_directory": str(node_state)}))
+            eventually(lambda: (200 if observed.stat().st_size else 202, b""), 200)
+            stop_master()
+            stopped_at = time.monotonic()
+            time.sleep(31)
+            stale = json.loads(eventually(lambda: request(metrics, headers=live_auth), 503))
+            assert stale["error"] == "policy_stale", stale
+            time.sleep(max(0, 302 - (time.monotonic() - stopped_at)))
+            collected = observed.read_text().splitlines()
+            assert len(collected) > 2, collected
+            time.sleep(10)
+            assert collected == observed.read_text().splitlines(), "Node collected after lease expiry"
+            run_master()
+            eventually(lambda: request(state, context=monitor_tls), 200)
+            eventually(lambda: (200 if len(observed.read_text().splitlines()) > len(collected) else 202, b""), 200)
+            print(json.dumps({"master_outage_seconds": round(time.monotonic() - stopped_at, 2),
+                              "collections_before_lease_expiry": len(collected),
+                              "lease_expiry_blocked_collection": True, "collection_resumed": True}), flush=True)
 
 
 if __name__ == "__main__":

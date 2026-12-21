@@ -48,6 +48,7 @@ async fn writes_only_authorized_batches_and_reads_logical_samples() {
                 certificate_sha256: fingerprint,
                 valid_until_ms: now + 30_000,
                 host_collector: false,
+                service_id: None,
             },
         )]),
         placements: HashMap::from([(

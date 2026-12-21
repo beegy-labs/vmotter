@@ -8,7 +8,9 @@ use tokio::net::TcpListener;
 use vmotter_monitor::storage::{ConnectionSettings, MetricsStore};
 mod api;
 mod journal;
+mod logs;
 mod sync;
+mod traffic;
 use vmotter_observation::tls;
 
 use vmotter_observation::{MAX_BODY_BYTES, MAX_RECORDS, VERSION};
@@ -28,8 +30,11 @@ struct RuntimeSettings {
     master: sync::MasterSettings,
     reader: ConnectionSettings,
     writer: ConnectionSettings,
+    legacy_reader: Option<ConnectionSettings>,
     #[serde(default)]
     journal: bool,
+    #[serde(default)]
+    logs: bool,
 }
 
 impl Settings {
@@ -105,8 +110,11 @@ async fn main() -> Result<()> {
     if let Some(runtime) = settings.runtime {
         let acceptor = tls::acceptor(runtime.management_tls)?;
         let runtime = Arc::new(api::Runtime {
+            history: api::HistoryCache::default(),
             journal: runtime.journal,
-            store: MetricsStore::new(runtime.reader, runtime.writer)?,
+            logs: runtime.logs,
+            store: MetricsStore::new(runtime.reader, runtime.writer)?
+                .with_legacy_reader(runtime.legacy_reader)?,
             policy: sync::PolicySync::new(runtime.master)?,
         });
         if runtime.journal {

@@ -2,7 +2,7 @@
   import MetricPicker from '../charts/MetricPicker.svelte';
   import SampleDetails from '../charts/SampleDetails.svelte';
   import HistoryPeriod from '../charts/HistoryPeriod.svelte';
-  import { createMonitorClient, monitorHistoryPoints } from './monitor-client.js';
+  import { createMonitorClient, monitorHistoryPoints, monitorHistoryValue } from './monitor-client.js';
   import { onMount, untrack } from 'svelte';
   import { formatBytes, formatMetricNumber } from '../format/format-metrics.js';
   import HistoryChart from '../charts/HistoryChart.svelte';
@@ -26,6 +26,22 @@
   let historyMode = $state('legacy');
   let currentMode = $state('legacy');
   let dataRevision = $state(0);
+  let canReadLogs = $state(false);
+  let canReadRawLogs = $state(false);
+  let rawRows = $state([]);
+  let rawVisible = $state(false);
+  let logsOpen = $state(false);
+  let logRows = $state([]);
+  let logError = $state('');
+  let logLoading = $state(false);
+  const logLabels = {
+    boot: 'Guest boot detected',
+    kernel_panic: 'Kernel panic',
+    filesystem_failure: 'Guest filesystem failure',
+    provisioning_failure: 'Guest provisioning failure',
+    service_failure: 'Guest service failed to start',
+    suppressed: 'Console text withheld',
+  };
   let loadedHistoryHours = $state(untrack(() => windows[0]));
   let historyLoading = $state(false);
   let historyRows = $state(null);
@@ -64,6 +80,12 @@
     liveEnd = 0;
     historyRows = null;
     historyEnd = 0;
+    logRows = [];
+    canReadLogs = false;
+    canReadRawLogs = false;
+    rawRows = [];
+    rawVisible = false;
+    logsOpen = false;
     historyDisabled = false;
     unavailable = true;
     waiting = true;
@@ -91,11 +113,19 @@
     }
     rescheduleLive = schedule;
     let refreshingPolicy = false;
-    const policyTimer = monitorCapabilities && setInterval(async () => {
+    async function refreshPolicy() {
       if (refreshingPolicy) return;
       refreshingPolicy = true;
-      try { await client.capabilities(true); } catch {} finally { refreshingPolicy = false; }
-    }, 5_000);
+      try {
+        const policy = await client.capabilities(true);
+        if (!cancellation.signal.aborted) {
+          canReadLogs = policy.features.logs === 'monitor';
+          canReadRawLogs = policy.features.raw_logs === 'monitor';
+        }
+      } catch {} finally { refreshingPolicy = false; }
+    }
+    if (monitorCapabilities) void refreshPolicy();
+    const policyTimer = monitorCapabilities && setInterval(refreshPolicy, 5_000);
     async function refresh() {
       requesting = true;
       started = performance.now();
@@ -209,6 +239,58 @@
     };
   });
 
+  $effect(() => {
+    if (!logsOpen || !canReadLogs) return;
+    const cancellation = new AbortController();
+    let timer;
+    async function loadLogs() {
+      logLoading = true;
+      try {
+        const result = await client.read('logs', undefined, {
+          cache: 'no-store', signal: AbortSignal.any([cancellation.signal, AbortSignal.timeout(10_000)]),
+        });
+        if (cancellation.signal.aborted) return;
+        logRows = result.data?.items ?? [];
+        logError = '';
+      } catch (error) {
+        if (!cancellation.signal.aborted) logError = error.message;
+      } finally {
+        if (!cancellation.signal.aborted) {
+          logLoading = false;
+          timer = setTimeout(loadLogs, 15_000);
+        }
+      }
+    }
+    untrack(() => { void loadLogs(); });
+    return () => {
+      cancellation.abort();
+      clearTimeout(timer);
+    };
+  });
+
+  async function showRawLogs(exportFile = false) {
+    try {
+      const result = await client.read('raw_logs', undefined, {
+        cache: 'no-store', signal: AbortSignal.timeout(15000), export: exportFile,
+      });
+      if (!logsOpen || component.signal.aborted || !canReadRawLogs || !result.data) return;
+      if (!exportFile) {
+        rawRows = result.data.items;
+        rawVisible = true;
+      } else {
+        const url = URL.createObjectURL(new Blob([JSON.stringify(result.data, null, 2)], { type: 'application/json' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'vmotter-console-logs.json';
+        link.click();
+        URL.revokeObjectURL(url);
+      }
+      logError = '';
+    } catch (error) {
+      if (!component.signal.aborted) logError = error.message;
+    }
+  }
+
   function liveValue(key, operations) {
     if (key === 'cpu') return cpuPercent == null ? '—' : formatMetricNumber(cpuPercent) + '%';
     return rates[key] == null ? '—' : format(rates[key], operations) + '/s';
@@ -292,13 +374,15 @@
         <table>
         <thead><tr>
           <th scope="col">{t('Sample time')}</th>
-          {#each counters as [, label]}<th scope="col">{t(label)}</th>{/each}
+          {#each counters as [, label]}<th scope="col">{t(label)}{historyMode === 'monitor' ? ' / s' : ''}</th>{/each}
         </tr></thead>
         <tbody>
-          {#each historyRows.slice(-12).reverse() as sample (sample.sampled_at_ms)}
+          {#each historyRows.slice(-12).reverse() as sample ((historyMode === 'monitor' ? sample.time_ms : sample.sampled_at_ms))}
             <tr>
-              <th scope="row">{new Date(sample.sampled_at_ms).toLocaleString()}</th>
-              {#each counters as [key, , operations]}<td>{format(sample[key], operations)}</td>{/each}
+              <th scope="row">{new Date(historyMode === 'monitor' ? sample.time_ms : sample.sampled_at_ms).toLocaleString()}</th>
+              {#each counters as [key, , operations]}
+                <td>{format(historyMode === 'monitor' ? monitorHistoryValue(sample, key) : sample[key], operations)}</td>
+              {/each}
             </tr>
           {/each}
         </tbody>
@@ -311,6 +395,32 @@
     <summary>{t('Total')} · {t('Per second')}</summary>
     {@render countersTable()}
   </details>
+  {#if canReadLogs}
+    <button type="button" class="secondary" aria-expanded={logsOpen} onclick={() => { logsOpen = !logsOpen; rawRows = []; rawVisible = false; }}>
+      {t(logsOpen ? 'Hide console diagnostics' : 'Show console diagnostics')}
+    </button>
+    {#if logsOpen}
+      {#if canReadRawLogs}
+        <button type="button" class="secondary" onclick={() => showRawLogs()}>{t('View console text')}</button>
+        <button type="button" class="secondary" onclick={() => showRawLogs(true)}>{t('Export console text')}</button>
+      {/if}
+      {#if rawVisible}
+        <pre>{rawRows.map(row => row.text ?? t(logLabels[row.code] ?? 'Console diagnostic')).join('\n')}</pre>
+      {/if}
+      {#if logError}<p role="alert">{t(logError)}</p>
+      {:else if logLoading && !logRows.length}<p role="status">{t('Reading console diagnostics…')}</p>
+      {:else if !logRows.length}<p>{t('No console diagnostics in the last hour.')}</p>{/if}
+      {#if logRows.length}
+        <ul>
+          {#each logRows as row (row.event_id)}
+            <li><time datetime={new Date(row.observed_at_ms).toISOString()}>{new Date(row.observed_at_ms).toLocaleString()}</time>
+              {t(logLabels[row.code] ?? 'Console diagnostic')}</li>
+          {/each}
+        </ul>
+      {/if}
+    {/if}
+  {/if}
+
 </section>
 
 {#snippet countersTable()}

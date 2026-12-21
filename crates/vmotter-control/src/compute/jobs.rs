@@ -332,6 +332,24 @@ pub(crate) fn get_in_project(id: Uuid, project: &str) -> Result<Option<Job>> {
         .map(Job::from))
 }
 
+pub(crate) fn get_legacy_observation(id: Uuid, project: &str, history: bool) -> Result<Option<Job>> {
+    Ok(connect()?.query_opt(
+        "SELECT j.* FROM vmotter.jobs j LEFT JOIN vmotter.observation_instance_policy p ON p.job_id=j.id
+         WHERE j.id=$1 AND j.project_id=$2
+           AND coalesce(CASE WHEN $3 THEN p.history_mode ELSE p.metrics_mode END, 'legacy') IN ('legacy','shadow')",
+        &[&id, &project, &history],
+    )?.map(Job::from))
+}
+
+pub(crate) fn list_legacy_history_instances() -> Result<Vec<Job>> {
+    Ok(connect()?.query(
+        "SELECT j.* FROM vmotter.jobs j LEFT JOIN vmotter.observation_instance_policy p ON p.job_id=j.id
+         WHERE j.monitoring_slot IS NULL AND j.status='succeeded' AND j.result ? 'id' AND j.deletion_state IS NULL
+           AND coalesce(p.history_mode,'legacy') IN ('legacy','shadow')
+         ORDER BY j.created_at DESC, j.id DESC", &[],
+    )?.into_iter().map(Job::from).collect())
+}
+
 pub(crate) fn claim_creation(id: Uuid) -> Result<Option<JobClaim>> {
     let mut client = connect()?;
     Ok(try_lock_job(&mut client, id)?.then_some(JobClaim {

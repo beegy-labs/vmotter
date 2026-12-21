@@ -229,15 +229,24 @@ pub(crate) fn list() -> Result<Vec<User>> {
         .collect())
 }
 
-fn audit(tx: &mut Transaction<'_>, resource: Uuid, action: &str) -> Result<()> {
+fn audit(
+    tx: &mut Transaction<'_>,
+    actor: Option<Uuid>,
+    project: Option<Uuid>,
+    resource: Uuid,
+    action: &str,
+    mut data: serde_json::Value,
+) -> Result<()> {
+    let actor = auth::audit_actor(tx, actor)?;
+    data["actor_id"] = serde_json::json!(actor);
     tx.query_one(
-        "SELECT vmotter.append_observation_journal('audit',NULL,$1,$2)",
-        &[&resource, &action],
+        "SELECT vmotter.append_observation_journal('audit',$1,$2,$3,NULL,$4)",
+        &[&project, &resource, &action, &data],
     )?;
     Ok(())
 }
 
-pub(crate) fn create(input: Create) -> Result<User, Failure> {
+pub(crate) fn create(input: Create, actor: Option<Uuid>) -> Result<User, Failure> {
     let name = input.username;
     if name.len() > 100
         || name.len() < 2
@@ -258,7 +267,16 @@ pub(crate) fn create(input: Create) -> Result<User, Failure> {
          RETURNING id,username,enabled,installation_role,legacy_project,version",
         &[&name, &hash, &role],
     )?);
-    audit(&mut tx, user.id, "user_created")?;
+    audit(
+        &mut tx,
+        actor,
+        None,
+        user.id,
+        "user_created",
+        serde_json::json!({
+            "after": {"enabled": user.enabled, "installation_role": user.installation_role}
+        }),
+    )?;
     tx.commit()?;
     Ok(user)
 }
@@ -287,7 +305,7 @@ fn revoke(tx: &mut Transaction<'_>, user: Uuid) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn update(id: Uuid, input: Update) -> Result<User, Failure> {
+pub(crate) fn update(id: Uuid, input: Update, actor: Option<Uuid>) -> Result<User, Failure> {
     let hash = input.password.as_deref().map(password_hash).transpose()?;
     let role = input.installation_role.as_ref().map(InstallationRole::name);
     let mut db = crate::storage::connect()?;
@@ -305,7 +323,18 @@ pub(crate) fn update(id: Uuid, input: Update) -> Result<User, Failure> {
         &[&id, &input.enabled, &role, &hash],
     )?);
     revoke(&mut tx, id)?;
-    audit(&mut tx, id, "user_permissions_changed")?;
+    audit(
+        &mut tx,
+        actor,
+        None,
+        id,
+        "user_permissions_changed",
+        serde_json::json!({
+            "before": {"enabled": prior.enabled, "installation_role": prior.installation_role},
+            "after": {"enabled": updated.enabled, "installation_role": updated.installation_role},
+            "password_rotated": hash.is_some()
+        }),
+    )?;
     tx.commit()?;
     Ok(updated)
 }
@@ -315,24 +344,30 @@ pub(crate) fn membership(
     project: &str,
     role: Option<ProjectRole>,
     version: i64,
+    actor: Option<Uuid>,
 ) -> Result<User, Failure> {
     let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     locked_account(&mut tx, id, version)?;
-    if tx
+    let project_id: Uuid = tx
         .query_opt(
-            "SELECT 1 FROM vmotter.projects WHERE id=$1 FOR SHARE",
+            "SELECT observation_id FROM vmotter.projects WHERE id=$1 FOR SHARE",
             &[&project],
         )?
-        .is_none()
-    {
-        return Err(Failure::Missing);
-    }
-    if let Some(role) = role {
+        .ok_or(Failure::Missing)?
+        .get(0);
+    let before: Option<String> = tx
+        .query_opt(
+            "SELECT role FROM vmotter.project_members WHERE project_id=$1 AND user_id=$2",
+            &[&project, &id],
+        )?
+        .map(|row| row.get(0));
+    let after = role.map(ProjectRole::name);
+    if let Some(role) = after {
         tx.execute(
             "INSERT INTO vmotter.project_members(project_id,user_id,role) VALUES($1,$2,$3)
              ON CONFLICT (project_id,user_id) DO UPDATE SET role=EXCLUDED.role",
-            &[&project, &id, &role.name()],
+            &[&project, &id, &role],
         )?;
     } else {
         tx.execute(
@@ -346,7 +381,14 @@ pub(crate) fn membership(
         &[&id],
     )?);
     revoke(&mut tx, id)?;
-    audit(&mut tx, id, "project_membership_changed")?;
+    audit(
+        &mut tx,
+        actor,
+        Some(project_id),
+        id,
+        "project_membership_changed",
+        serde_json::json!({"before": {"role": before}, "after": {"role": after}}),
+    )?;
     tx.commit()?;
     Ok(user)
 }
@@ -430,7 +472,14 @@ pub(crate) fn change_password(key: &[u8; 32], previous: &str, next: &str) -> Res
         &[&active.user_id, &hash],
     )?;
     revoke(&mut tx, active.user_id)?;
-    audit(&mut tx, active.user_id, "user_password_changed")?;
+    audit(
+        &mut tx,
+        Some(active.user_id),
+        None,
+        active.user_id,
+        "user_password_changed",
+        serde_json::json!({"password_rotated": true}),
+    )?;
     tx.commit()?;
     Ok(true)
 }

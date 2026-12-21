@@ -5,10 +5,12 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 pub mod journal;
+pub mod logs;
 pub mod policy;
 #[cfg(feature = "management-tls")]
 pub mod tls;
 pub mod token;
+pub mod traffic;
 
 pub const VERSION: u16 = 1;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;

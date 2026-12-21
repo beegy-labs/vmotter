@@ -39,6 +39,32 @@ pub(crate) enum Role {
 #[derive(Clone, Copy)]
 pub(crate) struct ReadOnly(pub(crate) bool);
 
+#[derive(Clone, Copy)]
+pub(crate) struct Principal(pub(crate) Uuid);
+
+pub(crate) fn derive_id(label: &[u8], input: &[u8]) -> Uuid {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(label);
+    hash.update(input);
+    let hash = hash.finish();
+    Uuid::from_bytes(hash.as_ref()[..16].try_into().expect("SHA-256 length"))
+}
+
+pub(crate) fn legacy_admin_id(installation: Uuid) -> Uuid {
+    derive_id(b"monitor:legacy-admin:", installation.as_bytes())
+}
+
+pub(crate) fn audit_actor(tx: &mut postgres::Transaction<'_>, actor: Option<Uuid>) -> anyhow::Result<Uuid> {
+    if let Some(actor) = actor {
+        return Ok(actor);
+    }
+    let installation = tx
+        .query_one("SELECT id FROM vmotter.fleet_installation WHERE singleton", &[])?
+        .get(0);
+    Ok(legacy_admin_id(installation))
+}
+
+
 #[derive(Clone)]
 pub(crate) struct ProjectScope(pub(crate) String);
 
@@ -328,6 +354,7 @@ pub(crate) async fn authenticate(
 ) -> Response {
     let mut scope = None;
     let mut read_only = false;
+    let mut principal = None;
     let role = if auth.accepts_bearer(request.headers()) {
         Role::Admin
     } else {
@@ -340,6 +367,7 @@ pub(crate) async fn authenticate(
                 Ok(Ok(Some(session))) if allow_project || session.role != Role::Project => {
                     scope = session.project.map(ProjectScope);
                     read_only = session.read_only;
+                    principal = Some(Principal(session.user_id));
                     session.role
                 }
                 Ok(Ok(_)) => return (StatusCode::UNAUTHORIZED, "Sign in to VMOtter.").into_response(),
@@ -390,6 +418,7 @@ pub(crate) async fn authenticate(
         request.extensions_mut().insert(scope);
     }
     request.extensions_mut().insert(role);
+    if let Some(principal) = principal { request.extensions_mut().insert(principal); }
     request.extensions_mut().insert(ReadOnly(read_only || role == Role::Viewer));
     let mut response = next.run(request).await;
     response.headers_mut().insert(

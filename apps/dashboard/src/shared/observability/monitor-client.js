@@ -1,4 +1,4 @@
-const scopeFor = { metrics: 'metrics:read', history: 'history:read' };
+const scopeFor = { metrics: 'metrics:read', history: 'history:read', logs: 'logs:read', raw_logs: 'logs:raw', traffic: 'traffic:read' };
 const knownModes = new Set(['legacy', 'shadow', 'monitor', 'disabled']);
 const bucketField = {
   cpu: 'cpu_percent',
@@ -10,17 +10,22 @@ const bucketField = {
   disk_write_requests: 'disk_write_iops',
 };
 
+export function monitorHistoryValue(row, metric) {
+  return row[bucketField[metric]] ?? null;
+}
+
 export function monitorHistoryPoints(rows, metric) {
-  return rows.map(row => ({ time: row.time_ms, value: row[bucketField[metric]] ?? null }));
+  return rows.map(row => ({ time: row.time_ms, value: monitorHistoryValue(row, metric) }));
 }
 
 function failure(status, message) {
   return Object.assign(new Error(message), { status });
 }
 
-export function createMonitorClient(api, id, capabilitiesEnabled, onChange, signal, fetchMonitor = fetch) {
+export function createMonitorClient(api, id, capabilitiesEnabled, onChange, signal, fetchMonitor = fetch, resourceType = "instance") {
   const resource = encodeURIComponent(id);
-  const legacy = '/api/instances/' + resource;
+  const collection = resourceType === 'load_balancer' ? 'load-balancers' : 'instances';
+  const legacy = '/api/' + collection + '/' + resource;
   let policy;
   let policyRequest;
   let lastPolicy;
@@ -39,16 +44,17 @@ export function createMonitorClient(api, id, capabilitiesEnabled, onChange, sign
 
   async function capabilities(force = false) {
     if (!capabilitiesEnabled) {
-      return { features: { metrics: 'legacy', history: 'legacy' } };
+      return { features: { metrics: 'legacy', history: 'legacy', logs: 'disabled', raw_logs: 'disabled', traffic: 'legacy' } };
     }
     if (!force && policy && performance.now() - policy.checked < 4_000) return policy;
     if (policyRequest) return policyRequest;
     policyRequest = (async () => {
       try {
-        const next = await api('/api/monitor-capabilities?resource_id=' + resource, {
+        const next = await api('/api/monitor-capabilities?resource_id=' + resource + '&resource_type=' + resourceType, {
           signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]), cache: 'no-store',
         });
         signal.throwIfAborted();
+        next.features = { logs: 'disabled', raw_logs: 'disabled', traffic: 'disabled', ...next.features };
         if (typeof next.project_id !== 'string' || typeof next.revision !== 'string'
           || !Object.keys(scopeFor).every(kind => knownModes.has(next.features?.[kind]))) {
           throw failure(503, 'Monitor policy unavailable.');
@@ -104,15 +110,25 @@ export function createMonitorClient(api, id, capabilitiesEnabled, onChange, sign
     if (mode === 'disabled') return { mode, data: null };
     try {
       if (mode !== 'monitor') {
-        const data = await api(legacy + '/' + kind + (kind === 'history' ? '?hours=' + hours : ''),
+        const legacyKind = kind === 'traffic' ? 'history' : kind;
+        const data = await api(legacy + '/' + legacyKind + (legacyKind === 'history' ? '?hours=' + hours : ''),
           { ...options, signal: requestSignal });
         requestSignal.throwIfAborted();
         return { mode, data };
       }
       // Let Monitor choose its own clock when the requested history ends now.
-      const parameters = kind === 'history' && hours !== 1
-        ? '?hours=' + encodeURIComponent(hours) : '';
-      const url = '/monitor/v1/instances/' + resource + '/' + kind + parameters;
+      let route = kind;
+      let parameters = '';
+      if ((kind === 'history' || kind === 'traffic') && hours !== 1) parameters = '?hours=' + encodeURIComponent(hours);
+      if (kind === 'raw_logs') {
+        route = 'logs';
+        const to = Date.now() - 5000;
+        parameters = '?' + new URLSearchParams({
+          raw: 'true', export: String(!!options.export),
+          from_ms: String(to - 3600000), to_ms: String(to), request_id: crypto.randomUUID(),
+        }).toString();
+      }
+      const url = '/monitor/v1/' + collection + '/' + resource + '/' + route + parameters;
       for (let attempt = 0; attempt < 2; attempt++) {
         const grant = await getToken(current);
         requestSignal.throwIfAborted();

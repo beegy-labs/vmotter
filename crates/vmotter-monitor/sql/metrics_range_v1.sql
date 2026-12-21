@@ -12,17 +12,20 @@ SELECT
     tupleElement(min(sample), 5) AS disk_read_bytes,
     tupleElement(min(sample), 6) AS disk_write_bytes,
     tupleElement(min(sample), 7) AS disk_read_requests,
-    tupleElement(min(sample), 8) AS disk_write_requests
+    tupleElement(min(sample), 8) AS disk_write_requests,
+    tupleElement(min(sample), 9) AS host_memory_total_bytes,
+    tupleElement(min(sample), 10) AS host_memory_available_bytes,
+    tupleElement(min(sample), 11) AS service_errors
 FROM
 (
     SELECT
         generation, sampled_at_ms, event_id AS source_event_id, received_at_ms,
         tuple(cpu_time_ns, vcpus, network_rx_bytes, network_tx_bytes,
-              disk_read_bytes, disk_write_bytes, disk_read_requests, disk_write_requests) AS sample
+              disk_read_bytes, disk_write_bytes, disk_read_requests, disk_write_requests, host_memory_total_bytes, host_memory_available_bytes, service_errors) AS sample
     FROM observation_metrics_v1
     WHERE installation_id = {installation_id:UUID}
       AND project_id = {project_id:UUID}
-      AND kind = 'instance_metrics'
+      AND kind = {kind:String}
       AND resource_id = {resource_id:UUID}
       AND generation IN {generations:Array(UInt64)}
       AND sampled_at_ms >= {from_ms:UInt64}

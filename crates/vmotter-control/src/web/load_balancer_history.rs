@@ -115,7 +115,9 @@ pub(super) async fn history(
     let owner = project.clone();
     let owned = task::spawn_blocking(move || -> Result<bool> {
         Ok(crate::storage::connect()?.query_opt(
-            "SELECT 1 FROM vmotter.load_balancer_identities WHERE id=$1 AND project_id=$2",
+            "SELECT 1 FROM vmotter.load_balancer_identities b
+             LEFT JOIN vmotter.observation_balancer_policy p ON p.balancer_id=b.id
+             WHERE b.id=$1 AND b.project_id=$2 AND coalesce(p.mode,'legacy') IN ('legacy','shadow')",
             &[&id, &owner],
         )?.is_some())
     })

@@ -871,7 +871,9 @@ pub(crate) fn load_balancer_traffic(project: &str, private_suffix: Option<&str>)
     let Some(value) = row.get::<_, Option<Value>>(0) else { return Ok(None); };
     let mut traffic: vmotter_edge::Traffic = serde_json::from_value(value)?;
     let mut owned = BTreeSet::new();
-    for row in db.query("SELECT hostname FROM vmotter.load_balancer_identities WHERE project_id=$1", &[&project])? {
+    for row in db.query("SELECT b.hostname FROM vmotter.load_balancer_identities b
+        LEFT JOIN vmotter.observation_balancer_policy p ON p.balancer_id=b.id
+        WHERE b.project_id=$1 AND coalesce(p.mode,'legacy') IN ('legacy','shadow')", &[&project])? {
         let hostname: String = row.get(0);
         if let Some(suffix) = private_suffix {
             owned.insert(private_load_balancer_name(&hostname, suffix));

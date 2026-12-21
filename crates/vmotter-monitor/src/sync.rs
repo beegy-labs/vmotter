@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, ensure};
-use reqwest::{Certificate, Client, Identity, Url};
+use reqwest::Url;
 use serde::Deserialize;
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 use uuid::Uuid;
+use vmotter_monitor::client::ManagementClient;
 pub use vmotter_observation::policy::Policy;
 
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
@@ -22,7 +23,7 @@ pub struct PolicySync {
     pub issuer: String,
     installation_id: Uuid,
     endpoint: Url,
-    client: Client,
+    client: ManagementClient,
     pub current: RwLock<Option<Arc<Policy>>>,
 }
 
@@ -51,21 +52,7 @@ impl PolicySync {
             "missing Master identity"
         );
         endpoint.set_path("/api/internal/monitor/v1/state");
-        let ca = Certificate::from_pem_bundle(
-            &fs::read(settings.ca_certificate).context("read Master CA")?,
-        )?;
-        ensure!(!ca.is_empty(), "Master CA is empty");
-        let identity =
-            Identity::from_pem(&fs::read(settings.identity).context("read Monitor identity")?)
-                .context("invalid Monitor TLS identity")?;
-        let client = Client::builder()
-            .no_proxy()
-            .identity(identity)
-            .tls_certs_only(ca)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(4))
-            .build()
-            .context("build Master policy client")?;
+        let client = ManagementClient::new(settings.ca_certificate, settings.identity)?;
         Ok(Self {
             issuer: settings.issuer,
             installation_id: settings.installation_id,
@@ -79,13 +66,35 @@ impl PolicySync {
         self.installation_id
     }
 
+    pub async fn approve_log_access(
+        &self,
+        approval: &vmotter_observation::logs::AccessApproval,
+    ) -> Result<reqwest::StatusCode> {
+        let mut endpoint = self.endpoint.clone();
+        endpoint.set_path("/api/internal/monitor/v1/audit-access");
+        Ok(self
+            .client
+            .current()?
+            .post(endpoint)
+            .json(approval)
+            .send()
+            .await?
+            .status())
+    }
+
     pub async fn journal(&self, after: i64) -> Result<Vec<vmotter_observation::journal::Entry>> {
         let mut endpoint = self.endpoint.clone();
         endpoint.set_path("/api/internal/monitor/v1/journal");
         endpoint
             .query_pairs_mut()
             .append_pair("after", &after.to_string());
-        let mut response = self.client.get(endpoint).send().await?.error_for_status()?;
+        let mut response = self
+            .client
+            .current()?
+            .get(endpoint)
+            .send()
+            .await?
+            .error_for_status()?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(
@@ -102,6 +111,7 @@ impl PolicySync {
         // revision. The endpoint supplies an explicit lifetime even at rest.
         let mut response = self
             .client
+            .current()?
             .get(self.endpoint.clone())
             .send()
             .await?

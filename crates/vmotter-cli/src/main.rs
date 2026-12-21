@@ -104,6 +104,20 @@ enum Command {
         #[arg(long)]
         history_hours: Option<u8>,
     },
+    /// Compare legacy raw VM samples with a Monitor history response for the same window
+    #[cfg(feature = "ssh-client")]
+    MonitorCompare {
+        #[arg(long)]
+        legacy: PathBuf,
+        #[arg(long)]
+        monitor: PathBuf,
+        #[arg(long)]
+        from_ms: u64,
+        #[arg(long)]
+        to_ms: u64,
+        #[arg(long, default_value_t = 5.0)]
+        tolerance_percent: f64,
+    },
     /// Check explicitly registered guest NICs on this host
     PortInventory {
         #[arg(long)]
@@ -279,6 +293,9 @@ fn main() -> Result<()> {
         } => {
             monitor::metrics(&origin, job, history_hours)?
         }
+        #[cfg(feature = "ssh-client")]
+        Command::MonitorCompare { legacy, monitor, from_ms, to_ms, tolerance_percent } =>
+            return monitor::compare(&legacy, &monitor, from_ms, to_ms, tolerance_percent),
         Command::PortInventory { checks } => {
             let checks: Vec<vmotter_worker::PortCheck> = serde_json::from_str(&checks)?;
             serde_json::to_value(vmotter_worker::port_inventory(&checks)?)?

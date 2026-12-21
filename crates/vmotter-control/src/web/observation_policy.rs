@@ -2,7 +2,7 @@ use super::{
     ApiError, App,
     observation_registration::{self, Authority, Issuer},
 };
-use crate::identity::auth::{self, Role as AccountRole};
+use crate::identity::auth::{self, Role as AccountRole, derive_id};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Extension, Json, Router,
@@ -30,8 +30,9 @@ use uuid::Uuid;
 use vmotter_observation::{
     METRICS_RETENTION_MS,
     policy::{
-        Lease, MetricsAccess, POLICY_FRESHNESS_MS, Placement, Policy, ReplayPlacement, Resource,
-        Role, Sender, SessionGrant, Snapshot,
+        HistoryRoute, Lease, MetricsAccess, POLICY_FRESHNESS_MS, Placement, Policy,
+        ReplayPlacement, Resource, Role, Sender, Service, SessionGrant, Snapshot,
+        TrafficLeaseTarget,
     },
     tls::{self, TlsSettings, VerifiedCertificate},
     token::{self, Claims, Scope, ScopeType},
@@ -56,6 +57,8 @@ pub(super) struct Settings {
     enrollment: Option<Issuer>,
     #[serde(default)]
     audit_read: bool,
+    #[serde(default)]
+    raw_log_read: bool,
     #[serde(default)]
     nodes: BTreeMap<String, Node>,
 }
@@ -87,6 +90,8 @@ pub(super) struct Master {
     viewer_fingerprint: Option<[u8; 32]>,
     pub(super) authority: Option<Authority>,
     audit_read: bool,
+    pub(super) raw_log_read: bool,
+    private_balancer_suffix: Option<String>,
     policy: RwLock<Option<Arc<Policy>>>,
 }
 
@@ -94,6 +99,7 @@ impl Settings {
     pub(super) fn prepare(
         self,
         viewer_fingerprint: Option<[u8; 32]>,
+        private_balancer_suffix: Option<String>,
     ) -> Result<(Arc<Master>, SocketAddr, tls::Acceptor)> {
         let authority = self.enrollment.map(Authority::new).transpose()?;
         let tls = if authority.is_some() {
@@ -172,6 +178,8 @@ impl Settings {
             nodes: self.nodes,
             authority,
             audit_read: self.audit_read,
+            raw_log_read: self.raw_log_read,
+            private_balancer_suffix,
             viewer_fingerprint,
             policy: RwLock::new(None),
         });
@@ -199,6 +207,10 @@ pub(super) async fn serve(
     let router = Router::new()
         .route("/api/internal/monitor/v1/state", get(state))
         .route("/api/internal/monitor/v1/journal", get(journal))
+        .route(
+            "/api/internal/monitor/v1/audit-access",
+            axum::routing::post(super::observation_audit::approve),
+        )
         .route("/api/internal/monitor/v1/config", get(config))
         .route(
             "/api/internal/monitor/v1/enroll",
@@ -223,17 +235,9 @@ pub(super) fn epoch_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-fn derive_id(label: &[u8], input: &[u8]) -> Uuid {
-    let mut hash = digest::Context::new(&digest::SHA256);
-    hash.update(label);
-    hash.update(input);
-    let hash = hash.finish();
-    Uuid::from_bytes(hash.as_ref()[..16].try_into().expect("SHA-256 length"))
-}
-
 fn account_id(installation: Uuid, role: AccountRole, project: Option<Uuid>) -> Uuid {
     match role {
-        AccountRole::Admin => derive_id(b"monitor:legacy-admin:", installation.as_bytes()),
+        AccountRole::Admin => crate::identity::auth::legacy_admin_id(installation),
         AccountRole::Viewer => derive_id(b"monitor:legacy-viewer:", installation.as_bytes()),
         AccountRole::Project => derive_id(
             b"monitor:legacy-project:",
@@ -248,8 +252,31 @@ fn read_scopes() -> BTreeSet<Scope> {
         Scope::History,
         Scope::Events,
         Scope::Traffic,
+        Scope::Logs,
     ]
     .into()
+}
+
+fn installation_scopes(role: AccountRole, audit_enabled: bool) -> BTreeSet<Scope> {
+    let mut scopes = BTreeSet::new();
+    if matches!(role, AccountRole::Admin | AccountRole::Viewer) {
+        scopes.insert(Scope::Metrics);
+        if role == AccountRole::Admin {
+            scopes.insert(Scope::Logs);
+        }
+    }
+    if role == AccountRole::Admin && audit_enabled {
+        scopes.insert(Scope::Audit);
+    }
+    scopes
+}
+
+fn project_scopes(role: AccountRole, raw_enabled: bool) -> BTreeSet<Scope> {
+    let mut scopes = read_scopes();
+    if role == AccountRole::Admin && raw_enabled {
+        scopes.insert(Scope::RawLogs);
+    }
+    scopes
 }
 
 fn parse_role(value: &str) -> AccountRole {
@@ -260,7 +287,7 @@ fn parse_role(value: &str) -> AccountRole {
     }
 }
 
-const SESSION_ROWS: &str = "
+pub(super) const SESSION_ROWS: &str = "
     SELECT 'admin'::text AS role, token_hash, NULL::uuid AS project, expires_at, NULL::uuid AS user_id, 1::bigint AS version
     FROM vmotter.admin_sessions
     UNION ALL
@@ -290,12 +317,15 @@ impl Master {
 
     fn build_policy(&self) -> Result<Policy> {
         let mut db = crate::storage::connect()?;
-        let mut tx = db.transaction()?;
+        let mut tx = db
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .start()?;
         tx.batch_execute("SET LOCAL statement_timeout='2500ms'")?;
-        tx.query_one(
+        let current_revision: i64 = tx.query_one(
             "SELECT revision FROM vmotter.observation_policy_revision WHERE singleton FOR UPDATE",
             &[],
-        )?;
+        )?.get(0);
         let now = epoch_ms();
         let installation_id = tx
             .query_one(
@@ -304,7 +334,7 @@ impl Master {
             )?
             .get(0);
         let (senders, worker_sources) = self.registered_nodes(&mut tx, now)?;
-        let (placements, metrics_access) =
+        let (placements, metrics_access, serial_logs, raw_serial_logs) =
             self.reconcile_placements(&mut tx, &worker_sources, now)?;
         let rows = tx.query(&format!("SELECT role, token_hash, project, floor(extract(epoch FROM expires_at)*1000)::bigint,user_id,version FROM ({SESSION_ROWS}) sessions WHERE expires_at>clock_timestamp()"), &[&self.viewer_fingerprint.as_ref().map(|value| value.as_slice())])?;
         let mut sessions = HashMap::new();
@@ -319,13 +349,9 @@ impl Master {
                     .unwrap_or_else(|| account_id(installation_id, role, project)),
                 permission_version: u64::try_from(row.get::<_, i64>(5))?,
                 valid_until_ms: valid_until_ms.try_into()?,
-                installation: if self.audit_read && role == AccountRole::Admin {
-                    [Scope::Audit].into()
-                } else {
-                    BTreeSet::new()
-                },
+                installation: installation_scopes(role, self.audit_read),
                 all_projects: if project.is_none() {
-                    read_scopes()
+                    project_scopes(role, self.raw_log_read)
                 } else {
                     BTreeSet::new()
                 },
@@ -338,17 +364,83 @@ impl Master {
                 "duplicate observation session"
             );
         }
-        let balancers = tx
+        let balancers: HashMap<Uuid, Uuid> = tx
             .query(
                 "SELECT b.id,p.observation_id FROM vmotter.load_balancer_identities b
-             JOIN vmotter.projects p ON p.id=b.project_id",
+             JOIN vmotter.projects p ON p.id=b.project_id
+             JOIN vmotter.observation_balancer_policy policy ON policy.balancer_id=b.id AND policy.mode='monitor'",
                 &[],
             )?
             .into_iter()
             .map(|row| (row.get(0), row.get(1)))
             .collect();
+        let mut history_routes = HashMap::<Uuid, Vec<HistoryRoute>>::new();
+        for row in tx.query(
+            "SELECT job_id,resource_id,project_id,legacy_project,legacy,from_ms,until_ms
+             FROM vmotter.observation_history_routes WHERE NOT revoked AND (until_ms IS NULL OR until_ms>$1)
+             ORDER BY job_id,from_ms,id",
+            &[&(now.saturating_sub(METRICS_RETENTION_MS) as i64)],
+        )? {
+            let job = row.get(0);
+            if !metrics_access
+                .get(&job)
+                .is_some_and(|access| access.history)
+            {
+                continue;
+            }
+            history_routes.entry(job).or_default().push(HistoryRoute {
+                resource_id: row.get(1),
+                project_id: row.get(2),
+                legacy_project: row.get(3),
+                legacy: row.get(4),
+                from_ms: u64::try_from(row.get::<_, i64>(5))?,
+                until_ms: row
+                    .get::<_, Option<i64>>(6)
+                    .map(u64::try_from)
+                    .transpose()?,
+            });
+        }
+        let traffic_targets = tx.query(
+            "SELECT b.id,p.observation_id,b.hostname,policy.direct_since_ms
+             FROM vmotter.load_balancer_identities b JOIN vmotter.projects p ON p.id=b.project_id
+             JOIN vmotter.observation_balancer_policy policy ON policy.balancer_id=b.id
+             WHERE policy.direct_edge AND policy.mode IN ('shadow','monitor') AND policy.direct_since_ms IS NOT NULL",
+            &[],
+        )?.into_iter().map(|row| {
+            let host = row.get::<_,String>(2);
+            let mut endpoints = Vec::with_capacity(2);
+            if let Some(suffix) = &self.private_balancer_suffix {
+                endpoints.push(crate::networking::edge::private_load_balancer_name(&host,suffix));
+            }
+            endpoints.push(host);
+            (row.get::<_,Uuid>(0),vmotter_observation::traffic::TrafficTarget {
+                project_id:row.get(1),endpoints,
+                from_minute_ms:(row.get::<_,i64>(3).max(0) as u64).div_ceil(60_000)*60_000,
+            })
+        }).collect();
+        let mut traffic_routes = HashMap::<Uuid, Vec<vmotter_observation::traffic::TrafficRoute>>::new();
+        for row in tx.query(
+            "SELECT balancer_id,from_minute_ms,until_minute_ms
+             FROM vmotter.observation_direct_traffic_routes
+             WHERE until_minute_ms IS NULL OR until_minute_ms > $1
+             ORDER BY balancer_id,from_minute_ms",
+            &[&(now.saturating_sub(86_400_000) as i64)],
+        )? {
+            let balancer = row.get(0);
+            if balancers.contains_key(&balancer) {
+                traffic_routes.entry(balancer).or_default().push(vmotter_observation::traffic::TrafficRoute {
+                    from_minute_ms: u64::try_from(row.get::<_, i64>(1))?,
+                    until_minute_ms: row.get::<_, Option<i64>>(2).map(u64::try_from).transpose()?,
+                });
+            }
+        }
         let mut policy = Policy {
+            history_routes,
             balancers,
+            traffic_targets,
+            traffic_routes,
+            serial_logs,
+            raw_serial_logs,
             keys: self.keys.clone(),
             metrics_access,
             snapshot: Snapshot {
@@ -368,11 +460,13 @@ impl Master {
             "observation policy exceeds snapshot limit"
         );
         let hash = digest::digest(&digest::SHA256, &state);
-        let revision: i64 = tx.query_one(
-            "UPDATE vmotter.observation_policy_revision
-             SET revision=revision + CASE WHEN body_sha256 IS DISTINCT FROM $1 THEN 1 ELSE 0 END, body_sha256=$1
-             WHERE singleton RETURNING revision", &[&hash.as_ref()],
-        )?.get(0);
+        let revision = tx
+            .query_opt(
+                "UPDATE vmotter.observation_policy_revision SET revision=revision+1,body_sha256=$1
+             WHERE singleton AND body_sha256 IS DISTINCT FROM $1 RETURNING revision",
+                &[&hash.as_ref()],
+            )?
+            .map_or(current_revision, |row| row.get::<_, i64>(0));
         tx.commit()?;
         policy.snapshot.revision = revision.try_into()?;
         policy.snapshot.issued_at_ms = now;
@@ -408,27 +502,40 @@ impl Master {
                     certificate_sha256: node.identity.certificate_sha256,
                     valid_until_ms: node.identity.valid_until_ms,
                     host_collector: node.host_collector,
+                    service_id: None,
                 },
             );
         }
         if self.authority.is_some() {
             for row in tx.query(
-                "SELECT r.host_id,h.worker_name,r.certificate_sha256,r.certificate_until_ms,r.host_collector
+                "SELECT r.host_id,h.worker_name,r.certificate_sha256,r.certificate_until_ms,r.host_collector,r.role
                  FROM vmotter.observation_registration r JOIN vmotter.fleet_hosts h ON h.id=r.host_id
-                 WHERE r.role='node' AND NOT r.revoked AND r.certificate_until_ms>$1", &[&(now as i64)],
+                 WHERE r.role<>'monitor' AND NOT r.revoked AND r.certificate_until_ms>$1", &[&(now as i64)],
             )? {
                 let fingerprint: &[u8] = row.get(2);
                 let host_id: Uuid = row.get(0);
-                let source = host_id.to_string();
-                let worker: String = row.get(1);
-                if self.nodes.contains_key(&worker) {
-                    continue;
-                }
-                workers.insert(worker, source.clone());
+                let name: &str = row.get(5);
+                let role = match name {
+                    "master" => Role::Master,
+                    "edge" => Role::Edge,
+                    _ => Role::Node,
+                };
+                let (source, service_id) = if role == Role::Node {
+                    let worker: String = row.get(1);
+                    if self.nodes.contains_key(&worker) { continue; }
+                    let source = host_id.to_string();
+                    workers.insert(worker, source.clone());
+                    (source,None)
+                } else {
+                    let source = format!("{name}.{host_id}");
+                    let id = derive_id(b"monitor:service:", source.as_bytes());
+                    (source, Some(id))
+                };
                 ensure!(senders.insert(source, Sender {
-                    role: Role::Node, host_id, certificate_sha256: fingerprint.try_into()?,
+                    role, host_id, certificate_sha256: fingerprint.try_into()?,
                     valid_until_ms: u64::try_from(row.get::<_, i64>(3))?, host_collector: row.get(4),
-                }).is_none(), "duplicate Node registration");
+                    service_id,
+                }).is_none(), "duplicate observation registration");
             }
         }
         Ok((senders, workers))
@@ -443,12 +550,17 @@ impl Master {
         tx: &mut Transaction<'_>,
         worker_sources: &HashMap<String, String>,
         now: u64,
-    ) -> Result<(HashMap<Uuid, Vec<Placement>>, HashMap<Uuid, MetricsAccess>)> {
+    ) -> Result<(
+        HashMap<Uuid, Vec<Placement>>,
+        HashMap<Uuid, MetricsAccess>,
+        BTreeSet<Uuid>,
+        BTreeSet<Uuid>,
+    )> {
         let rows = tx.query(
-            "SELECT j.id, j.result->>'id', p.observation_id, j.host, coalesce(f.metrics_mode='monitor',f.metrics), coalesce(f.history_mode='monitor',f.history)
+            "SELECT j.id, j.result->>'id', p.observation_id, j.host, coalesce(f.metrics_mode='monitor',f.metrics), coalesce(f.history_mode='monitor',f.history), f.store_metrics, f.store_serial, f.store_raw_serial
              FROM vmotter.observation_instance_policy f JOIN vmotter.jobs j ON f.job_id=j.id
              JOIN vmotter.projects p ON j.project_id=p.id
-             WHERE f.store_metrics AND j.status='succeeded' AND j.deletion_state IS NULL
+             WHERE (f.store_metrics OR f.store_serial) AND j.status='succeeded' AND j.deletion_state IS NULL
                AND j.monitoring_slot IS NULL AND j.result ? 'id'
              FOR SHARE OF j, f, p",
             &[],
@@ -477,6 +589,9 @@ impl Master {
                             metrics: row.get(4),
                             history: row.get(5),
                         },
+                        row.get::<_, bool>(6),
+                        row.get::<_, bool>(7),
+                        row.get::<_, bool>(8),
                     ),
                 )
                 .is_some()
@@ -496,7 +611,7 @@ impl Master {
         let mut placements = HashMap::<Uuid, Vec<Placement>>::new();
         let mut matched = HashSet::new();
         for row in tx.query(
-            "SELECT resource_id, generation, job_id, project_id, source_id, from_ms, until_ms
+            "SELECT resource_id, generation, job_id, project_id, source_id, from_ms, until_ms, store_metrics
                              FROM vmotter.observation_placements ORDER BY resource_id, generation",
             &[],
         )? {
@@ -507,11 +622,12 @@ impl Master {
             let source_id: String = row.get(4);
             let from_ms: i64 = row.get(5);
             let mut until_ms: Option<i64> = row.get(6);
+            let store_metrics: bool = row.get(7);
             if until_ms.is_none() {
                 if desired
                     .get(&resource_id)
-                    .is_some_and(|(job, project, source, _)| {
-                        *job == job_id && *project == project_id && *source == source_id
+                    .is_some_and(|(job, project, source, _, stored, _, _)| {
+                        *job == job_id && *project == project_id && *source == source_id && *stored == store_metrics
                     })
                 {
                     matched.insert(resource_id);
@@ -530,11 +646,23 @@ impl Master {
                 generation: generation.try_into()?,
                 from_ms: from_ms.try_into()?,
                 until_ms: until_ms.map(u64::try_from).transpose()?,
-                store_metrics: true,
+                store_metrics,
             });
         }
         let mut metrics_access = HashMap::new();
-        for (resource_id, (job_id, project_id, source_id, access)) in desired {
+        let mut serial_logs = BTreeSet::new();
+        let mut raw_serial_logs = BTreeSet::new();
+        for (
+            resource_id,
+            (job_id, project_id, source_id, access, store_metrics, store_serial, store_raw_serial),
+        ) in desired
+        {
+            if store_serial {
+                serial_logs.insert(job_id);
+                if store_raw_serial && self.raw_log_read {
+                    raw_serial_logs.insert(job_id);
+                }
+            }
             metrics_access.insert(job_id, access);
             if matched.contains(&resource_id) {
                 continue;
@@ -545,9 +673,9 @@ impl Master {
                 .and_then(|placement| placement.until_ms)
                 .map_or(now, |end| now.max(end as i64));
             let generation: i64 = tx.query_one(
-                "INSERT INTO vmotter.observation_placements(resource_id,job_id,project_id,source_id,from_ms)
-                 VALUES($1,$2,$3,$4,$5) RETURNING generation",
-                &[&resource_id, &job_id, &project_id, &source_id, &start],
+                "INSERT INTO vmotter.observation_placements(resource_id,job_id,project_id,source_id,from_ms,store_metrics)
+                 VALUES($1,$2,$3,$4,$5,$6) RETURNING generation",
+                &[&resource_id, &job_id, &project_id, &source_id, &start, &store_metrics],
             )?.get(0);
             history.push(Placement {
                 job_id,
@@ -557,14 +685,14 @@ impl Master {
                 generation: generation.try_into()?,
                 from_ms: start.try_into()?,
                 until_ms: None,
-                store_metrics: true,
+                store_metrics,
             });
         }
-        Ok((placements, metrics_access))
+        Ok((placements, metrics_access, serial_logs, raw_serial_logs))
     }
 }
 
-async fn require_monitor(
+pub(super) async fn require_monitor(
     master: &Master,
     peer: Option<Extension<VerifiedCertificate>>,
     now: u64,
@@ -663,7 +791,8 @@ async fn state(
 async fn config(
     State(master): State<Arc<Master>>,
     peer: Option<Extension<VerifiedCertificate>>,
-) -> Result<impl IntoResponse, StatusCode> {
+    headers: HeaderMap,
+) -> Result<axum::response::Response, StatusCode> {
     let Extension(peer) = peer.ok_or(StatusCode::UNAUTHORIZED)?;
     let now = epoch_ms();
     let policy = master.current(now).await?;
@@ -673,15 +802,45 @@ async fn config(
         .iter()
         .find(|(_, sender)| sender.certificate_sha256 == peer.0 && sender.valid_until_ms > now)
         .ok_or(StatusCode::FORBIDDEN)?;
+    let tag = format!(
+        "\"{}-{}-{}\"",
+        source_id, policy.snapshot.revision, policy.snapshot.issued_at_ms
+    );
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|value| value.as_bytes() == tag.as_bytes())
+    {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+                (header::ETAG, tag),
+            ],
+        )
+            .into_response());
+    }
     let mut instances = Vec::new();
     let mut replay = Vec::new();
+    let mut serial_logs = Vec::new();
+    let mut raw_serial_logs = BTreeSet::new();
     for generations in policy.snapshot.placements.values() {
-        let Some(active) = generations.iter().find(|placement| {
-            placement.until_ms.is_none() && placement.from_ms <= now && placement.store_metrics
-        }) else {
+        let Some(active) = generations
+            .iter()
+            .find(|placement| placement.until_ms.is_none() && placement.from_ms <= now)
+        else {
             continue;
         };
-        if active.source_id == *source_id {
+        if active.source_id == *source_id && policy.serial_logs.contains(&active.job_id) {
+            if policy.raw_serial_logs.contains(&active.job_id) {
+                raw_serial_logs.insert(active.resource_id);
+            }
+            serial_logs.push(Resource {
+                resource_id: active.resource_id,
+                generation: active.generation,
+                store_metrics: false,
+            });
+        }
+        if active.source_id == *source_id && active.store_metrics {
             instances.push(Resource {
                 resource_id: active.resource_id,
                 generation: active.generation,
@@ -689,7 +848,8 @@ async fn config(
             });
         }
         for placement in generations.iter().filter(|placement| {
-            placement.job_id == active.job_id
+            active.store_metrics
+                && placement.job_id == active.job_id
                 && placement.project_id == active.project_id
                 && placement.source_id == *source_id
                 && placement.store_metrics
@@ -704,16 +864,48 @@ async fn config(
             }
         }
     }
+    serial_logs.sort_unstable_by_key(|resource| resource.resource_id);
     instances.sort_unstable_by_key(|resource| resource.resource_id);
     replay.sort_unstable_by_key(|placement| (placement.resource_id, placement.generation));
     Ok((
-        [(header::CACHE_CONTROL, "no-store")],
+        [
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::ETAG, tag),
+        ],
         Json(Lease {
             revision: policy.snapshot.revision,
             replay,
+            serial_logs,
+            raw_serial_logs,
             issued_at_ms: policy.snapshot.issued_at_ms,
-            valid_until_ms: policy.snapshot.valid_until_ms.min(sender.valid_until_ms),
+            valid_until_ms: (policy.snapshot.issued_at_ms + 300_000).min(sender.valid_until_ms),
             source_id: source_id.clone(),
+            traffic_endpoints: if sender.role == Role::Edge {
+                policy
+                    .traffic_targets
+                    .iter()
+                    .map(|(&id, target)| {
+                        (
+                            id,
+                            TrafficLeaseTarget {
+                                endpoints: target.endpoints.clone(),
+                                from_minute_ms: target.from_minute_ms,
+                            },
+                        )
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            },
+            service: sender.service_id.map(|resource_id| Service {
+                resource_id,
+                unit: if sender.role == Role::Edge {
+                    "vmotter-edge.service"
+                } else {
+                    "vmotter-master.service"
+                }
+                .to_owned(),
+            }),
             monitor_origins: master.monitor_origins.clone(),
             collection_interval_ms: DEFAULT_COLLECTION_MS,
             instances,
@@ -723,6 +915,50 @@ async fn config(
                 store_metrics: true,
             }),
         }),
+    )
+        .into_response())
+}
+
+pub(super) async fn services(
+    State(app): State<App>,
+    Extension(role): Extension<AccountRole>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !matches!(role, AccountRole::Admin | AccountRole::Viewer) {
+        return Err((StatusCode::NOT_FOUND, "Monitor services unavailable."));
+    }
+    let master = app
+        .observation_master
+        .as_ref()
+        .ok_or((StatusCode::NOT_FOUND, "Monitor is disabled."))?;
+    let now = epoch_ms();
+    let policy = master
+        .current(now)
+        .await
+        .map_err(|status| (status, "Monitor policy unavailable."))?;
+    let mut services = Vec::new();
+    let mut hosts = Vec::new();
+    for sender in policy
+        .snapshot
+        .senders
+        .values()
+        .filter(|sender| sender.valid_until_ms > now)
+    {
+        if let Some(id) = sender.service_id {
+            services.push(serde_json::json!({
+                "id":id,"host_id":sender.host_id,"role":sender.role,"logs":role==AccountRole::Admin
+            }));
+        }
+        if sender.host_collector {
+            hosts.push(sender.host_id);
+        }
+    }
+    hosts.sort_unstable();
+    services.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "services":services,"hosts":hosts,"audit":master.audit_read && role==AccountRole::Admin,
+        })),
     ))
 }
 
@@ -747,13 +983,16 @@ pub(super) async fn issue_token(
     let scope_type = request.scope_type.unwrap_or(ScopeType::Project);
     let valid_scopes = match scope_type {
         ScopeType::Project => {
-            request.project_id.is_some() && request.scopes.is_subset(&read_scopes())
+            request.project_id.is_some()
+                && request
+                    .scopes
+                    .is_subset(&project_scopes(role, master.raw_log_read))
         }
         ScopeType::Installation => {
             request.project_id.is_none()
-                && role == AccountRole::Admin
-                && master.audit_read
-                && request.scopes == [Scope::Audit].into()
+                && request
+                    .scopes
+                    .is_subset(&installation_scopes(role, master.audit_read))
         }
     };
     if !auth::same_origin(&headers) || request.scopes.is_empty() || !valid_scopes {
@@ -864,6 +1103,8 @@ mod tests {
             monitors: HashMap::new(),
             authority: None,
             audit_read: false,
+            raw_log_read: false,
+            private_balancer_suffix: None,
             viewer_fingerprint: None,
             policy: RwLock::new(None),
             nodes: BTreeMap::from([("first".into(), host), ("second".into(), other)].map(

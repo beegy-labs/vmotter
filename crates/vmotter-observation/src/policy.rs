@@ -25,6 +25,8 @@ pub struct Sender {
     pub certificate_sha256: [u8; 32],
     pub valid_until_ms: u64,
     pub host_collector: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -104,6 +106,13 @@ impl Snapshot {
             .ok_or(Denied::Identity)?;
         match batch.kind {
             Kind::HostMetrics if sender.host_collector && sender.host_id == batch.resource_id => {
+                Ok(None)
+            }
+            Kind::ServiceMetrics
+                if sender.service_id == Some(batch.resource_id)
+                    && matches!(sender.role, Role::Master | Role::Edge)
+                    && batch.generation == 1 =>
+            {
                 Ok(None)
             }
             Kind::ServiceMetrics => Err(Denied::Scope),
@@ -262,7 +271,73 @@ pub struct Policy {
     pub keys: HashMap<String, [u8; 32]>,
     pub metrics_access: HashMap<Uuid, MetricsAccess>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub history_routes: HashMap<Uuid, Vec<HistoryRoute>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub balancers: HashMap<Uuid, Uuid>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub traffic_targets: HashMap<Uuid, crate::traffic::TrafficTarget>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub traffic_routes: HashMap<Uuid, Vec<crate::traffic::TrafficRoute>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub serial_logs: BTreeSet<Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub raw_serial_logs: BTreeSet<Uuid>,
+}
+
+impl Policy {
+    pub fn authorize_serial(
+        &self,
+        batch: &crate::logs::SerialBatch,
+        fingerprint: &[u8; 32],
+        now: u64,
+    ) -> Result<&Placement, Denied> {
+        self.snapshot.check_freshness(now)?;
+        if !self
+            .snapshot
+            .senders
+            .get(&batch.source_id)
+            .is_some_and(|sender| {
+                sender.role == Role::Node
+                    && sender.valid_until_ms > now
+                    && sender.certificate_sha256 == *fingerprint
+            })
+        {
+            return Err(Denied::Identity);
+        }
+        let generations = self
+            .snapshot
+            .placements
+            .get(&batch.resource_id)
+            .ok_or(Denied::Missing)?;
+        let mut active = generations
+            .iter()
+            .filter(|placement| placement.contains(now));
+        let placement = active.next().ok_or(Denied::Missing)?;
+        if active.next().is_some()
+            || placement.source_id != batch.source_id
+            || placement.generation != batch.generation
+            || !self.serial_logs.contains(&placement.job_id)
+            || (!self.raw_serial_logs.contains(&placement.job_id)
+                && batch.records.iter().any(|record| record.text.is_some()))
+            || !batch
+                .records
+                .iter()
+                .all(|record| placement.contains(record.observed_at_ms))
+        {
+            return Err(Denied::Scope);
+        }
+        Ok(placement)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct HistoryRoute {
+    pub resource_id: Uuid,
+    pub project_id: Uuid,
+    pub legacy_project: String,
+    pub legacy: bool,
+    pub from_ms: u64,
+    pub until_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -282,8 +357,16 @@ pub struct Lease {
     pub collection_interval_ms: u64,
     pub instances: Vec<Resource>,
     #[serde(default)]
+    pub serial_logs: Vec<Resource>,
+    #[serde(default)]
+    pub raw_serial_logs: BTreeSet<Uuid>,
+    #[serde(default)]
     pub replay: Vec<ReplayPlacement>,
     pub host: Option<Resource>,
+    #[serde(default)]
+    pub service: Option<Service>,
+    #[serde(default)]
+    pub traffic_endpoints: HashMap<Uuid, TrafficLeaseTarget>,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -302,3 +385,15 @@ pub struct ReplayPlacement {
 }
 
 pub const POLICY_REVISION_HEADER: &str = "x-vmotter-policy-revision";
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Service {
+    pub resource_id: Uuid,
+    pub unit: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct TrafficLeaseTarget {
+    pub endpoints: Vec<String>,
+    pub from_minute_ms: u64,
+}

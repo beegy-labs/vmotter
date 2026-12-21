@@ -18,6 +18,8 @@ pub enum Scope {
     History,
     #[serde(rename = "logs:read")]
     Logs,
+    #[serde(rename = "logs:raw")]
+    RawLogs,
     #[serde(rename = "events:read")]
     Events,
     #[serde(rename = "audit:read")]
