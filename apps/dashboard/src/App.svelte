@@ -10,6 +10,7 @@
   import { createBalancerModel } from './features/networking/balancer-model.svelte.js';
   import { createLaunchModel } from './features/compute/launch-model.svelte.js';
   import LaunchInstance from './features/compute/LaunchInstance.svelte';
+  import InstanceSshCommands from './features/compute/InstanceSshCommands.svelte';
   import InstallationObservation from './features/monitoring/InstallationObservation.svelte';
   import ObservationPolicies from './features/monitoring/ObservationPolicies.svelte';
   import ManagedUsers from './features/identity/ManagedUsers.svelte';
@@ -730,13 +731,9 @@
               {#if launch.receipt.status === 'failed'}
                 <p class="error">{t('VM creation failed.')}</p>
               {:else if launchedVm?.status === 'succeeded'}
-                {#if launchedVm.private_ip}
-                  <code>{launch.receipt.method === 'password' ? 'ssh' : 'ssh -i /path/to/key'} ubuntu@{launchedVm.private_ip}</code>
-                  {#if !projectUser && launchedVm.managed_ssh}
-                    <div><button class="secondary" type="button" onclick={() => openSsh(launchedVm)}>{t('Open browser SSH')}</button></div>
-                  {/if}
-                {:else}
-                  <p>{t('Waiting for the VM’s SSH address.')}</p>
+                <InstanceSshCommands instance={launchedVm} method={launch.receipt.method} {t} />
+                {#if !projectUser && launchedVm.managed_ssh && launchedVm.private_ip}
+                  <div><button class="secondary" type="button" onclick={() => openSsh(launchedVm)}>{t('Open browser SSH')}</button></div>
                 {/if}
               {:else}
                 <p>{t('Waiting for the VM to be created.')}</p>

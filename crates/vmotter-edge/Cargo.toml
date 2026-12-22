@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time", "sync"] }
 anyhow.workspace = true
 rustls-pki-types = "1"
 rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }

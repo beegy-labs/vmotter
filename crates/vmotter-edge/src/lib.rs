@@ -2,6 +2,8 @@ mod gateway;
 mod https;
 mod policy;
 mod traffic;
+mod ssh_version;
+pub use ssh_version::serve_ssh;
 
 pub use gateway::{
     DhcpLease, DhcpReservation, DhcpSubnet, GatewayDrain, MAX_WITHDRAWALS, Withdrawal, valid_ipv4_prefix,
@@ -150,6 +152,7 @@ pub struct Config {
     kubernetes: Option<KubernetesProxy>,
     ssh_ports: Option<[u16; 2]>,
     ssh_tls: Option<TlsListener>,
+    ssh_version_listen: Option<SocketAddrV4>,
     hostname_suffix: String,
     nginx_config: PathBuf,
 }
@@ -314,6 +317,14 @@ impl Config {
                 "HTTPS requires a separate port and absolute certificate and key paths"
             );
         }
+        if let Some(addr) = self.ssh_version_listen {
+            ensure!(
+                addr.port() == 22 && !addr.ip().is_unspecified()
+                    && self.ssh_tls.is_none()
+                    && self.ssh_ports.is_none_or(|[start, end]| !(start..=end).contains(&22)),
+                "VersionAddendum requires an exclusive SSH listener on a specific IPv4 address at port 22"
+            );
+        }
         if let Some(ssh) = &self.ssh_tls {
             ensure!(
                 ssh.listen.port() > 1023
@@ -326,6 +337,7 @@ impl Config {
                         .private_listener
                         .as_ref()
                         .is_none_or(|private| private.listen.port() != ssh.listen.port())
+                    && self.ssh_ports.is_none_or(|[start, end]| !(start..=end).contains(&ssh.listen.port()))
                     && ssh.valid_files(),
                 "SSH over TLS requires a dedicated port and trusted certificate files"
             );
@@ -583,6 +595,9 @@ fn controller_request(
         input.push_str("header = \"X-VMOtter-Managed-Egress: 1\"\n");
         input.push_str("header = \"X-VMOtter-Withdrawals: 1\"\n");
     }
+    if config.ssh_version_listen.is_some() {
+        input.push_str("header = \"X-VMOtter-SSH-VersionAddendum: 1\"\n");
+    }
     if let Some(ssh) = &config.ssh_tls {
         input.push_str(&format!(
             "header = \"X-VMOtter-SSH-TLS-Port: {}\"\n",
@@ -635,7 +650,7 @@ pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
     let policy = snapshot.policy;
     // Applying the next table resets its counters.
     let edge_bytes = traffic::read_meter();
-    let outcome = apply(&config, &policy);
+    let outcome = apply(&config, &policy).and_then(|()| ssh_version::publish(&config, &policy));
     let status = Status {
         gateway_offer: snapshot.gateway_offer,
         drained_gateway_ports: if outcome.is_ok() {
@@ -712,6 +727,7 @@ mod tests {
             kubernetes: None,
             ssh_ports: None,
             ssh_tls: None,
+            ssh_version_listen: None,
             guest_subnet: "10.72.0.0".parse().unwrap(),
             guest_prefix: 24,
             managed_subnets: BTreeMap::new(),

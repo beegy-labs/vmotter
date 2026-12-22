@@ -271,10 +271,16 @@ client. Use DNS-only records for the listener. Configure the same port as
 }
 ```
 
-In Console, enable public SSH for the individual VM and use the shown
-OpenSSH configuration. The Edge terminates TLS and forwards the SSH stream.
-OpenSSH still verifies the guest's SSH host key and the guest authenticates
-the user. This example uses a recent OpenSSL client.
+Once the site configures its listener and public DNS, new VMs launched on
+the default shared network receive an SSH route automatically. Internal-only
+VMs keep private access. Existing VMs can enable or disable their public route
+from Console. The Edge matches the exact TLS server name and uses the VM's
+current private lease. The public command appears after the Edge acknowledges
+the route.
+
+The Edge terminates TLS. OpenSSH still verifies the guest's SSH host key,
+and the guest authenticates the user. This example uses a recent OpenSSL
+client.
 
 ```sshconfig
 Host a1b2c3d4e5f6g7h8.seoul.public.example.com

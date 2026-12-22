@@ -109,8 +109,13 @@ impl Policy {
         for tcp in &self.tcp {
             ensure!(
                 tcp.public.port() != 0
+                    && !(config.ssh_version_listen.is_some() && tcp.public.port() == 22)
                     && config.public_addresses.contains(tcp.public.ip())
                     && config.https.as_ref().is_none_or(|tls| {
+                        tls.listen.port() != tcp.public.port()
+                            || (!tls.listen.ip().is_unspecified() && tls.listen.ip() != tcp.public.ip())
+                    })
+                    && config.ssh_tls.as_ref().is_none_or(|tls| {
                         tls.listen.port() != tcp.public.port()
                             || (!tls.listen.ip().is_unspecified() && tls.listen.ip() != tcp.public.ip())
                     })
@@ -126,14 +131,14 @@ impl Policy {
         let mut ssh_hosts = BTreeSet::new();
         for route in &self.ssh_tls {
             ensure!(
-                config.ssh_tls.is_some()
+                (config.ssh_tls.is_some() || config.ssh_version_listen.is_some())
                     && config.allows_hostname(&route.hostname)
                     && route.hostname == route.hostname.to_ascii_lowercase()
                     && route.validity.valid()
                     && route.target.port() == 22
                     && self.allows_target(config, route.target)
                     && ssh_hosts.insert(&route.hostname),
-                "invalid SSH over TLS forwarding route"
+                "invalid public SSH forwarding route"
             );
         }
         Ok(())

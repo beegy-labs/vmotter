@@ -136,6 +136,11 @@ enum Command {
         #[arg(long)]
         storage: PathBuf,
     },
+    /// Route OpenSSH identification strings to approved guests
+    EdgeSsh {
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Reconcile Nginx and nftables rules from the VMOtter controller
     Edge {
         #[arg(long)]
@@ -327,6 +332,7 @@ fn main() -> Result<()> {
                 .parse()?;
             serde_json::json!(available_kib.saturating_mul(1024))
         }
+        Command::EdgeSsh { config } => return vmotter_edge::serve_ssh(&config),
         Command::Edge {
             config,
             token_file,

@@ -821,7 +821,7 @@ pub(crate) fn apply_handoffs(
 pub(crate) fn retire_instance(
     tx: &mut postgres::Transaction<'_>,
     vm: Uuid,
-    require_new_gateway_snapshot: bool,
+    require_new_edge_snapshot: bool,
 ) -> Result<Option<i64>> {
     let row = tx.query_one(
         "SELECT generation, policy, COALESCE(status->>'applied' = 'true', false) FROM vmotter.edge_policy WHERE id FOR UPDATE", &[],
@@ -841,7 +841,7 @@ pub(crate) fn retire_instance(
     for pool in &mut desired.load_balancers {
         pool.targets.retain(|target| target.vm != vm);
     }
-    if require_new_gateway_snapshot || count
+    if require_new_edge_snapshot || count
         != desired.http.len()
             + desired.tcp.len()
             + desired

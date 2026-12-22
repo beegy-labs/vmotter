@@ -155,7 +155,10 @@
         <button class="secondary" type="button" onclick={() => download('vmotter-known-hosts', `${credentials.vm_id} ${credentials.host_key}\n`)}>{t('Download SSH host key')}</button>
       </div>
       <p>{t('Replace device-key with your private key path.')}</p>
-      {#if instance?.ssh_tls_enabled && instance.ssh_tls_hostname && instance.ssh_tls_port}
+      {#if instance?.ssh_version_addendum && instance.ssh_tls_hostname && instance.ssh_tls_state === 'applied' && (instance.public_dns_linked || instance.public_dns_wildcard)}
+        <p>{t('Requires OpenSSH 10.0 or later on your computer.')}</p>
+        <code>ssh -o VersionAddendum=%h -i ./device-key -o CertificateFile=vmotter-cert.pub -o UserKnownHostsFile=vmotter-known-hosts -o HostKeyAlias={credentials.vm_id} -o StrictHostKeyChecking=yes ubuntu@{instance.ssh_tls_hostname}</code>
+      {:else if instance?.ssh_tls_enabled && instance.ssh_tls_hostname && instance.ssh_tls_port}
         <p>{t('Add this entry to your OpenSSH configuration.')}</p>
         <pre>{`Host ${instance.ssh_tls_hostname}\n  User ubuntu\n  IdentityFile ~/device-key\n  CertificateFile ~/vmotter-cert.pub\n  UserKnownHostsFile ~/vmotter-known-hosts\n  HostKeyAlias ${credentials.vm_id}\n  StrictHostKeyChecking yes\n  ProxyCommand openssl s_client -quiet -verify_return_error -verify_hostname %h -servername %h -connect %h:${instance.ssh_tls_port}`}</pre>
         <code>ssh ubuntu@{instance.ssh_tls_hostname}</code>

@@ -184,6 +184,8 @@ struct Config {
     ssh_ingress: Option<std::net::Ipv4Addr>,
     ssh_tls_port: Option<u16>,
     #[serde(default)]
+    ssh_version_addendum: bool,
+    #[serde(default)]
     ssh_ports: Vec<u16>,
     #[serde(default)]
     dns: Option<DnsConfig>,

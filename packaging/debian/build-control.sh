@@ -59,7 +59,7 @@ for role in cli master edge; do
         edge)
             install -d -m 0750 "$root/etc/vmotter/edge"
             install -d "$root/lib/systemd/system"
-            install -m 0644 "$packaging/vmotter-edge.service" "$packaging/vmotter-edge.timer" "$root/lib/systemd/system/"
+            install -m 0644 "$packaging/vmotter-edge.service" "$packaging/vmotter-edge-ssh.service" "$packaging/vmotter-edge.timer" "$root/lib/systemd/system/"
             service=vmotter-edge.timer
             dependencies="vmotter-cli (= $version), curl, nftables, nginx, libnginx-mod-stream"
             description='VMOtter Edge policy reconciliation'
@@ -88,6 +88,9 @@ if [ "\$1" = configure ]; then
     fi
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
+        if [ "$role" = edge ] && systemctl is-active --quiet vmotter-edge-ssh.service; then
+            deb-systemd-invoke try-restart vmotter-edge-ssh.service
+        fi
         if systemctl is-active --quiet $service; then
             deb-systemd-invoke try-restart $service
         fi
@@ -99,6 +102,9 @@ POSTINST
 set -e
 if [ "\$1" = remove ] && [ -d /run/systemd/system ]; then
     deb-systemd-invoke stop $service
+    if [ "$role" = edge ]; then
+        deb-systemd-invoke stop vmotter-edge-ssh.service
+    fi
 fi
 PRERM
         chmod 0755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm"

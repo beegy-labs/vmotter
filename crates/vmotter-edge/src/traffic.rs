@@ -273,6 +273,7 @@ pub(crate) fn meter_rules(config: &Config, policy: &Policy, start: f64) -> Strin
         .chain(config.https.iter().map(|v| v.listen))
         .chain(config.private_listener.iter().map(|v| v.listen))
         .chain(config.kubernetes.iter().map(|v| v.listen))
+        .chain(config.ssh_version_listen)
         .chain(config.ssh_tls.iter().map(|v| v.listen));
     for (hook, side, direction) in [("input", "d", "rx"), ("output", "s", "tx")] {
         rules.push_str(&format!(

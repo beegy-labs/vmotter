@@ -2,6 +2,7 @@
   import PageHeader from '../../shared/ui/PageHeader.svelte';
   let { allowSsh = true, api, t, ui, networkInstance, networkInstanceId, navigate, refresh, openSsh, askDelete, busy } = $props();
   import InstanceInternet from './InstanceInternet.svelte';
+  import InstanceSshCommands from './InstanceSshCommands.svelte';
   import InstanceMetrics from '../../shared/observability/InstanceMetrics.svelte';
   import { instanceState } from './instance-state.js';
   import { routeStates } from '../../shared/observability/route-state.js';
@@ -49,9 +50,6 @@
       <div><dt>{t('Size')}</dt><dd>{networkInstance.vcpus} vCPU · {networkInstance.memory_mib / 1024} GiB</dd></div>
       <div><dt>{t('Storage')}</dt><dd>{t('Root disk')} {networkInstance.root_disk_gib} GiB · {t('Data disk')} {networkInstance.data_disk_gib} GiB</dd></div>
       <div><dt>{t('Private IP')}</dt><dd class="mono">{networkInstance.private_ip ?? (networkInstance.can_edit_dns ? t('Waiting for DHCP') : '—')}</dd></div>
-      {#if networkInstance.initial_ssh && networkInstance.private_ip}
-        <div><dt>{t('SSH connection')}</dt><dd><code>{networkInstance.initial_ssh === 'key' ? 'ssh -i /path/to/key' : 'ssh'} ubuntu@{networkInstance.private_ip}</code></dd></div>
-      {/if}
       {#if networkInstance.dns_name}<div><dt>{t('Private hostname')}</dt><dd class="mono">{networkInstance.dns_name}</dd></div>{/if}
       {#if networkInstance.public_dns_name}
         <div><dt>{t('Public hostname')}</dt><dd class="mono">{networkInstance.public_dns_name}</dd>
@@ -73,10 +71,13 @@
       {/if}
       {#if networkInstance.result?.id}<div><dt>{t('Instance ID')}</dt><dd class="mono">{networkInstance.result.id}</dd></div>{/if}
     </dl>
-    {#if (allowSsh || networkInstance.device_certificate_ssh) && (networkInstance.ssh_tls_port || networkInstance.ssh_tls_enabled)}
+    {#if networkInstance.status === 'succeeded' && !networkInstance.deletion_state}
+      <div class="instance-ssh-panel"><InstanceSshCommands instance={networkInstance} method={networkInstance.initial_ssh} {t} /></div>
+    {/if}
+    {#if (allowSsh || networkInstance.device_certificate_ssh) && (networkInstance.ssh_version_addendum || networkInstance.ssh_tls_port || networkInstance.ssh_tls_enabled)}
       <div class="panel-body">
         <div class="inline-form">
-          <strong>{t('Public SSH over TLS')}</strong>
+          <strong>{t(networkInstance.ssh_version_addendum ? 'Public SSH' : 'Public SSH over TLS')}</strong>
           <button class="secondary" type="button" disabled={changingSsh || busy} onclick={changeSshTls}>
             {t(networkInstance.ssh_tls_enabled ? 'Disable public SSH' : 'Enable public SSH')}
           </button>
@@ -85,10 +86,6 @@
         {#if networkInstance.ssh_tls_enabled && networkInstance.ssh_tls_hostname}
           <p class="muted">{networkInstance.ssh_tls_hostname}</p>
           <button class="secondary" type="button" onclick={() => navigate('ssh-keys', refresh)}>{t('Issue SSH certificate')}</button>
-        {:else if networkInstance.ssh_tls_enabled && networkInstance.ssh_tls_port && networkInstance.public_hostname}
-          <p class="muted">{t('Add this entry to your OpenSSH configuration.')}</p>
-          <pre class="ssh-command">{`Host ${networkInstance.public_hostname}\n  User ubuntu\n  ProxyCommand openssl s_client -quiet -verify_return_error -verify_hostname %h -servername %h -connect %h:${networkInstance.ssh_tls_port}`}</pre>
-          <code>ssh ubuntu@{networkInstance.public_hostname}</code>
         {/if}
       </div>
     {/if}
@@ -102,10 +99,5 @@
 {/if}
 
 <style>
-  .ssh-command {
-    padding: 0.75rem;
-    max-width: 100%;
-    overflow-x: auto;
-    white-space: pre;
-  }
+  .instance-ssh-panel { padding: .85rem 1.2rem 1rem; }
 </style>

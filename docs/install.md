@@ -145,6 +145,20 @@ The controller's SSH connection to the worker is separate from SSH into a VM. Fo
 - **Edge** — To connect using OpenSSH, follow [guest SSH through the Edge](guest-network.md#guest-ssh-through-the-edge). Use the assigned hostname for a dedicated TCP 22 route.
 - **HTTPS** — Set separate `dashboard_hosts.console` and `dashboard_hosts.admin` hostnames if needed. Route only those verified hosts through the proxy, preserve the Host header and allow WebSocket upgrades for browser SSH.
 
+### Shared SSH by hostname
+
+Move management SSH to a separate address or port and verify a second login. Route public TCP 22 to a dedicated local Edge address and point regional public DNS at that ingress. Remove conflicting port 22 forwards and SSH TLS listener settings.
+
+1. Set `"ssh_version_listen": "192.0.2.10:22"` on Edge using the actual local address. Run `systemctl enable --now vmotter-edge-ssh.service vmotter-edge.timer`.
+2. Set `"ssh_version_addendum": true` on the controller and restart it. New public shared-network guests in the default project register automatically with a public hostname and active lease. Enable public SSH in Console for existing guests.
+3. After Edge confirms the route, use the Console command with OpenSSH 10.0 or later. The hostname travels in cleartext. Verify the guest host key on first use.
+
+```sh
+ssh -o VersionAddendum=%h ubuntu@abc.seoul.public.example.com
+```
+
+Withdrawal or lease expiry closes the connection. A restarted listener waits for fresh policy. To roll back, stop the listener and restore both configurations and the management access path.
+
 ## 8. Optional Kubernetes reports
 
 VMs work without a cluster. Set `worker_cluster` for the managed cluster.

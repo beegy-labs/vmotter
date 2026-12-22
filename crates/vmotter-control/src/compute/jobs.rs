@@ -174,6 +174,7 @@ pub(crate) struct LaunchOptions {
     pub(crate) gateway_hostnames: std::collections::BTreeSet<String>,
     pub(crate) initial_guest_login: Option<InitialGuestLogin>,
     pub(crate) unique_worker_name: bool,
+    pub(crate) publish_ssh: bool,
     pub(crate) public_http_port: Option<u16>,
 }
 
@@ -249,10 +250,16 @@ pub(crate) fn queue_sized_in(
     let public_http_port = options.public_http_port.map(i32::from);
     let initial_guest_login = options.initial_guest_login.as_ref().map(postgres::types::Json);
     let worker_name = options.unique_worker_name.then(|| format!("vm-{}", id.simple()));
+    let publish_ssh = options.publish_ssh
+        && project == DEFAULT_PROJECT
+        && !options.internal_only
+        && options.subnet_id.is_none()
+        && public_hostname.is_some()
+        && region.is_some();
     let inserted = transaction.execute(
         "INSERT INTO vmotter.jobs (id, request_id, host, name, image, vcpus, memory_mib, automatic, lan,
-         private_dns_label, public_dns_label, public_hostname, public_http_port, dns_region, template_id, worker_release_id, root_disk_gib, data_disk_gib, worker_group_id, monitoring_slot, internal_only, project_id, initial_guest_login, worker_name)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+         private_dns_label, public_dns_label, public_hostname, public_http_port, dns_region, template_id, worker_release_id, root_disk_gib, data_disk_gib, worker_group_id, monitoring_slot, internal_only, project_id, initial_guest_login, worker_name, ssh_tls_enabled)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
          ON CONFLICT (request_id) DO NOTHING",
         &[
             &id,
@@ -279,6 +286,7 @@ pub(crate) fn queue_sized_in(
             &project,
             &initial_guest_login,
             &worker_name,
+            &publish_ssh,
         ],
     )?;
     if inserted != 0
@@ -550,7 +558,7 @@ pub(crate) fn request_deletion(id: Uuid, project: &str) -> Result<bool> {
         &[],
     )?;
     let Some(row) = tx.query_opt(
-        "SELECT result->>'id', deletion_state FROM vmotter.jobs
+        "SELECT result->>'id', deletion_state, ssh_tls_enabled FROM vmotter.jobs
          WHERE id = $1 AND project_id=$2 AND status = 'succeeded' AND result ? 'id'
            AND worker_release_id IS NULL AND worker_group_id IS NULL AND monitoring_slot IS NULL FOR UPDATE",
         &[&id, &project],
@@ -563,7 +571,8 @@ pub(crate) fn request_deletion(id: Uuid, project: &str) -> Result<bool> {
         return Ok(true);
     }
     let vm = Uuid::parse_str(row.get::<_, &str>(0))?;
-    let generation = crate::edge::retire_instance(&mut tx, vm, false)?;
+    // Wait for the Edge to withdraw an SSH route before releasing its VM address.
+    let generation = crate::edge::retire_instance(&mut tx, vm, row.get(2))?;
     tx.execute(
         "UPDATE vmotter.jobs SET deletion_state = 'queued', deletion_error = NULL,
          deletion_edge_generation = $2 WHERE id = $1",

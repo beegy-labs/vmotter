@@ -93,8 +93,11 @@ pub(super) struct JobView {
     direct_ssh: Option<Vec<DirectSshPath>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ssh_tls_port: Option<u16>,
+    ssh_version_addendum: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     ssh_tls_hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssh_tls_state: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -268,6 +271,18 @@ async fn job_views(
         let wildcards = cloudflare.wildcards;
         let jobs = load()?;
         let managed_regions = super::public_ssh::managed_regions(&app.config, &jobs)?;
+        let ssh_confirmation = if app.config.public_ssh_port().is_some()
+            && jobs.iter().any(|job| job.ssh_tls_enabled)
+        {
+            let mut db = crate::storage::connect()?;
+            let generation: i64 = db.query_one("SELECT generation FROM vmotter.edge_policy WHERE id", &[])?.get(0);
+            let now = crate::clock::epoch_seconds()?;
+            let report = crate::route_evidence::latest(&mut db).ok().flatten()
+                .filter(|report| now.saturating_sub(report.observed_at) < 60);
+            Some((generation, report))
+        } else {
+            None
+        };
         Ok(jobs
             .into_iter()
             .map(|job| {
@@ -332,15 +347,7 @@ async fn job_views(
                 let ssh_tls_hostname = job.network_port_id.filter(|_| device_certificate_ssh)
                     .and_then(|port| managed_regions.get(&port))
                     .and_then(|region| super::public_ssh::hostname(&job.public_dns_label, Some(region), app.config.cloudflare_zone.as_deref()));
-                JobView {
-                    initial_ssh: job.initial_guest_login.as_ref().map(|login| match login.seed {
-                        vmotter_worker::InitialSsh::Key { .. } => "key",
-                        vmotter_worker::InitialSsh::Password { .. } => "password",
-                    }),
-                    managed_ssh: has_ssh_host_key && (job.network_port_id.is_none() || job.worker_release_id.is_some()),
-                    device_certificate_ssh,
-                    direct_ssh: None,
-                    ssh_tls_port: app.config.ssh_tls_port.filter(|_| {
+                let public_port = app.config.public_ssh_port().filter(|_| {
                         ssh_tls_hostname.is_some() || (job.worker_group_id.is_none()
                             && job.worker_release_id.is_none()
                             && job.monitoring_slot.is_none()
@@ -350,7 +357,35 @@ async fn job_views(
                             && job.dns_region.is_some()
                             && job.status == "succeeded"
                             && job.deletion_state.is_none())
+                    });
+                let ssh_tls_state = job.ssh_tls_enabled.then(|| {
+                    let endpoint = ssh_tls_hostname.as_deref().or(job.public_hostname.as_deref());
+                    let (Some(_), Some(endpoint), Some((generation, report))) =
+                        (public_port, endpoint, ssh_confirmation.as_ref())
+                    else {
+                        return "not_configured";
+                    };
+                    let Some(vm) = instance_uuid(&job) else {
+                        return "waiting_for_address";
+                    };
+                    crate::route_evidence::state_for_address(
+                        &super::public_ssh::route_target(vm, endpoint, app.config.ssh_version_addendum),
+                        private_ip,
+                        *generation,
+                        report.as_ref(),
+                    )
+                });
+                JobView {
+                    initial_ssh: job.initial_guest_login.as_ref().map(|login| match login.seed {
+                        vmotter_worker::InitialSsh::Key { .. } => "key",
+                        vmotter_worker::InitialSsh::Password { .. } => "password",
                     }),
+                    managed_ssh: has_ssh_host_key && (job.network_port_id.is_none() || job.worker_release_id.is_some()),
+                    device_certificate_ssh,
+                    direct_ssh: None,
+                    ssh_tls_port: public_port.filter(|port| *port != 22),
+                    ssh_version_addendum: public_port == Some(22),
+                    ssh_tls_state,
                     ssh_tls_hostname,
                     can_edit_dns,
                     dns_alias_name,

@@ -144,7 +144,21 @@ target/debug/vmotter serve --config "$HOME/.config/vmotter/controller.json"
 - **Console** — **SSH 키**에 기기 공개키를 등록하고 VM의 `ubuntu` 계정에 키 인증을 적용한다. 브라우저 SSH와 별도 게스트 계정의 일회용 비밀번호도 지원한다.
 - **HTTPS** — 화면을 분리하려면 `dashboard_hosts.console`과 `dashboard_hosts.admin`에 서로 다른 호스트 이름을 지정한다. 프록시에서 지정된 호스트만 허용하고 Host 헤더를 유지한다. 브라우저 SSH에는 WebSocket 업그레이드도 필요하다.
 
-### SSH와 Edge 설정
+### 공용 SSH 호스트명 라우팅
+
+관리 SSH를 별도 주소 또는 포트로 옮기고 새 세션으로 접속을 확인한다. 공용 TCP 22를 Edge의 전용 IPv4 주소로 연결하고 리전 공개 DNS가 이 진입점을 가리키도록 한다. 기존 TCP 22 전달 규칙과 SSH TLS 설정은 해제한다.
+
+1. Edge 설정에 `"ssh_version_listen": "192.0.2.10:22"`를 추가한다. 예시 주소를 Edge의 실제 로컬 주소로 바꾼다. `systemctl enable --now vmotter-edge-ssh.service vmotter-edge.timer`를 실행한다.
+2. 컨트롤러에서 `"ssh_version_addendum": true`를 설정하고 재시작한다. 새 기본 프로젝트 공유망 VM은 공개 호스트명과 활성 임대를 바탕으로 자동 등록된다. 기존 VM은 Console에서 공개 SSH를 활성화한다.
+3. Edge 적용 확인 후 OpenSSH 10.0 이상에서 Console 명령을 실행한다. 호스트명은 평문으로 전달된다. 최초 접속 시 VM의 SSH 호스트 키를 확인한다.
+
+```sh
+ssh -o VersionAddendum=%h ubuntu@abc.seoul.public.example.com
+```
+
+경로 철회나 임대 만료 시 연결이 종료된다. 서비스 재시작 후 다음 정책 적용까지는 접속이 차단된다. 이전 방식으로 복구할 때는 리스너를 중지하고 양쪽 설정과 관리 접속 경로를 복원한다.
+
+### 전용 TCP 전달로 SSH 접속
 
 1. 인입 호스트에서 VMOtter Edge Agent를 실행한다. Edge가 VM의 사설 IPv4와 TCP 22에 도달할 수 있어야 한다.
 2. **Admin → 접근 규칙**에서 사용 가능한 공인 IPv4의 TCP 22를 대상 VM의 TCP 22에 연결한다. 외부 방화벽과 라우팅도 해당 연결을 허용해야 한다. Edge 적용 상태와 VM의 활성 DHCP 임대를 확인한다.

@@ -293,11 +293,11 @@ pub(super) async fn edge_policy(
     if supports_managed_egress && !policy.managed_dhcp.is_empty() {
         policy.egress_exclusions = app.config.reserved_networks.iter().cloned().collect();
     }
-    let route_offer = if supports_route_evidence {
+    let mut route_targets: Vec<_> = if supports_route_evidence {
         let offered: std::collections::HashMap<_, _> = policy.load_balancers.iter()
             .filter(|pool| pool.validity.is_some())
             .map(|pool| (pool.hostname.as_str(), &pool.targets)).collect();
-        let targets: Vec<_> = desired.public_target_bindings()
+        desired.public_target_bindings()
             .filter_map(|(route, project)| {
                 let address = if let Some(project) = project {
                     let (owner, lease) = managed.get(&route.vm)?;
@@ -309,17 +309,9 @@ pub(super) async fn edge_policy(
                 };
                 Some(crate::route_evidence::ResolvedTarget { route, address })
             })
-            .collect();
-        match task::spawn_blocking(move || crate::route_evidence::offer(generation, &targets)).await
-        {
-            Ok(Ok(offer)) => Some(offer),
-            failure => {
-                eprintln!("VMOtter could not record the Edge route offer: {failure:?}");
-                None
-            }
-        }
+            .collect()
     } else {
-        None
+        Vec::new()
     };
     for pool in &mut policy.load_balancers {
         pool.resource_id = identities.get(&pool.hostname).copied();
@@ -363,20 +355,36 @@ pub(super) async fn edge_policy(
             Err(error) => eprintln!("VMOtter project Gateway: {error:#}"),
         }
     }
-    if ssh_tls_port.is_some() && ssh_tls_port == app.config.ssh_tls_port {
+    let mut ssh_targets = Vec::new();
+    let version_addendum = headers.get("x-vmotter-ssh-versionaddendum").is_some_and(|v| v == "1");
+    let matching_listener = if version_addendum {
+        app.config.ssh_version_addendum && ssh_tls_port.is_none()
+    } else {
+        ssh_tls_port.is_some() && ssh_tls_port == app.config.ssh_tls_port
+    };
+    if matching_listener {
         let limit = vmotter_edge::MAX_ROUTES
             .saturating_sub(policy.http.len() + policy.tcp.len() + policy.load_balancers.len());
         match task::spawn_blocking(move || super::public_ssh::routes(&leases, observed_at)).await {
-            Ok(Ok(mut routes)) => {
-                routes.truncate(limit);
-                policy.ssh_tls = routes;
+            Ok(Ok(routes)) => {
+                for (vm, route) in routes.into_iter().take(limit) {
+                    ssh_targets.push(crate::route_evidence::ResolvedTarget {
+                        route: super::public_ssh::route_target(vm, &route.hostname, version_addendum),
+                        address: *route.target.ip(),
+                    });
+                    policy.ssh_tls.push(route);
+                }
             }
             failure => eprintln!("VMOtter SSH TLS routes are unavailable: {failure:?}"),
         }
         let zone = app.config.cloudflare_zone.clone();
         match task::spawn_blocking(move || super::public_ssh::managed_routes(&managed, observed_at, zone.as_deref())).await {
             Ok(Ok(routes)) => {
-                for (route, subnet) in routes.into_iter().take(limit.saturating_sub(policy.ssh_tls.len())) {
+                for (vm, route, subnet) in routes.into_iter().take(limit.saturating_sub(policy.ssh_tls.len())) {
+                    ssh_targets.push(crate::route_evidence::ResolvedTarget {
+                        route: super::public_ssh::route_target(vm, &route.hostname, version_addendum),
+                        address: *route.target.ip(),
+                    });
                     policy.target_subnets.insert(route.target, subnet);
                     policy.ssh_tls.push(route);
                 }
@@ -384,6 +392,19 @@ pub(super) async fn edge_policy(
             failure => eprintln!("VMOtter managed SSH TLS routes are unavailable: {failure:?}"),
         }
     }
+    let route_offer = if supports_route_evidence {
+        route_targets.extend(ssh_targets);
+        match task::spawn_blocking(move || crate::route_evidence::offer(generation, &route_targets)).await
+        {
+            Ok(Ok(offer)) => Some(offer),
+            failure => {
+                eprintln!("VMOtter could not record the Edge route offer: {failure:?}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     if supports_managed_dhcp && supports_withdrawals && !policy.managed_dhcp.is_empty() {
         let subnets = app.config.edge_dhcp_subnets.clone();
         let withdrawn = task::spawn_blocking(move || edge::withdrawals(&subnets))

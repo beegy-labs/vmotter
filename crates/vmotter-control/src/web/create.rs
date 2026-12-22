@@ -216,6 +216,10 @@ pub(super) async fn create_job(
             "Configure HTTPS for the public VM namespace before publishing.",
         ));
     }
+    let publish_ssh = app.config.public_ssh_port().is_some()
+        && project == jobs::DEFAULT_PROJECT
+        && subnet_id.is_none()
+        && !internal_only;
     let mut options = jobs::LaunchOptions {
         project_id: Some(project),
         subnet_id: None,
@@ -227,6 +231,7 @@ pub(super) async fn create_job(
         monitoring_slot: None,
         initial_guest_login: None,
         unique_worker_name: true,
+        publish_ssh,
         public_zone: if internal_only { None } else { public_zone },
         gateway_hostnames: app.config.project_gateway.iter()
             .flat_map(|gateway| gateway.hostnames()).map(str::to_owned).collect(),

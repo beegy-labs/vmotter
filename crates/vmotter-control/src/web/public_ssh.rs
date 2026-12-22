@@ -2,6 +2,12 @@ use super::*;
 use std::{collections::HashMap, net::SocketAddrV4};
 use vmotter_edge::{RouteValidity, SshTlsRoute};
 
+impl Config {
+    pub(super) fn public_ssh_port(&self) -> Option<u16> {
+        if self.ssh_version_addendum { Some(22) } else { self.ssh_tls_port }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
@@ -14,7 +20,7 @@ pub(super) async fn change(
     axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Json(input): Json<Request>,
 ) -> Result<StatusCode, ApiError> {
-    if input.enabled && app.config.ssh_tls_port.is_none() {
+    if input.enabled && app.config.public_ssh_port().is_none() {
         return Err((
             StatusCode::CONFLICT,
             "Set up the public SSH listener on the Edge first.",
@@ -74,7 +80,7 @@ pub(super) fn hostname(label: &str, region: Option<&str>, zone: Option<&str>) ->
 pub(super) fn managed_regions(config: &Config, jobs: &[Job]) -> Result<HashMap<Uuid, String>> {
     let approved = super::edge_routes::balancer_subnets(config);
     let ports: Vec<_> = jobs.iter().filter_map(|job| job.network_port_id).collect();
-    if config.ssh_tls_port.is_none() || config.cloudflare_zone.is_none() || approved.is_empty() || ports.is_empty() {
+    if config.public_ssh_port().is_none() || config.cloudflare_zone.is_none() || approved.is_empty() || ports.is_empty() {
         return Ok(HashMap::new());
     }
     let regions = crate::networking::settings::regional_ingress()?;
@@ -93,7 +99,7 @@ pub(super) fn managed_routes(
     leases: &HashMap<Uuid, (String, crate::networking::edge::ManagedLease)>,
     now: u64,
     zone: Option<&str>,
-) -> Result<Vec<(SshTlsRoute, Uuid)>> {
+) -> Result<Vec<(Uuid, SshTlsRoute, Uuid)>> {
     if leases.is_empty() || zone.is_none() { return Ok(Vec::new()); }
     let regions = crate::networking::settings::regional_ingress()?;
     let rows = crate::storage::connect()?.query(
@@ -116,7 +122,7 @@ pub(super) fn managed_routes(
         let until = lease.expires_at.min(from.saturating_add(65));
         if until <= now { continue; }
         if let Some(hostname) = hostname(&row.get::<_, String>(0), Some(&region), zone) {
-            routes.push((SshTlsRoute {
+            routes.push((vm, SshTlsRoute {
                 hostname, target: SocketAddrV4::new(lease.address, 22),
                 validity: RouteValidity { from, until },
             }, lease.subnet));
@@ -128,7 +134,7 @@ pub(super) fn managed_routes(
 pub(super) fn routes(
     leases: &HashMap<Uuid, crate::dns::ActiveLease>,
     now: u64,
-) -> Result<Vec<SshTlsRoute>> {
+) -> Result<Vec<(Uuid, SshTlsRoute)>> {
     let regions = crate::networking::settings::regional_ingress()?;
     let mut targets = Vec::new();
     for row in crate::storage::connect()?.query(
@@ -147,11 +153,20 @@ pub(super) fn routes(
         let from = (now / 5 * 5).saturating_sub(5);
         let until = lease.expires_at.min(from.saturating_add(65));
         if until <= now { continue; }
-        targets.push(SshTlsRoute {
+        targets.push((vm, SshTlsRoute {
             hostname: row.get(0),
             target: SocketAddrV4::new(lease.address, 22),
             validity: RouteValidity { from, until },
-        });
+        }));
     }
     Ok(targets)
+}
+
+pub(super) fn route_target(vm: Uuid, hostname: &str, version_addendum: bool) -> crate::route_evidence::Target {
+    crate::route_evidence::Target {
+        kind: if version_addendum { "ssh_version" } else { "ssh_tls" }.into(),
+        listener: hostname.into(),
+        vm,
+        port: 22,
+    }
 }
