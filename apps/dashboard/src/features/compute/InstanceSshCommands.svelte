@@ -46,53 +46,43 @@
   }
 </script>
 
-<div class="ssh-paths">
-  <div class="ssh-card">
+{#snippet card(title, side, command, hostname, note)}
+  <section class="ssh-card" aria-label={t(title)}>
     <div class="ssh-card-heading">
-      <h3>{t('Private SSH')}</h3>
-      {#if privateCommand}
-        <button class="quiet" type="button" onclick={() => copy('private', privateCommand)}>
-          {t(copied === 'private' ? 'Copied' : 'Copy command')}
-        </button>
-      {/if}
+      <h3>{t(title)}</h3>
+      <div class="ssh-card-actions">
+        {#if side === 'public' && versionRoute}
+          <select bind:value={protocol} aria-label={t('Connection command')} onchange={() => copied = copyError = ''}>
+            <option value="ssh">SSH</option>
+            <option value="upload">{t('SCP upload')}</option>
+            <option value="download">{t('SCP download')}</option>
+            <option value="sftp">SFTP</option>
+          </select>
+        {/if}
+        {#if command || hostname}
+          <button class="quiet" type="button" onclick={() => copy(side, command || hostname)}>
+            {t(copied === side ? 'Copied' : command ? 'Copy command' : 'Copy hostname')}
+          </button>
+        {/if}
+      </div>
     </div>
-    {#if privateCommand}
-      <code>{privateCommand}</code>
-      <p class="muted">{t(instance.private_ip ? 'Run this from a network that uses the private DNS resolver and can reach the VM.' : 'Waiting for DHCP')}</p>
-    {:else}
-      <p class="muted">{t('No private SSH hostname is available.')}</p>
+    {#if command || hostname}
+      <code>{command || hostname}</code>
     {/if}
-    {#if copyError === 'private'}<p class="muted" role="status">{t('Select and copy the text manually.')}</p>{/if}
-  </div>
+    <div class="ssh-card-note">
+      {#if note}<p class="muted">{t(note)}</p>{/if}
+      {#if copyError === side}<p class="muted" role="status">{t('Select and copy the text manually.')}</p>{/if}
+    </div>
+  </section>
+{/snippet}
 
-  <div class="ssh-card">
-    <div class="ssh-card-heading">
-      <h3>{t(publicTls && !directPublic ? 'Public SSH over TLS' : 'Public SSH')}</h3>
-      {#if publicHost}
-        <button class="quiet" type="button" onclick={() => copy('public', publicCommand || publicHost)}>
-          {t(copied === 'public' ? 'Copied' : publicCommand ? 'Copy command' : 'Copy hostname')}
-        </button>
-      {/if}
-    </div>
-    {#if versionRoute}
-      <select bind:value={protocol} aria-label={t('Connection command')} onchange={() => copied = copyError = ''}>
-        <option value="ssh">SSH</option>
-        <option value="upload">{t('SCP upload')}</option>
-        <option value="download">{t('SCP download')}</option>
-        <option value="sftp">SFTP</option>
-      </select>
-      <p class="muted">{t('Requires OpenSSH 10.0 or later on your computer.')}</p>
-    {/if}
-    {#if publicHost}
-      <code>{publicCommand || publicHost}</code>
-      {#if !publicCommand}
-        <p class="muted">{t(publicStatus)}</p>
-      {/if}
-    {:else}
-      <p class="muted">{t('No public hostname is assigned.')}</p>
-    {/if}
-    {#if copyError === 'public'}<p class="muted" role="status">{t('Select and copy the text manually.')}</p>{/if}
-  </div>
+<div class="ssh-paths">
+  {@render card('Private SSH', 'private', privateCommand, '', !privateCommand
+    ? 'No private SSH hostname is available.'
+    : instance.private_ip ? 'Run this from a network that uses the private DNS resolver and can reach the VM.' : 'Waiting for DHCP')}
+  {@render card(publicTls && !directPublic ? 'Public SSH over TLS' : 'Public SSH', 'public', publicCommand,
+    publicHost, !publicHost ? 'No public hostname is assigned.' : !publicCommand ? publicStatus
+    : versionRoute ? 'Requires OpenSSH 10.0 or later on your computer.' : '')}
 </div>
 
 <style>
@@ -103,20 +93,24 @@
   }
   .ssh-card {
     display: grid;
-    align-content: start;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
     gap: .6rem;
     min-width: 0;
     padding: .8rem;
     border: 1px solid var(--line);
     border-radius: .55rem;
   }
-  .ssh-card-heading {
+  .ssh-card-heading, .ssh-card-actions {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
     gap: .35rem .6rem;
   }
+  .ssh-card-actions { justify-content: flex-end; }
+  code { grid-row: 2; }
+  .ssh-card-note { grid-row: 3; }
   h3, p { margin: 0; }
   h3 { font-size: 1rem; }
   code {
@@ -125,7 +119,8 @@
     padding: .5rem .65rem;
     border: 1px solid var(--line);
     border-radius: .35rem;
-    overflow-wrap: anywhere;
+    overflow-x: auto;
+    overflow-wrap: normal;
     user-select: all;
   }
 </style>

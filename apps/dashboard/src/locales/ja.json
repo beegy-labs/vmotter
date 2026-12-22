@@ -974,6 +974,7 @@
   "Save this password before leaving this screen. It will not be shown again.": "この画面を閉じる前にパスワードを保存してください。再表示はできません。",
   "Waiting for the VM’s SSH address.": "VM の SSH アドレスを待っています。",
   "Waiting for the VM to be created.": "VM を作成しています。",
+  "Creation continues on the server if you leave this page.": "この画面を離れても、サーバーで VM の作成が続きます。",
   "VM creation failed.": "VM を作成できませんでした。",
   "SSH connection": "SSH 接続",
   "Use a generated initial SSH password.": "自動生成された初期 SSH パスワードを使用してください。",

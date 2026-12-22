@@ -2,7 +2,7 @@
   import MetricStrip from './shared/ui/MetricStrip.svelte';
   import PageHeader from './shared/ui/PageHeader.svelte';
   import InstanceDetails from './features/compute/InstanceDetails.svelte';
-  import { instanceState } from './features/compute/instance-state.js';
+  import { instanceState, launchProgress } from './features/compute/instance-state.js';
   import InstanceTable from './features/compute/InstanceTable.svelte';
   import BalancerForm from './features/networking/BalancerForm.svelte';
   import BalancerTraffic from './features/networking/BalancerTraffic.svelte';
@@ -140,8 +140,8 @@
     return (!taskStatus || instanceState(job) === taskStatus)
       && [job.name, job.host, job.image].some(value => value?.toLowerCase().includes(query));
   }));
-  let readyCount = $derived(standalone.filter((job) => job.status === 'succeeded' && !job.deletion_state).length);
-  let provisioningCount = $derived(standalone.filter((job) => ['queued', 'running'].includes(job.status) && !job.deletion_state).length);
+  let readyCount = $derived(standalone.filter((job) => instanceState(job) === 'Ready').length);
+  let provisioningCount = $derived(standalone.filter((job) => ['Queued', 'Provisioning'].includes(instanceState(job))).length);
   let networkInstance = $derived(standalone.find((job) => job.id === networkInstanceId));
   let images = $derived([...new Set(workers.flatMap((worker) => worker.images))].sort());
   let instanceStatuses = $derived([...new Set([...standalone.map(instanceState), ...(instanceStatus ? [instanceStatus] : [])])]);
@@ -298,7 +298,8 @@
   async function refresh(manual = false) {
     if (!connected || refreshInFlight || busy) return;
     const view = page;
-    const isInstances = ['instances', 'instance-detail', 'instance-metrics'].includes(view);
+    const trackingLaunch = view === 'launch' && !!launch.receipt;
+    const isInstances = trackingLaunch || ['instances', 'instance-detail', 'instance-metrics'].includes(view);
     const isBalancer = ['load-balancers', 'balancer-form', 'balancer-traffic'].includes(view);
     const isNetwork = ['access', 'ssh-keys'].includes(view);
     const path = isInstances ? '/api/instances?include_launches=true'
@@ -317,7 +318,7 @@
       if (!connected) return;
       if (isInstances) {
         instances = rows;
-        if (view === 'instances') await launch.checkReceipt(rows);
+        if (trackingLaunch || view === 'instances') await launch.checkReceipt(rows);
       } else if (isBalancer) balancerGuests = rows;
       else if (isNetwork) networkTargets = rows;
       else jobs = rows;
@@ -372,7 +373,7 @@
   async function openSsh(instance) {
     try {
       SshTerminal ??= (await import('./features/identity/SshTerminal.svelte')).default;
-      if (connected && !projectUser && !readOnly) sshInstance = instance;
+      if (connected && page === 'instance-detail' && networkInstanceId === instance.id && !projectUser && !readOnly) sshInstance = instance;
     } catch (failure) {
       error = failure.message;
     }
@@ -415,14 +416,19 @@
     if (view === 'profile' && !managedAccount) return null;
     if (projectUser) {
       const allowed = readOnly ? ['instance-metrics', 'balancer-traffic', 'profile']
-        : ['instances', 'instance-metrics', 'ssh-keys', 'load-balancers', 'balancer-traffic', 'vks-access', 'profile'];
+        : ['instances', 'instance-detail', 'instance-metrics', 'ssh-keys', 'load-balancers', 'balancer-traffic', 'vks-access', 'profile'];
       if (!allowed.includes(view)) return null;
+    }
+    if (view === 'instance-detail' && params.get('area') === 'manage') {
+      networkInstanceId = params.get('instance');
+      return networkInstanceId ? view : 'instances';
     }
     return consoleArea(view) === params.get('area') ? view : null;
   }
 
   function restoreMonitorPage() {
     if (!connected) return;
+    sshInstance = null;
     const area = new URLSearchParams(window.location.search).get('area');
     if (computing && (!observing || !area || consolePageFromUrl())) {
       page = consolePageFromUrl() ?? (readOnly ? 'instance-metrics' : 'instances');
@@ -472,12 +478,15 @@
   function navigate(destination, load) {
     error = '';
     const url = new URL(window.location.href);
-    const scopeKeys = ['view', 'status', 'q', 'cluster', 'region', 'workload', 'node', 'nodeCluster', 'network', 'vpc', 'subnet', 'port', 'host', 'event', 'layout', 'worker', 'zone', 'site', 'role', 'state', 'offset', 'limit', 'pod', 'tab'];
-    if ((computing || projectUser) && consoleArea(destination)) {
+    const scopeKeys = ['view', 'status', 'q', 'cluster', 'region', 'workload', 'node', 'nodeCluster', 'network', 'vpc', 'subnet', 'port', 'host', 'event', 'layout', 'worker', 'zone', 'site', 'role', 'state', 'offset', 'limit', 'pod', 'tab', 'instance'];
+    const area = consoleArea(destination === 'instance-detail' || destination === 'launch' ? 'instances' : destination);
+    if ((computing || projectUser) && area) {
       for (const key of scopeKeys) url.searchParams.delete(key);
-      url.searchParams.set('area', consoleArea(destination));
+      url.searchParams.set('area', area);
       url.searchParams.set('view', destination);
-      if (url.href !== window.location.href) history.pushState(history.state, '', url);
+      if (destination === 'instance-detail') url.searchParams.set('instance', networkInstanceId);
+      if (page === 'launch' || (page === 'instance-detail' && destination === 'instances')) history.replaceState(history.state, '', url);
+      else if (url.href !== window.location.href) history.pushState(history.state, '', url);
     } else if (hasMonitorRoute(destination)) {
       for (const key of scopeKeys) url.searchParams.delete(key);
       const scopes = {
@@ -635,7 +644,7 @@
   const launch = createLaunchModel(api, navigate, refresh, workspace);
   const launchedVm = $derived(standalone.find(vm => vm.id === launch.receipt?.id));
   $effect(() => {
-    if (page !== 'instances') launch.dismissReceipt();
+    if (page !== 'instances' && page !== 'launch') launch.dismissReceipt();
     if (page !== 'launch') launch.resetRequest();
   });
 
@@ -716,27 +725,36 @@
 {:else}
   <Workspace surface={ui.surface} {readOnly} {projectUser} {managedAccount} {page} titles={pageTitles} select={selectWorkspacePage} {t} {signOut} {busy} {languagePicker}>
       {#if error}<p class="error" role="alert">{t(error, { min: passwordMin, max: passwordMax })}</p>{/if}
-      {#if page === 'instances'}
+      {#if page === 'instances' || (page === 'launch' && launch.receipt)}
         <PageHeader>
-          <h1>{t('Instances')}</h1>
-          <button type="button" class="primary" onclick={launch.launch}>{t("Launch instance")}</button>
+          {#if page === 'launch'}
+            <h1>{t('Provisioning')} · {launch.receipt.name}</h1>
+            <button type="button" class="secondary" onclick={() => navigate('instances')}>{t('Back to instances')}</button>
+          {:else}
+            <h1>{t('Instances')}</h1>
+            <button type="button" class="primary" disabled={busy} onclick={launch.launch}>{t("Launch instance")}</button>
+          {/if}
         </PageHeader>
         {#if launch.receipt}
+          {@const progress = launchProgress(launchedVm)}
           <section class="panel initial-login" aria-labelledby="initial-login-title">
             <div class="panel-heading">
               <h2 id="initial-login-title">{t('Initial SSH login')} · {launch.receipt.name}</h2>
-              <button type="button" class="secondary" onclick={launch.dismissReceipt}>{t('Close')}</button>
+              {#if page === 'instances'}
+                <button type="button" class="secondary" onclick={launch.dismissReceipt}>{t('Close')}</button>
+              {/if}
             </div>
             <div aria-live="polite">
               {#if launch.receipt.status === 'failed'}
                 <p class="error">{t('VM creation failed.')}</p>
-              {:else if launchedVm?.status === 'succeeded'}
+              {:else if progress}
+                <div role="status">
+                  <progress aria-label={t('Provisioning')}></progress>
+                  <p>{t(progress)}</p>
+                  <p class="muted">{t('Creation continues on the server if you leave this page.')}</p>
+                </div>
+              {:else if launchedVm}
                 <InstanceSshCommands instance={launchedVm} method={launch.receipt.method} {t} />
-                {#if !projectUser && launchedVm.managed_ssh && launchedVm.private_ip}
-                  <div><button class="secondary" type="button" onclick={() => openSsh(launchedVm)}>{t('Open browser SSH')}</button></div>
-                {/if}
-              {:else}
-                <p>{t('Waiting for the VM to be created.')}</p>
               {/if}
               {#if launch.receipt.password}
                 <label>{t('Initial SSH password')}
@@ -747,22 +765,24 @@
             </div>
           </section>
         {/if}
-        <MetricStrip>
-          <div><dt>{t('All instances')}</dt><dd>{standalone.length}</dd></div>
-          <div><dt>{t('Ready')}</dt><dd>{readyCount}</dd></div>
-          <div><dt>{t('Provisioning')}</dt><dd>{provisioningCount}</dd></div>
-        </MetricStrip>
-        <section class="panel" aria-label={t('All instances')}>
-          <div class="list-toolbar">
-            <input class="instance-search" type="search" aria-label={t('Search instances')} placeholder={t('Search by name or address')} bind:value={instanceSearch} />
-            <select aria-label={t('Filter by status')} bind:value={instanceStatus}>
-              <option value="">{t('All statuses')}</option>
-              {#each instanceStatuses as status (status)}<option value={status}>{t(status)}</option>{/each}
-            </select>
-            <button type="button" class="secondary" onclick={() => refresh(true)} disabled={refreshing}>{t('Refresh')}</button>
-          </div>
-          <InstanceTable rows={visibleInstances} manage allowSsh={!projectUser} {t} {adminSurface} {showDetails} {openSsh} {askDelete} {retry} {busy} {standalone} bind:instanceSearch bind:instanceStatus />
-        </section>
+        {#if page === 'instances'}
+          <MetricStrip>
+            <div><dt>{t('All instances')}</dt><dd>{standalone.length}</dd></div>
+            <div><dt>{t('Ready')}</dt><dd>{readyCount}</dd></div>
+            <div><dt>{t('Provisioning')}</dt><dd>{provisioningCount}</dd></div>
+          </MetricStrip>
+          <section class="panel" aria-label={t('All instances')}>
+            <div class="list-toolbar">
+              <input class="instance-search" type="search" aria-label={t('Search instances')} placeholder={t('Search by name or address')} bind:value={instanceSearch} />
+              <select aria-label={t('Filter by status')} bind:value={instanceStatus}>
+                <option value="">{t('All statuses')}</option>
+                {#each instanceStatuses as status (status)}<option value={status}>{t(status)}</option>{/each}
+              </select>
+              <button type="button" class="secondary" onclick={() => refresh(true)} disabled={refreshing}>{t('Refresh')}</button>
+            </div>
+            <InstanceTable rows={visibleInstances} manage {t} {adminSurface} {showDetails} {askDelete} {retry} {busy} {standalone} bind:instanceSearch bind:instanceStatus />
+          </section>
+        {/if}
       {:else if page === 'instance-metrics' && computing}
         <PageHeader>
           <div><h1>{t(pageTitles['instance-metrics'])}</h1>
@@ -782,7 +802,7 @@
       {:else if page === 'instance-detail'}
         <InstanceDetails allowSsh={!projectUser} {api} {t} {ui} {networkInstance} {networkInstanceId} {navigate} {refresh} {openSsh} {askDelete} {busy} />
       {:else if page === 'launch'}
-        <LaunchInstance managedOnly={projectUser} {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} subnets={launch.subnets} bind:subnetId={launch.subnetId} {dnsNamespace} bind:page canSubmit={launch.canSubmit} resetRequest={launch.resetRequest} bind:method={launch.method} bind:keyId={launch.keyId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
+        <LaunchInstance managedOnly={projectUser} {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} subnets={launch.subnets} bind:subnetId={launch.subnetId} {dnsNamespace} back={() => navigate('instances')} canSubmit={launch.canSubmit} resetRequest={launch.resetRequest} bind:method={launch.method} bind:keyId={launch.keyId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
       {:else if page === 'worker-group'}
         <WorkerGroup monitorCapabilities={ui?.monitor_capabilities} {api} {t} historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
       {:else if page === 'vks-access'}
@@ -855,7 +875,7 @@
           {#if jobs.length && !filteredTasks.length}
             <p class="empty muted">{t('No matching resources')}</p>
           {:else}
-            <InstanceTable rows={filteredTasks} manage={false} {t} {adminSurface} {showDetails} {openSsh} {askDelete} {retry} {busy} {standalone} bind:instanceSearch bind:instanceStatus />
+            <InstanceTable rows={filteredTasks} manage={false} {t} {adminSurface} {showDetails} {askDelete} {retry} {busy} {standalone} bind:instanceSearch bind:instanceStatus />
           {/if}
         </section>
       {:else if page === 'nodes'}

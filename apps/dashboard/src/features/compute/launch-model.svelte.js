@@ -1,3 +1,5 @@
+import { launchProgress } from './instance-state.js';
+
 export function createLaunchModel(api, navigate, refresh, workspace) {
   let launchKeySettings = $state(null);
   let templates = $state(null);
@@ -27,7 +29,7 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
 
   async function create(event) {
     event.preventDefault();
-    if (workspace.busy || !selectedTemplate || (workspace.projectUser && !subnetId) || !canSubmit) return;
+    if (receipt || workspace.busy || !selectedTemplate || (workspace.projectUser && !subnetId) || !canSubmit) return;
     workspace.busy = true;
     workspace.error = '';
     const publish = !subnetId && !internalOnly && publishHttp && workspace.domainSettings?.cloudflare_enabled && workspace.domainSettings.public_vm_https;
@@ -53,7 +55,7 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
           public_http_port: publish ? publicHttpPort : undefined
         })
       });
-      if (!workspace.connected) return;
+      if (!workspace.connected || !['launch', 'instances'].includes(workspace.page)) return;
       receipt = {
         id: job.id, name: job.name, method: submittedMethod, status: job.status,
         password: job.status === 'failed' || submittedMethod === 'key' ? '' : job.initial_password ?? submittedPassword
@@ -61,7 +63,7 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
       resetRequest();
       name = '';
       publishHttp = false;
-      navigate('instances');
+      if (job.status === 'failed' && workspace.page === 'launch') navigate('instances');
     } catch (failure) {
       workspace.error = failure.message;
     } finally {
@@ -72,12 +74,20 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
 
   async function checkReceipt(rows) {
     const id = receipt?.id;
-    if (!id || ['failed', 'succeeded'].includes(receipt.status)) return;
-    const job = rows.find(row => row.id === id) ??
+    if (!id || receipt.status === 'failed') return;
+    if (workspace.page === 'instances' && receipt.status === 'succeeded') return;
+    const instance = rows.find(row => row.id === id);
+    const job = instance ??
       await api(`/api/instance-launches/${id}`, { signal: AbortSignal.timeout(5000), cache: 'no-store' });
     if (receipt?.id !== id) return;
     receipt.status = job.status;
-    if (job.status === 'failed') receipt.password = '';
+    if (job.status === 'failed' || job.deletion_state) {
+      receipt.password = '';
+      if (job.deletion_state) dismissReceipt();
+      if (workspace.page === 'launch') navigate('instances');
+    } else if (workspace.page === 'launch' && instance && !launchProgress(instance)) {
+      navigate('instances');
+    }
   }
 
   async function loadLaunchKeys() {
@@ -104,6 +114,7 @@ export function createLaunchModel(api, navigate, refresh, workspace) {
   }
 
   function launch() {
+    if (workspace.busy) return;
     publicHttpPort = workspace.domainSettings?.http_port ?? 80;
     internalOnly = false;
     dismissReceipt();

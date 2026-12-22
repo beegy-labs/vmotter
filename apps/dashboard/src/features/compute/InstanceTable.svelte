@@ -1,5 +1,5 @@
 <script>
-  let { rows, manage, allowSsh = true, t, adminSurface, showDetails, openSsh, askDelete, retry, busy, standalone, instanceSearch = $bindable(), instanceStatus = $bindable() } = $props();
+  let { rows, manage, t, adminSurface, showDetails, askDelete, retry, busy, standalone, instanceSearch = $bindable(), instanceStatus = $bindable() } = $props();
   import { instanceState } from './instance-state.js';
   const nameCounts = $derived(standalone.reduce((counts, job) => {
     counts.set(job.name, (counts.get(job.name) ?? 0) + 1);
@@ -19,6 +19,7 @@
       </tr></thead>
       <tbody>
         {#each rows as job (job.id)}
+          {@const state = instanceState(job)}
           <tr role={manage ? 'row' : undefined}>
             <td class="instance-name" role="cell">
               {#if manage}
@@ -40,9 +41,9 @@
               {/if}
             </td>
             <td class="instance-state" role="cell">
-              <span class="pill status-pill" class:green={instanceState(job) === 'Ready'}
-                class:failed={['Failed', 'Deletion failed'].includes(instanceState(job))}>
-                {t(instanceState(job))}
+              <span class="pill status-pill" class:green={state === 'Ready'}
+                class:failed={['Failed', 'Deletion failed', 'Policy application failed', 'Public SSH listener is not configured on the Edge.'].includes(state)}>
+                {t(state)}
               </span>
               {#if !manage}
                 {@const attempts = job.deletion_state ? job.deletion_attempts : job.creation_attempts}
@@ -54,9 +55,6 @@
             </td>
             <td class="instance-actions" role="cell">
               <div class="action-list">
-                {#if allowSsh && manage && !job.deletion_state && job.managed_ssh}
-                  <button class="secondary" type="button" onclick={() => openSsh(job)} disabled={!job.private_ip} title={job.private_ip ? undefined : t('A private DHCP address is required')}>{t('Open browser SSH')}</button>
-                {/if}
                 {#if manage && job.result?.id && (!job.deletion_state || job.deletion_state === 'failed')}
                   <button class="quiet danger-text" type="button" onclick={() => askDelete(job)} disabled={busy}>{t(job.deletion_state === 'failed' ? 'Retry deletion' : 'Delete')}</button>
                 {/if}

@@ -1,11 +1,11 @@
 <script>
   import PageHeader from '../../shared/ui/PageHeader.svelte';
-  let { managedOnly = false, t, busy, create, vmNameMax, vmNamePattern, templates, error, loadTemplates, launchKeySettings, canSubmit, resetRequest, openLaunchKeys, domainSettings, selectedTemplate, dnsNamespace, subnets, subnetId = $bindable(), page = $bindable(), method = $bindable(), keyId = $bindable(), name = $bindable(), templateId = $bindable(), internalOnly = $bindable(), publishHttp = $bindable(), publicHttpPort = $bindable() } = $props();
+  let { managedOnly = false, t, busy, create, vmNameMax, vmNamePattern, templates, error, loadTemplates, launchKeySettings, canSubmit, resetRequest, openLaunchKeys, domainSettings, selectedTemplate, dnsNamespace, subnets, subnetId = $bindable(), back, method = $bindable(), keyId = $bindable(), name = $bindable(), templateId = $bindable(), internalOnly = $bindable(), publishHttp = $bindable(), publicHttpPort = $bindable() } = $props();
 </script>
 
 <PageHeader>
   <h1>{t('Launch instance')}</h1>
-  <button type="button" class="secondary" onclick={() => (page = 'instances')}>{t("Back to instances")}</button>
+  <button type="button" class="secondary" onclick={back}>{t("Back to instances")}</button>
 </PageHeader>
 <form class="launch-layout" onsubmit={create} oninput={resetRequest}>
   <section class="panel">

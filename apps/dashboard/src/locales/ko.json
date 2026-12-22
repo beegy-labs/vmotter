@@ -974,6 +974,7 @@
   "Save this password before leaving this screen. It will not be shown again.": "이 화면을 떠나기 전에 비밀번호를 복사해 보관하세요. 다시 볼 수 없습니다.",
   "Waiting for the VM’s SSH address.": "VM의 SSH 접속 주소를 기다리고 있습니다.",
   "Waiting for the VM to be created.": "VM을 생성하고 있습니다.",
+  "Creation continues on the server if you leave this page.": "이 화면을 나가도 서버에서 VM 생성이 계속됩니다.",
   "VM creation failed.": "VM을 생성하지 못했습니다.",
   "SSH connection": "SSH 접속",
   "Use a generated initial SSH password.": "자동 생성한 초기 SSH 비밀번호를 사용하세요.",

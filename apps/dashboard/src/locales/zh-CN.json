@@ -974,6 +974,7 @@
   "Save this password before leaving this screen. It will not be shown again.": "离开此页面前请保存密码。密码将无法再次查看。",
   "Waiting for the VM’s SSH address.": "正在等待虚拟机的 SSH 地址。",
   "Waiting for the VM to be created.": "正在创建虚拟机。",
+  "Creation continues on the server if you leave this page.": "离开此页面后，服务器将继续创建虚拟机。",
   "VM creation failed.": "虚拟机创建失败。",
   "SSH connection": "SSH 连接",
   "Use a generated initial SSH password.": "请使用自动生成的初始 SSH 密码。",
