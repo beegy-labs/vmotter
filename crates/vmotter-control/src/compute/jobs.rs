@@ -1,7 +1,7 @@
 use crate::storage::connect;
 use anyhow::{Context, Result, ensure};
 use postgres::{Client, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -12,6 +12,18 @@ pub(crate) const UNASSIGNED_WORKER: &str = "auto";
 pub(crate) const DEFAULT_PROJECT: &str = "default";
 const JOB_LOCK_SEED: i64 = 45170;
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct InitialGuestLogin {
+    pub(crate) key_id: Option<Uuid>,
+    pub(crate) seed: vmotter_worker::InitialSsh,
+}
+
+impl std::fmt::Debug for InitialGuestLogin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("InitialGuestLogin").finish_non_exhaustive()
+    }
+}
+
 #[derive(Serialize)]
 pub struct Job {
     pub(crate) id: Uuid,
@@ -19,6 +31,8 @@ pub struct Job {
     request_id: Uuid,
     pub(crate) host: String,
     pub(crate) name: String,
+    #[serde(skip)]
+    worker_name: Option<String>,
     pub(crate) image: String,
     pub(crate) template_id: Option<Uuid>,
     pub(crate) worker_release_id: Option<String>,
@@ -26,6 +40,8 @@ pub struct Job {
     pub(crate) monitoring_slot: Option<i32>,
     pub(crate) network_port_id: Option<Uuid>,
     pub(crate) ssh_tls_enabled: bool,
+    #[serde(skip)]
+    pub(crate) initial_guest_login: Option<InitialGuestLogin>,
     pub(crate) worker_node_uid: Option<String>,
     pub(crate) worker_node_ready: bool,
     worker_node_error: Option<String>,
@@ -53,7 +69,9 @@ pub struct Job {
 
 impl Job {
     pub(crate) fn worker_vm_name(&self) -> std::borrow::Cow<'_, str> {
-        if self.project_id == DEFAULT_PROJECT || self.worker_group_id.is_some() {
+        if let Some(name) = &self.worker_name {
+            name.into()
+        } else if self.project_id == DEFAULT_PROJECT || self.worker_group_id.is_some() {
             (&self.name).into()
         } else {
             format!("p-{}", self.id.simple()).into()
@@ -87,6 +105,7 @@ impl From<Row> for Job {
             request_id: row.get("request_id"),
             host: row.get("host"),
             name: row.get("name"),
+            worker_name: row.get("worker_name"),
             image: row.get("image"),
             template_id: row.get("template_id"),
             worker_release_id: row.get("worker_release_id"),
@@ -94,6 +113,7 @@ impl From<Row> for Job {
             monitoring_slot: row.get("monitoring_slot"),
             network_port_id: row.get("network_port_id"),
             ssh_tls_enabled: row.get("ssh_tls_enabled"),
+            initial_guest_login: row.get::<_, Option<postgres::types::Json<_>>>("initial_guest_login").map(|value| value.0),
             worker_node_uid: row.get("worker_node_uid"),
             worker_node_ready: row.get("worker_node_ready"),
             worker_node_error: row.get("worker_node_error"),
@@ -152,6 +172,8 @@ pub(crate) struct LaunchOptions {
     pub(crate) monitoring_slot: Option<i32>,
     pub(crate) public_zone: Option<String>,
     pub(crate) gateway_hostnames: std::collections::BTreeSet<String>,
+    pub(crate) initial_guest_login: Option<InitialGuestLogin>,
+    pub(crate) unique_worker_name: bool,
     pub(crate) public_http_port: Option<u16>,
 }
 
@@ -225,10 +247,12 @@ pub(crate) fn queue_sized_in(
         })
         .context("could not allocate a public hostname outside the configured VKS Gateways")?;
     let public_http_port = options.public_http_port.map(i32::from);
+    let initial_guest_login = options.initial_guest_login.as_ref().map(postgres::types::Json);
+    let worker_name = options.unique_worker_name.then(|| format!("vm-{}", id.simple()));
     let inserted = transaction.execute(
         "INSERT INTO vmotter.jobs (id, request_id, host, name, image, vcpus, memory_mib, automatic, lan,
-         private_dns_label, public_dns_label, public_hostname, public_http_port, dns_region, template_id, worker_release_id, root_disk_gib, data_disk_gib, worker_group_id, monitoring_slot, internal_only, project_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+         private_dns_label, public_dns_label, public_hostname, public_http_port, dns_region, template_id, worker_release_id, root_disk_gib, data_disk_gib, worker_group_id, monitoring_slot, internal_only, project_id, initial_guest_login, worker_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
          ON CONFLICT (request_id) DO NOTHING",
         &[
             &id,
@@ -253,6 +277,8 @@ pub(crate) fn queue_sized_in(
             &options.monitoring_slot,
             &options.internal_only,
             &project,
+            &initial_guest_login,
+            &worker_name,
         ],
     )?;
     if inserted != 0
@@ -505,7 +531,7 @@ pub(crate) fn list_project_instances(project: &str, include_launches: bool) -> R
             "SELECT * FROM vmotter.jobs
              WHERE project_id=$1 AND monitoring_slot IS NULL AND worker_release_id IS NULL AND worker_group_id IS NULL
                 AND ((status = 'succeeded' AND result ? 'id' AND deletion_state IS DISTINCT FROM 'deleted')
-                OR ($2 AND template_id IS NOT NULL AND status IN ('queued', 'running', 'failed')
+                OR ($2 AND template_id IS NOT NULL AND status IN ('queued', 'running')
                     AND created_at >= now() - interval '1 day'))
              ORDER BY created_at DESC, id DESC",
             &[&project, &include_launches],

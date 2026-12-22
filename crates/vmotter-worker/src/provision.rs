@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -34,6 +35,8 @@ struct Reservation {
     ssh_key_generation: i64,
     #[serde(default)]
     ssh_device_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_ssh: Option<crate::InitialSsh>,
 }
 
 fn legacy_profile() -> String {
@@ -220,7 +223,7 @@ pub fn create_with_network_policy(
     ssh_device_keys: &[String],
     internal_only_gateway: Option<std::net::Ipv4Addr>,
 ) -> Result<Instance> {
-    create_vm(
+    create_with_guest_login(
         name,
         image,
         storage,
@@ -233,6 +236,7 @@ pub fn create_with_network_policy(
         ssh_key_generation,
         ssh_device_keys,
         internal_only_gateway,
+        None,
         None,
         None,
     )
@@ -253,7 +257,7 @@ pub fn create_on_bridge(
     ssh_key_generation: i64,
     ssh_device_keys: &[String],
 ) -> Result<Instance> {
-    create_vm(
+    create_with_guest_login(
         name,
         image,
         storage,
@@ -268,10 +272,11 @@ pub fn create_on_bridge(
         None,
         Some((policy, interface)),
         management_network.map(|_| management_routes),
+        None,
     )
 }
 
-fn create_vm(
+pub fn create_with_guest_login(
     name: &str,
     image: &Path,
     storage: &Path,
@@ -286,7 +291,12 @@ fn create_vm(
     internal_only_gateway: Option<std::net::Ipv4Addr>,
     bridge_policy: Option<(&Path, &str)>,
     management_routes: Option<&[crate::ManagementRoute]>,
+    mut initial_ssh: Option<crate::InitialSsh>,
 ) -> Result<Instance> {
+    if let Some(login) = &mut initial_ssh {
+        ensure!(ssh_device_keys.is_empty() && ssh_key_generation == 0, "initial guest login cannot use managed device key synchronization");
+        login.validate()?;
+    }
     ensure!(
         ssh_key_generation >= 0 && (ssh_user_ca.is_some() || ssh_device_keys.is_empty()),
         "registered device keys require managed SSH"
@@ -371,6 +381,7 @@ fn create_vm(
                 ssh_user_ca: ssh_user_ca.clone(),
                 ssh_key_generation,
                 ssh_device_keys,
+                initial_ssh: initial_ssh.clone(),
             },
             true,
         ),
@@ -384,8 +395,9 @@ fn create_vm(
             && reserved.management_routes.as_deref() == management_routes
             && reserved.size == size
             && reserved.lan_network.as_deref() == lan_network
-            && reserved.internal_only_gateway == internal_only_gateway,
-        "instance already reserved with a different image, OS profile, network, or size"
+            && reserved.internal_only_gateway == internal_only_gateway
+            && reserved.initial_ssh == initial_ssh,
+        "instance already reserved with different provisioning settings"
     );
 
     let host_lock = OpenOptions::new()
@@ -465,12 +477,13 @@ fn create_vm(
         ));
     }
     if new_reservation {
-        let staging = directory.join("instance.tmp");
-        fs::write(&staging, serde_json::to_vec(&reserved)?)?;
-        fs::rename(staging, &identity)?;
+        let mut staging = tempfile::NamedTempFile::new_in(&directory)?;
+        staging.write_all(&serde_json::to_vec(&reserved)?)?;
+        staging.as_file().sync_all()?;
+        staging.persist(&identity)?;
     }
 
-    let seed_arg = if reserved.ssh_user_ca.is_some() || network_config.is_some() {
+    let seed_arg = if reserved.initial_ssh.is_some() || reserved.ssh_user_ca.is_some() || network_config.is_some() {
         let seed = crate::ssh::guest_seed(
             &directory,
             id,
@@ -478,6 +491,7 @@ fn create_vm(
             network_config.as_deref(),
             reserved.ssh_key_generation,
             &reserved.ssh_device_keys,
+            reserved.initial_ssh.as_ref(),
         )?;
         Some(format!(
             "path={},device=cdrom,readonly=on",

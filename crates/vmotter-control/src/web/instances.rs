@@ -86,6 +86,8 @@ pub(super) struct JobView {
     can_edit_dns: bool,
     private_ip: Option<std::net::Ipv4Addr>,
     managed_ssh: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_ssh: Option<&'static str>,
     device_certificate_ssh: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     direct_ssh: Option<Vec<DirectSshPath>>,
@@ -331,6 +333,10 @@ async fn job_views(
                     .and_then(|port| managed_regions.get(&port))
                     .and_then(|region| super::public_ssh::hostname(&job.public_dns_label, Some(region), app.config.cloudflare_zone.as_deref()));
                 JobView {
+                    initial_ssh: job.initial_guest_login.as_ref().map(|login| match login.seed {
+                        vmotter_worker::InitialSsh::Key { .. } => "key",
+                        vmotter_worker::InitialSsh::Password { .. } => "password",
+                    }),
                     managed_ssh: has_ssh_host_key && (job.network_port_id.is_none() || job.worker_release_id.is_some()),
                     device_certificate_ssh,
                     direct_ssh: None,

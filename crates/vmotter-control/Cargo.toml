@@ -14,6 +14,7 @@ serde_json.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 subtle = "2"
 sha2 = "0.10"
+sha-crypt = { version = "0.5", features = ["simple"] }
 chacha20poly1305 = "0.10"
 
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }

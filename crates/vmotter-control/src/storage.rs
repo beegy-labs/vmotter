@@ -60,6 +60,8 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/067_observation_direct_traffic.sql"))?;
     transaction.batch_execute(include_str!("../migrations/068_observation_audit_fields.sql"))?;
     transaction.batch_execute(include_str!("../migrations/069_observation_traffic_routes.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/070_initial_guest_login.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/071_instance_worker_name.sql"))?;
     transaction.commit()?;
     Ok(())
 }

@@ -205,7 +205,8 @@ pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobCl
             jobs::assign_worker(client, job, worker)?;
         }
         let percent = crate::compute::allocation::worker_cpu_allocation(client, &job.host)?;
-        let sync_legacy_keys = job.network_port_id.is_none() || job.worker_release_id.is_some();
+        let sync_legacy_keys = job.initial_guest_login.is_none()
+            && (job.network_port_id.is_none() || job.worker_release_id.is_some());
         let keys = (app.managed_ssh.is_some() && job.project_id == jobs::DEFAULT_PROJECT && sync_legacy_keys)
             .then(device_keys::snapshot)
             .transpose()?;
@@ -391,7 +392,13 @@ async fn execute(
             .context("worker has no configured LAN network")?;
         args.extend(["--lan-network", lan]);
     }
-    let output = worker_command(config, worker, &args, 180).await?;
+    let output = if let Some(login) = &job.initial_guest_login {
+        args.push("--initial-ssh-stdin");
+        let input = serde_json::to_vec(&login.seed)?;
+        worker_transport::worker_command_with_input(config, worker, &args, 180, Some(&input)).await?
+    } else {
+        worker_command(config, worker, &args, 180).await?
+    };
     let result: Value = serde_json::from_slice(&output).context("decode worker VM result")?;
     let vm = result["id"]
         .as_str()

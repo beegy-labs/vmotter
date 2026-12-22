@@ -961,5 +961,17 @@
   "Last backup completed": "最近备份完成时间",
   "Backup capture started": "备份采集开始时间",
   "Last restore test": "最近恢复演练",
-  "Verified recovery point": "已验证的恢复时间点"
+  "Verified recovery point": "已验证的恢复时间点",
+  "Initial SSH login": "初始 SSH 登录方式",
+  "Generated password": "自动生成密码",
+  "Registered SSH key": "已注册的 SSH 密钥",
+  "A password is generated for ubuntu and shown only on the creation screen.": "系统将为 ubuntu 用户生成 SSH 密码，并在创建完成页面仅显示一次。",
+  "Initial SSH password": "初始 SSH 密码",
+  "Save this password before leaving this screen. It will not be shown again.": "离开此页面前请保存密码。密码将无法再次查看。",
+  "Waiting for the VM’s SSH address.": "正在等待虚拟机的 SSH 地址。",
+  "Waiting for the VM to be created.": "正在创建虚拟机。",
+  "VM creation failed.": "虚拟机创建失败。",
+  "SSH connection": "SSH 连接",
+  "Use a generated initial SSH password.": "请使用自动生成的初始 SSH 密码。",
+  "Select a registered SSH key.": "请选择已注册的 SSH 密钥。"
 }

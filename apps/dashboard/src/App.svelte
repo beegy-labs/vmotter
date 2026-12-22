@@ -25,7 +25,6 @@
   import NetworkEvidence from './features/networking/NetworkEvidence.svelte';
   import InternalNetwork from './features/networking/InternalNetwork.svelte';
   import DeviceKeys from './features/identity/DeviceKeys.svelte';
-  import SshAccess from './features/identity/SshAccess.svelte';
   import Workspace from './app/Workspace.svelte';
   import { canOpenAdminPage, consoleArea, hasMonitorRoute, managementPage, managementView, monitorRoute, writeMonitorRoute } from './app/admin-navigation.js';
   import { pageTitles } from './app/admin-navigation.js';
@@ -80,7 +79,7 @@
   let instanceSearch = $state('');
   let instanceStatus = $state('');
   let networkInstanceId = $state(null);
-  let standalone = $derived(instances.filter(vm => !vm.worker_release_id && !vm.worker_group_id));
+  let standalone = $derived(instances.filter(vm => vm.status !== 'failed' && !vm.worker_release_id && !vm.worker_group_id));
   let taskSearch = $state('');
   let taskStatus = $state('');
   let selectedInstance = $state(null);
@@ -116,7 +115,6 @@
   let region = $state('');
   let cloudflareEnabled = $state(false);
   let sshInstance = $state(null);
-  let sshAccessInstanceId = $state('');
   let SshTerminal = $state(null);
   let error = $state('');
   let initializing = $state(true);
@@ -164,6 +162,8 @@
     return request(path, options, t, () => {
       connected = false;
       role = null;
+      launch.dismissReceipt();
+      launch.resetRequest();
       launchKeyDialog?.close();
       deleteDialog?.close();
       selectedInstance = null;
@@ -240,6 +240,8 @@
     busy = true;
     try {
       await api('/api/logout', { method: 'POST' });
+      launch.dismissReceipt();
+      launch.resetRequest();
       connected = false;
       role = null;
       sshInstance = null;
@@ -312,8 +314,10 @@
     try {
       const rows = await api(path, { signal: AbortSignal.timeout(15000), cache: 'no-store' });
       if (!connected) return;
-      if (isInstances) instances = rows;
-      else if (isBalancer) balancerGuests = rows;
+      if (isInstances) {
+        instances = rows;
+        if (view === 'instances') await launch.checkReceipt(rows);
+      } else if (isBalancer) balancerGuests = rows;
       else if (isNetwork) networkTargets = rows;
       else jobs = rows;
     } catch (failure) {
@@ -437,7 +441,6 @@
   function loadPage(destination) {
     if (computing) {
       if (['load-balancers', 'balancer-traffic'].includes(destination)) balancers.openLoadBalancers();
-      if (destination === 'ssh-keys') sshAccessInstanceId = '';
       if (['instances', 'instance-metrics', 'ssh-keys'].includes(destination)) void refresh();
     }
     if (!management) return;
@@ -629,12 +632,26 @@
   };
   const balancers = createBalancerModel(api, navigate, refresh, workspace);
   const launch = createLaunchModel(api, navigate, refresh, workspace);
+  const launchedVm = $derived(standalone.find(vm => vm.id === launch.receipt?.id));
+  $effect(() => {
+    if (page !== 'instances') launch.dismissReceipt();
+    if (page !== 'launch') launch.resetRequest();
+  });
 
   onMount(() => {
     void initializeDashboard();
     window.addEventListener('popstate', restoreMonitorPage);
+    function clearLaunchSecrets() {
+      launch.resetRequest();
+      launch.dismissReceipt();
+    }
+    window.addEventListener('pagehide', clearLaunchSecrets);
     const timer = setInterval(refresh, 2500);
-    return () => { clearInterval(timer); window.removeEventListener('popstate', restoreMonitorPage); };
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('popstate', restoreMonitorPage);
+      window.removeEventListener('pagehide', clearLaunchSecrets);
+    };
   });
 </script>
 
@@ -703,6 +720,36 @@
           <h1>{t('Instances')}</h1>
           <button type="button" class="primary" onclick={launch.launch}>{t("Launch instance")}</button>
         </PageHeader>
+        {#if launch.receipt}
+          <section class="panel initial-login" aria-labelledby="initial-login-title">
+            <div class="panel-heading">
+              <h2 id="initial-login-title">{t('Initial SSH login')} · {launch.receipt.name}</h2>
+              <button type="button" class="secondary" onclick={launch.dismissReceipt}>{t('Close')}</button>
+            </div>
+            <div aria-live="polite">
+              {#if launch.receipt.status === 'failed'}
+                <p class="error">{t('VM creation failed.')}</p>
+              {:else if launchedVm?.status === 'succeeded'}
+                {#if launchedVm.private_ip}
+                  <code>{launch.receipt.method === 'password' ? 'ssh' : 'ssh -i /path/to/key'} ubuntu@{launchedVm.private_ip}</code>
+                  {#if !projectUser && launchedVm.managed_ssh}
+                    <div><button class="secondary" type="button" onclick={() => openSsh(launchedVm)}>{t('Open browser SSH')}</button></div>
+                  {/if}
+                {:else}
+                  <p>{t('Waiting for the VM’s SSH address.')}</p>
+                {/if}
+              {:else}
+                <p>{t('Waiting for the VM to be created.')}</p>
+              {/if}
+              {#if launch.receipt.password}
+                <label>{t('Initial SSH password')}
+                  <input readonly autocomplete="off" spellcheck="false" value={launch.receipt.password} />
+                </label>
+                <p>{t('Save this password before leaving this screen. It will not be shown again.')}</p>
+              {/if}
+            </div>
+          </section>
+        {/if}
         <MetricStrip>
           <div><dt>{t('All instances')}</dt><dd>{standalone.length}</dd></div>
           <div><dt>{t('Ready')}</dt><dd>{readyCount}</dd></div>
@@ -736,9 +783,9 @@
           {#key chosenMetricVM.id}<InstanceMetrics monitorCapabilities={ui?.monitor_capabilities} windows={ui?.history_windows_hours} id={chosenMetricVM.id} {api} {t} standalone />{/key}
         {:else}<p class="empty muted">{t('No instances yet.')}</p>{/if}
       {:else if page === 'instance-detail'}
-        <InstanceDetails allowSsh={!projectUser} {api} {t} {ui} {networkInstance} {networkInstanceId} {navigate} {refresh} {openSsh} {askDelete} {busy} bind:sshAccessInstanceId />
+        <InstanceDetails allowSsh={!projectUser} {api} {t} {ui} {networkInstance} {networkInstanceId} {navigate} {refresh} {openSsh} {askDelete} {busy} />
       {:else if page === 'launch'}
-        <LaunchInstance managedOnly={projectUser} {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} subnets={launch.subnets} bind:subnetId={launch.subnetId} {dnsNamespace} bind:page bind:requestId={launch.requestId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
+        <LaunchInstance managedOnly={projectUser} {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} subnets={launch.subnets} bind:subnetId={launch.subnetId} {dnsNamespace} bind:page canSubmit={launch.canSubmit} resetRequest={launch.resetRequest} bind:method={launch.method} bind:keyId={launch.keyId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
       {:else if page === 'worker-group'}
         <WorkerGroup monitorCapabilities={ui?.monitor_capabilities} {api} {t} historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
       {:else if page === 'vks-access'}
@@ -864,7 +911,7 @@
         <PageHeader><h1>{t('Port verification')}</h1></PageHeader>
         <NetworkEvidence {api} {t} manage />
       {:else if page === 'ssh-keys'}
-        <SshAccess {api} {t} instances={networkTargets} managedOnly={projectUser} bind:id={sshAccessInstanceId} />
+        <DeviceKeys {api} {t} instances={networkTargets.filter(vm => vm.device_certificate_ssh)} />
       {:else if page === 'patch-notes' && management}
         {@render deferredView(() => import('./features/patch-notes/PatchNotes.svelte'), { api, t })}
       {:else if page === 'account' || page === 'profile'}
@@ -938,6 +985,7 @@
     {@const [confirmBefore, confirmAfter] = t('Type {name} exactly to confirm.').split('{name}')}
     <form onsubmit={removeInstance}>
       <h2 id="delete-title">{t("Delete instance")}</h2>
+      <p class="mono">{selectedInstance.private_ip ?? selectedInstance.result?.id}</p>
       <p id="delete-impact" class="muted">{t("This permanently deletes the instance, its managed disks, and its access rules.")}</p>
       <label>
         <span>{confirmBefore}<strong class="delete-name">{selectedInstance.name}</strong>{confirmAfter}</span>

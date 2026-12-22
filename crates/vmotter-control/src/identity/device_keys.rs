@@ -76,7 +76,7 @@ pub(crate) fn settings(project: &str, enabled: bool) -> Result<Settings> {
         .query_one(
             "SELECT count(*) FROM vmotter.jobs j CROSS JOIN vmotter.ssh_device_key_state s
          WHERE s.id AND j.monitoring_slot IS NULL AND j.status = 'succeeded' AND j.deletion_state IS NULL
-           AND j.project_id = $1 AND (j.network_port_id IS NULL OR j.worker_release_id IS NOT NULL)
+           AND j.project_id = $1 AND j.worker_release_id IS NOT NULL
            AND j.result ? 'ssh_host_key' AND j.ssh_device_keys_generation < s.generation",
             &[&project],
         )?
@@ -171,7 +171,7 @@ pub(crate) fn pending(generation: i64) -> Result<Vec<Pending>> {
          FROM vmotter.jobs
          WHERE monitoring_slot IS NULL AND status = 'succeeded' AND deletion_state IS NULL AND result ? 'ssh_host_key'
            AND ssh_device_keys_generation < $1 AND project_id = $2
-           AND (network_port_id IS NULL OR worker_release_id IS NOT NULL)
+           AND worker_release_id IS NOT NULL
          ORDER BY ssh_device_keys_attempted_at NULLS FIRST, created_at, id LIMIT 8",
             &[&generation, &crate::jobs::DEFAULT_PROJECT],
         )?

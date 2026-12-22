@@ -6,7 +6,7 @@ export const pageTitles = {
   instances: 'Instances',
   launch: 'Launch instance',
   jobs: 'Instance operations',
-  'ssh-keys': 'SSH authentication',
+  'ssh-keys': 'SSH keys',
   overview: 'Kubernetes diagnostics',
   fleet: installationTitle,
   metal: 'Physical servers',

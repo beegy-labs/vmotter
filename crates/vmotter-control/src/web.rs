@@ -487,6 +487,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/domains", get(domain_settings));
             let project_inventory = Router::new()
                 .route("/instances", get(list_instances))
+                .route("/instance-launches/{id}", get(create::launch_status))
                 .route("/instances/{id}/metrics", get(instance_metrics))
                 .route("/instances/{id}/history", get(instance_history::history));
             let project_compute = Router::new()

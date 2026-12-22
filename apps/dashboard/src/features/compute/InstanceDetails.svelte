@@ -1,6 +1,6 @@
 <script>
   import PageHeader from '../../shared/ui/PageHeader.svelte';
-  let { allowSsh = true, api, t, ui, networkInstance, networkInstanceId, navigate, refresh, openSsh, askDelete, busy, sshAccessInstanceId = $bindable() } = $props();
+  let { allowSsh = true, api, t, ui, networkInstance, networkInstanceId, navigate, refresh, openSsh, askDelete, busy } = $props();
   import InstanceInternet from './InstanceInternet.svelte';
   import InstanceMetrics from '../../shared/observability/InstanceMetrics.svelte';
   import { instanceState } from './instance-state.js';
@@ -36,10 +36,6 @@
       <div class="action-list">
         {#if allowSsh && networkInstance.managed_ssh && !networkInstance.deletion_state}
           <button class="primary" disabled={!networkInstance.private_ip} onclick={() => openSsh(networkInstance)}>{t('Open browser SSH')}</button>
-          <button class="secondary" disabled={!networkInstance.private_ip} onclick={() => {
-            sshAccessInstanceId = networkInstance.id;
-            navigate('ssh-keys', refresh);
-          }}>{t('SSH authentication')}</button>
         {/if}
         {#if networkInstance.result?.id && (!networkInstance.deletion_state || networkInstance.deletion_state === 'failed')}
           <button class="secondary danger-text" disabled={busy} onclick={() => askDelete(networkInstance)}>{t('Delete')}</button>
@@ -53,6 +49,9 @@
       <div><dt>{t('Size')}</dt><dd>{networkInstance.vcpus} vCPU · {networkInstance.memory_mib / 1024} GiB</dd></div>
       <div><dt>{t('Storage')}</dt><dd>{t('Root disk')} {networkInstance.root_disk_gib} GiB · {t('Data disk')} {networkInstance.data_disk_gib} GiB</dd></div>
       <div><dt>{t('Private IP')}</dt><dd class="mono">{networkInstance.private_ip ?? (networkInstance.can_edit_dns ? t('Waiting for DHCP') : '—')}</dd></div>
+      {#if networkInstance.initial_ssh && networkInstance.private_ip}
+        <div><dt>{t('SSH connection')}</dt><dd><code>{networkInstance.initial_ssh === 'key' ? 'ssh -i /path/to/key' : 'ssh'} ubuntu@{networkInstance.private_ip}</code></dd></div>
+      {/if}
       {#if networkInstance.dns_name}<div><dt>{t('Private hostname')}</dt><dd class="mono">{networkInstance.dns_name}</dd></div>{/if}
       {#if networkInstance.public_dns_name}
         <div><dt>{t('Public hostname')}</dt><dd class="mono">{networkInstance.public_dns_name}</dd>

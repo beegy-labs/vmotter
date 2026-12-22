@@ -1,6 +1,7 @@
 use crate::{inventory::run, provision::path_argument};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs,
@@ -100,6 +101,49 @@ pub fn device_keys_script(generation: i64, keys: &[String]) -> Result<String> {
     Ok(script)
 }
 
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InitialSsh {
+    Key { public_key: String },
+    Password { hash: String },
+}
+
+impl InitialSsh {
+    pub(crate) fn validate(&mut self) -> Result<()> {
+        match self {
+            Self::Key { public_key } => *public_key = device_public_key(public_key)?,
+            Self::Password { hash } => {
+                let Some((salt, digest)) = hash.strip_prefix("$6$").and_then(|value| value.split_once('$')) else {
+                    anyhow::bail!("invalid initial password hash");
+                };
+                let crypt_char = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'/');
+                ensure!(
+                    (1..=16).contains(&salt.len()) && digest.len() == 86
+                        && salt.bytes().chain(digest.bytes()).all(crypt_char),
+                    "invalid initial password hash"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn cloud_config(&self) -> serde_json::Value {
+        match self {
+            Self::Key { public_key } => json!({
+                "ssh_pwauth": false,
+                "ssh_authorized_keys": [public_key],
+            }),
+            Self::Password { hash } => json!({
+                "ssh_pwauth": true,
+                "chpasswd": {
+                    "expire": false,
+                    "users": [{ "name": "ubuntu", "password": hash, "type": "hash" }],
+                },
+            }),
+        }
+    }
+}
+
 pub(crate) fn guest_seed(
     directory: &Path,
     id: Uuid,
@@ -107,8 +151,11 @@ pub(crate) fn guest_seed(
     network_config: Option<&str>,
     key_generation: i64,
     device_keys: &[String],
+    initial_ssh: Option<&InitialSsh>,
 ) -> Result<PathBuf> {
-    let seed = directory.join(if user_ca.is_some() {
+    let seed = directory.join(if initial_ssh.is_some() {
+        "initial-ssh-seed.iso"
+    } else if user_ca.is_some() {
         "ssh-seed.iso"
     } else {
         "network-seed.iso"
@@ -123,6 +170,7 @@ pub(crate) fn guest_seed(
     let network = files.path().join("network-config");
     let image = files.path().join("seed.iso");
 
+    let mut config = initial_ssh.map(InitialSsh::cloud_config).unwrap_or_else(|| json!({}));
     if let Some(user_ca) = user_ca {
         let host_key = files.path().join("host-key");
         run(
@@ -139,8 +187,10 @@ pub(crate) fn guest_seed(
             ],
         )?;
         let host_public = ed25519_key(&fs::read_to_string(host_key.with_extension("pub"))?)?;
-        let config = json!({
-            "ssh_pwauth": false,
+        let password_allowed = matches!(initial_ssh, Some(InitialSsh::Password { .. }));
+        let password_auth = if password_allowed { "yes" } else { "no" };
+        config["ssh_pwauth"] = json!(password_allowed);
+        let managed = json!({
             "ssh_deletekeys": true,
             "ssh_keys": {
                 "ed25519_private": fs::read_to_string(host_key)?,
@@ -149,28 +199,30 @@ pub(crate) fn guest_seed(
             "write_files": [
                 {"path": "/etc/ssh/vmotter-user-ca.pub", "content": format!("{user_ca}\n")},
                 {"path": "/etc/ssh/vmotter-principals/ubuntu", "content": format!("{id}\n")},
-                {"path": "/etc/ssh/sshd_config.d/10-vmotter.conf", "content": concat!(
+                {"path": "/etc/ssh/sshd_config.d/10-vmotter.conf", "content": format!(concat!(
                     "TrustedUserCAKeys /etc/ssh/vmotter-user-ca.pub\n",
                     "AuthorizedPrincipalsFile /etc/ssh/vmotter-principals/%u\n",
                     "PubkeyAuthentication yes\n",
-                    "PasswordAuthentication no\n",
+                    "PasswordAuthentication {}\n",
                     "KbdInteractiveAuthentication no\n",
                     "PermitRootLogin no\n"
-                )}
+                ), password_auth)}
             ],
-            "runcmd": [
-                ["runuser", "-u", "ubuntu", "--", "sh", "-c", device_keys_script(key_generation, device_keys)?],
-                ["systemctl", "restart", "ssh.service"]
-            ]
         });
-        fs::write(&user, format!("#cloud-config\n{config}\n"))?;
+        config.as_object_mut().context("invalid initial SSH configuration")?
+            .extend(managed.as_object().context("invalid managed SSH configuration")?.clone());
+        let mut commands = Vec::new();
+        if initial_ssh.is_none() {
+            commands.push(json!(["runuser", "-u", "ubuntu", "--", "sh", "-c", device_keys_script(key_generation, device_keys)?]));
+        }
+        commands.push(json!(["systemctl", "restart", "ssh.service"]));
+        config["runcmd"] = json!(commands);
         fs::write(
             directory.join("ssh-host-key.pub"),
             format!("{host_public}\n"),
         )?;
-    } else {
-        fs::write(&user, "#cloud-config\n")?;
     }
+    fs::write(&user, format!("#cloud-config\n{config}\n"))?;
     fs::write(&meta, format!("instance-id: {id}\n"))?;
 
     let mut args = Vec::new();

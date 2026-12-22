@@ -36,7 +36,6 @@ dialog { width: min(28rem, calc(100% - 2rem)); padding: 1.5rem; border: 1px soli
 dialog::backdrop { background: #0e221ca6; }
 .launch-key-dialog { width: min(44rem, calc(100% - 2rem)); max-height: calc(100dvh - 2rem); }
 .launch-key-dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
-.launch-ssh strong, .launch-ssh small { display: block; }
 
 dialog form { display: grid; gap: 1rem; }
 .delete-name { padding: .15em .45em; border-radius: .3rem; background: #fff0eb; color: #852d25; font-family: ui-monospace, monospace; font-size: 1.12em; overflow-wrap: anywhere; }
@@ -104,7 +103,8 @@ td .secondary { min-height: 1.95rem; padding: .2rem .5rem; }
 .status-pill::before { width: .42rem; height: .42rem; border-radius: 50%; background: currentColor; content: ''; }
 tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: #f8fbf9; }
-.instance-table .action-list { flex-wrap: nowrap; }
+.instance-table .action-list { flex-wrap: wrap; }
+.instance-table .danger-text { white-space: nowrap; }
 .empty-list { display: grid; justify-items: center; gap: .85rem; padding: clamp(2rem, 7vw, 4.75rem) 1rem; color: var(--muted); text-align: center; }
 .launch-layout { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(17rem, 1fr); align-items: start; gap: 1rem; }
 .launch-form { display: grid; gap: 1.2rem; }
@@ -116,7 +116,9 @@ tbody tr:hover { background: #f8fbf9; }
 .template-option input { width: 1rem; min-height: auto; margin: .18rem 0 0; accent-color: var(--accent); flex-shrink: 0; }
 .template-option small { display: block; }
 .template-refresh { margin-top: .4rem; }
-.launch-ssh { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .65rem 1rem; padding: .9rem 0 0; border-top: 1px solid var(--line); }
+.initial-login > div:last-child { display: grid; gap: .75rem; padding: 1rem; }
+.initial-login input, .initial-login code { font-family: ui-monospace, monospace; }
+.initial-login p { margin: 0; }
 .detail-list { display: grid; gap: .7rem; margin: 0; padding: 1rem 1.2rem; }
 .detail-list dt { font-size: .78rem; color: var(--muted); }
 .detail-list dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }

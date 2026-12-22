@@ -11,7 +11,7 @@ mod ssh;
 
 pub use bridge_policy::{apply_bridge_policy, isolated_bridge_lease, render_bridge_dhcp, render_bridge_policy, sync_isolated_bridge, sync_overlay_bridge};
 pub use guest_network::ManagementRoute;
-pub use ssh::{device_keys_script, device_public_key, ed25519_key};
+pub use ssh::{InitialSsh, device_keys_script, device_public_key, ed25519_key};
 
 pub use capacity::{
     Capacity, DEFAULT_CPU_ALLOCATION_PERCENT, MAX_CPU_ALLOCATION_PERCENT, MIN_CPU_ALLOCATION_PERCENT, VmSize, capacity, capacity_with_cpu_allocation,
@@ -20,7 +20,7 @@ pub use capacity::{
 pub use inventory::{Instance, instances};
 pub use metrics::{InstanceMetrics, instance_metrics};
 pub use provision::{
-    MAX_VM_NAME_LENGTH, PowerAction, create, create_on_bridge, create_with_cpu_allocation, create_with_network_policy,
+    MAX_VM_NAME_LENGTH, PowerAction, create, create_on_bridge, create_with_guest_login, create_with_cpu_allocation, create_with_network_policy,
     create_with_size, create_with_ssh, create_with_ssh_keys, delete, ensure_worker_running, power, valid_vm_name,
 };
 

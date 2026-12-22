@@ -961,5 +961,17 @@
   "Last backup completed": "最終バックアップ完了",
   "Backup capture started": "バックアップ取得開始",
   "Last restore test": "最終復元テスト",
-  "Verified recovery point": "検証済みの復旧時点"
+  "Verified recovery point": "検証済みの復旧時点",
+  "Initial SSH login": "初回 SSH ログイン",
+  "Generated password": "自動生成パスワード",
+  "Registered SSH key": "登録済み SSH キー",
+  "A password is generated for ubuntu and shown only on the creation screen.": "ubuntu ユーザーの SSH パスワードが生成され、作成完了画面に一度だけ表示されます。",
+  "Initial SSH password": "初期 SSH パスワード",
+  "Save this password before leaving this screen. It will not be shown again.": "この画面を閉じる前にパスワードを保存してください。再表示はできません。",
+  "Waiting for the VM’s SSH address.": "VM の SSH アドレスを待っています。",
+  "Waiting for the VM to be created.": "VM を作成しています。",
+  "VM creation failed.": "VM を作成できませんでした。",
+  "SSH connection": "SSH 接続",
+  "Use a generated initial SSH password.": "自動生成された初期 SSH パスワードを使用してください。",
+  "Select a registered SSH key.": "登録済みの SSH キーを選択してください。"
 }

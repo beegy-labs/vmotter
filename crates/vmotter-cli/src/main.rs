@@ -182,6 +182,9 @@ enum Command {
         ssh_key_generation: i64,
         #[arg(long = "ssh-device-key")]
         ssh_device_keys: Vec<String>,
+        /// Read initial guest login settings as JSON from standard input.
+        #[arg(long, conflicts_with_all = ["ssh_device_keys", "ssh_key_generation"])]
+        initial_ssh_stdin: bool,
         #[arg(long, default_value_t = VmSize::default().vcpus)]
         vcpus: u32,
         #[arg(long, default_value_t = VmSize::default().memory_mib)]
@@ -350,6 +353,7 @@ fn main() -> Result<()> {
             ssh_user_ca,
             ssh_key_generation,
             ssh_device_keys,
+            initial_ssh_stdin,
             vcpus,
             memory_mib,
             root_disk_gib,
@@ -371,31 +375,22 @@ fn main() -> Result<()> {
                 root_disk_gib,
                 data_disk_gib,
             };
-            if let (Some(policy), Some(port)) = (bridge_policy, bridge_port) {
-                let instance = vmotter_worker::create_on_bridge(
-                    &name,
-                    &image,
-                    &storage,
-                    &os_profile,
-                    size,
-                    cpu_allocation_percent,
-                    &policy,
-                    &port,
-                    management_network.as_deref(),
-                    &management_route,
-                    ssh_user_ca.as_deref(),
-                    ssh_key_generation,
-                    &ssh_device_keys,
-                )?;
-                println!("{}", serde_json::to_string(&instance)?);
-                return Ok(());
-            }
-            serde_json::to_value(vmotter_worker::create_with_network_policy(
+            let initial_ssh = if initial_ssh_stdin {
+                use std::io::Read;
+                let mut input = Vec::new();
+                std::io::stdin().take(4097).read_to_end(&mut input)?;
+                ensure!(input.len() <= 4096, "initial guest login settings are too large");
+                Some(serde_json::from_slice(&input).ok().context("invalid initial guest login settings")?)
+            } else {
+                None
+            };
+            let bridge = bridge_policy.as_deref().zip(bridge_port.as_deref());
+            serde_json::to_value(vmotter_worker::create_with_guest_login(
                 &name,
                 &image,
                 &storage,
                 &os_profile,
-                network.as_deref(),
+                management_network.as_deref().or(network.as_deref()),
                 size,
                 lan_network.as_deref(),
                 cpu_allocation_percent,
@@ -403,6 +398,9 @@ fn main() -> Result<()> {
                 ssh_key_generation,
                 &ssh_device_keys,
                 internal_only_gateway,
+                bridge,
+                management_network.as_ref().map(|_| management_route.as_slice()),
+                initial_ssh,
             )?)?
         }
         Command::Delete { target, uuid } => {

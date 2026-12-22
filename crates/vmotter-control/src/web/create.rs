@@ -8,6 +8,7 @@ pub(super) struct CreateRequest {
     template_id: Uuid,
     template_revision: i32,
     name: String,
+    initial_ssh: Option<InitialSshRequest>,
     #[serde(default)]
     internal_only: bool,
     #[serde(default)]
@@ -16,13 +17,72 @@ pub(super) struct CreateRequest {
     public_http_port: Option<u16>,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+enum InitialSshRequest {
+    Key { key_id: Uuid },
+    Password { password: String },
+}
+
+fn same_login(input: Option<&InitialSshRequest>, saved: Option<&jobs::InitialGuestLogin>) -> bool {
+    match (input, saved) {
+        (None, None) => true,
+        (Some(InitialSshRequest::Key { key_id }), Some(saved)) => saved.key_id == Some(*key_id),
+        (Some(InitialSshRequest::Password { password }), Some(saved)) => {
+            match &saved.seed {
+                vmotter_worker::InitialSsh::Password { hash } => sha_crypt::sha512_check(password, hash).is_ok(),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+const REQUEST_CONFLICT: ApiError = (
+    StatusCode::CONFLICT,
+    "This request already created a different instance.",
+);
+
+#[derive(Serialize)]
+pub(super) struct LaunchResponse {
+    #[serde(flatten)]
+    job: Job,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_password: Option<String>,
+}
+
+fn accepted_launch(job: Job, login: Option<InitialSshRequest>) -> ([(header::HeaderName, &'static str); 1], Json<LaunchResponse>) {
+    let initial_password = match login {
+        Some(InitialSshRequest::Password { password }) => Some(password),
+        _ => None,
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(LaunchResponse { job, initial_password }))
+}
+
+pub(super) async fn launch_status(
+    Path(id): Path<Uuid>,
+    axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
+) -> Result<([(header::HeaderName, &'static str); 1], Json<serde_json::Value>), ApiError> {
+    let job = task::spawn_blocking(move || jobs::get_in_project(id, &project))
+        .await.map_err(internal)?.map_err(internal)?
+        .filter(|job| job.template_id.is_some() && job.worker_release_id.is_none()
+            && job.worker_group_id.is_none() && job.monitoring_slot.is_none())
+        .ok_or((StatusCode::NOT_FOUND, "Instance not found."))?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({ "status": job.status }))))
+}
+
 pub(super) async fn create_job(
     State(app): State<App>,
     axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
-    Json(input): Json<CreateRequest>,
-) -> Result<Json<Job>, ApiError> {
+    Json(mut input): Json<CreateRequest>,
+) -> Result<impl IntoResponse, ApiError> {
     if project != jobs::DEFAULT_PROJECT && input.subnet_id.is_none() {
         return Err((StatusCode::BAD_REQUEST, "Select a subnet in this project."));
+    }
+    if let Some(InitialSshRequest::Password { password }) = &input.initial_ssh
+        && !(password.len() == 48 && password.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err((StatusCode::BAD_REQUEST, "Use a generated initial SSH password."));
     }
     let assigned_worker = input
         .subnet_id
@@ -48,23 +108,21 @@ pub(super) async fn create_job(
     let subnet_id = input.subnet_id;
     let existing_name = input.name.clone();
     let owner = project.clone();
-    let previous = task::spawn_blocking(move || -> Result<_, ApiError> {
+    let login_input = input.initial_ssh.take();
+    let (previous, login_input) = task::spawn_blocking(move || -> Result<_, ApiError> {
         let Some(job) = jobs::get_by_request(request_id).map_err(internal)? else {
-            return Ok(None);
+            return Ok((None, login_input));
         };
-        let conflict = (
-            StatusCode::CONFLICT,
-            "This request already created a different instance.",
-        );
         if job.project_id != owner
             || job.worker_release_id.is_some()
             || job.worker_group_id.is_some()
             || job.monitoring_slot.is_some()
         {
-            return Err(conflict);
+            return Err(REQUEST_CONFLICT);
         }
         if job.template_id != Some(input.template_id)
             || job.name != existing_name
+            || !same_login(login_input.as_ref(), job.initial_guest_login.as_ref())
             || job.internal_only != internal_only
             || !managed_network::same_subnet(&job, subnet_id).map_err(internal)?
             || job.public_http_port.is_some() != input.publish_http
@@ -72,15 +130,15 @@ pub(super) async fn create_job(
                 && input.public_http_port.is_some()
                 && job.public_http_port != input.public_http_port.map(i32::from))
         {
-            return Err(conflict);
+            return Err(REQUEST_CONFLICT);
         }
-        Ok(Some(job))
+        Ok((Some(job), login_input))
     })
     .await
     .map_err(internal)??;
     if let Some(job) = previous {
         enqueue(app, &job);
-        return Ok(Json(job));
+        return Ok(accepted_launch(job, login_input));
     }
     if private_balancer_suffix(&app.config).is_some() && input.name.starts_with("lb-") {
         return Err((
@@ -158,7 +216,7 @@ pub(super) async fn create_job(
             "Configure HTTPS for the public VM namespace before publishing.",
         ));
     }
-    let options = jobs::LaunchOptions {
+    let mut options = jobs::LaunchOptions {
         project_id: Some(project),
         subnet_id: None,
         lan: false,
@@ -167,6 +225,8 @@ pub(super) async fn create_job(
         worker_release_id: None,
         worker_group_id: None,
         monitoring_slot: None,
+        initial_guest_login: None,
+        unique_worker_name: true,
         public_zone: if internal_only { None } else { public_zone },
         gateway_hostnames: app.config.project_gateway.iter()
             .flat_map(|gateway| gateway.hostnames()).map(str::to_owned).collect(),
@@ -175,9 +235,28 @@ pub(super) async fn create_job(
             .then_some(input.public_http_port.unwrap_or(default_port)),
     };
     let config = Arc::clone(&app.config);
-    let job = task::spawn_blocking(move || -> Result<_, ApiError> {
+    let (job, login_input) = task::spawn_blocking(move || -> Result<_, ApiError> {
         let mut db = crate::storage::connect().map_err(internal)?;
         let mut tx = db.transaction().map_err(internal)?;
+        options.initial_guest_login = match &login_input {
+            Some(InitialSshRequest::Key { key_id }) => {
+                let project = options.project_id.as_deref().unwrap_or(jobs::DEFAULT_PROJECT);
+                let public_key = tx.query_opt(
+                    "SELECT public_key FROM vmotter.ssh_device_keys WHERE id=$1 AND project_id=$2",
+                    &[key_id, &project],
+                ).map_err(internal)?.ok_or((StatusCode::BAD_REQUEST, "Select a registered SSH key."))?.get(0);
+                Some(jobs::InitialGuestLogin {
+                    key_id: Some(*key_id),
+                    seed: vmotter_worker::InitialSsh::Key { public_key },
+                })
+            }
+            Some(InitialSshRequest::Password { password }) => {
+                let hash = sha_crypt::sha512_simple(password, &sha_crypt::Sha512Params::default())
+                    .map_err(|_| internal(anyhow::anyhow!("could not hash initial SSH password")))?;
+                Some(jobs::InitialGuestLogin { key_id: None, seed: vmotter_worker::InitialSsh::Password { hash } })
+            }
+            None => None,
+        };
         let job = jobs::queue_sized_in(
             &mut tx,
             input.request_id,
@@ -199,6 +278,9 @@ pub(super) async fn create_job(
                 "The instance's private or public DNS name is already assigned.",
             )
         })?;
+        if !same_login(login_input.as_ref(), job.initial_guest_login.as_ref()) {
+            return Err(REQUEST_CONFLICT);
+        }
         let job = if let (Some(subnet), Some(worker)) = (subnet_id, assigned_worker) {
             managed_network::attach_port(
                 &mut tx,
@@ -212,10 +294,10 @@ pub(super) async fn create_job(
             job
         };
         tx.commit().map_err(internal)?;
-        Ok(job)
+        Ok((job, login_input))
     })
     .await
     .map_err(internal)??;
     enqueue(app, &job);
-    Ok(Json(job))
+    Ok(accepted_launch(job, login_input))
 }

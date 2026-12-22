@@ -158,10 +158,9 @@ pub(super) async fn issue_guest_password(
 }
 
 pub(super) async fn list_device_keys(
-    State(app): State<App>,
     axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
 ) -> Result<Json<device_keys::Settings>, ApiError> {
-    task::spawn_blocking(move || device_keys::settings(&project, app.managed_ssh.is_some()))
+    task::spawn_blocking(move || device_keys::settings(&project, true))
         .await
         .map_err(internal)?
         .map(Json)
@@ -169,13 +168,9 @@ pub(super) async fn list_device_keys(
 }
 
 pub(super) async fn register_device_key(
-    State(app): State<App>,
     axum::Extension(auth::ProjectScope(project)): axum::Extension<auth::ProjectScope>,
     Json(input): Json<device_keys::RegisterRequest>,
 ) -> Result<StatusCode, ApiError> {
-    if app.managed_ssh.is_none() {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "Managed SSH is disabled."));
-    }
     let name = input.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
         return Err((

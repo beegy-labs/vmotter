@@ -1,6 +1,10 @@
 <script>
   let { rows, manage, allowSsh = true, t, adminSurface, showDetails, openSsh, askDelete, retry, busy, standalone, instanceSearch = $bindable(), instanceStatus = $bindable() } = $props();
   import { instanceState } from './instance-state.js';
+  const nameCounts = $derived(standalone.reduce((counts, job) => {
+    counts.set(job.name, (counts.get(job.name) ?? 0) + 1);
+    return counts;
+  }, new Map()));
 </script>
 
 {#if rows.length}
@@ -23,6 +27,7 @@
                 <strong>{job.name}</strong>
               {/if}
               <small>{job.image}</small>
+              {#if manage && nameCounts.get(job.name) > 1}<small class="mono">{(job.result?.id ?? job.id).slice(0, 8)}</small>{/if}
             </td>
             <td role="cell"><strong>{job.vcpus} vCPU · {job.memory_mib / 1024} GiB</strong><small>{t('Root disk')} {job.root_disk_gib} GiB · {t('Data disk')} {job.data_disk_gib} GiB</small></td>
             <td role="cell">
