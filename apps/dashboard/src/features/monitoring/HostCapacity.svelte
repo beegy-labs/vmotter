@@ -26,7 +26,6 @@
       </div>
     </div>
   {/if}
-  <small>{t('Host CPU and memory utilization are not collected.')}</small>
 </div>
 <style>
   .capacity { display:grid; gap:.75rem; overflow-wrap:anywhere }

@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS observation_journal_v1
     action LowCardinality(String),
     occurred_at_ms Int64,
     data Nullable(String),
-    CONSTRAINT journal_kind CHECK kind IN ('event', 'audit', 'traffic')
+    CONSTRAINT journal_kind CHECK kind IN ('event', 'audit', 'traffic', 'installation_metric')
 )
 ENGINE = MergeTree
 ORDER BY (installation_id, id)

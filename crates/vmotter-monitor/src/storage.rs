@@ -752,6 +752,72 @@ impl MetricsStore {
         }))
     }
 
+    pub async fn installation_history(
+        &self, installation: Uuid, action: &str, cluster: &str, from: u64, to: u64, step: u64,
+    ) -> Result<Vec<serde_json::Value>, StorageError> {
+        self.installation_rows(&[
+            ("param_installation", installation.to_string()), ("param_action", action.to_owned()),
+            ("param_cluster", cluster.to_owned()), ("param_from", from.to_string()),
+            ("param_to", to.to_string()), ("param_step", step.to_string()),
+        ], b"SELECT bucket AS time_ms, max(observed_at) AS sampled_at_ms, argMax(payload,(observed_at,id)) AS payload
+          FROM (
+            SELECT intDiv(occurred_at_ms,{step:Int64})*{step:Int64} AS bucket, id,
+                   assumeNotNull(data) AS payload, occurred_at_ms AS observed_at,
+                   JSONExtractString(payload,'cluster') AS cluster_id,
+                   coalesce(nullIf(JSONExtractString(payload,'uid'),''), JSONExtractString(payload,'host')) AS source
+            FROM observation_journal_v1
+            WHERE installation_id={installation:UUID} AND kind='installation_metric'
+              AND action={action:String} AND data IS NOT NULL
+              AND occurred_at_ms>={from:Int64} AND occurred_at_ms<{to:Int64}
+              AND ({cluster:String}='' OR cluster_id={cluster:String})
+          ) GROUP BY cluster_id,source,bucket
+          ORDER BY bucket DESC LIMIT 24001
+          SETTINGS max_execution_time=3,max_rows_to_read=1000000,output_format_json_quote_64bit_integers=0
+          FORMAT JSONEachRow").await
+    }
+
+    pub async fn physical_history(
+        &self, installation: Uuid, hosts: &std::collections::BTreeSet<Uuid>, from: u64, to: u64, step: u64,
+    ) -> Result<Vec<serde_json::Value>, StorageError> {
+        if hosts.is_empty() { return Ok(Vec::new()); }
+        let allowed = format!("[{}]", hosts.iter().map(|id| format!("'{id}'")).collect::<Vec<_>>().join(","));
+        self.installation_rows(&[
+            ("param_installation", installation.to_string()), ("param_hosts", allowed),
+            ("param_from", from.to_string()), ("param_to", to.to_string()), ("param_step", step.to_string()),
+        ], b"SELECT toString(resource_id) AS host, time_ms, tupleElement(sample,1) AS sampled_at_ms,
+                 tupleElement(sample,2) AS cpu_time_ns, tupleElement(sample,3) AS vcpus,
+                 tupleElement(sample,4) AS memory, tupleElement(sample,5) AS available,
+                 tupleElement(sample,6) AS rx, tupleElement(sample,7) AS tx
+              FROM (
+                SELECT resource_id,intDiv(sampled_at_ms,{step:UInt64})*{step:UInt64} AS time_ms,
+                  argMax(tuple(sampled_at_ms,toString(cpu_time_ns),vcpus,toString(host_memory_total_bytes),
+                     toString(host_memory_available_bytes),toString(network_rx_bytes),toString(network_tx_bytes)),
+                     (sampled_at_ms,event_id)) AS sample
+                FROM observation_metrics_v1 WHERE installation_id={installation:UUID}
+                  AND kind='host_metrics' AND has({hosts:Array(UUID)},resource_id)
+                  AND sampled_at_ms>={from:UInt64} AND sampled_at_ms<{to:UInt64}
+                GROUP BY resource_id,time_ms
+                ORDER BY time_ms DESC LIMIT 24001
+              ) SETTINGS max_execution_time=3,max_rows_to_read=1000000,output_format_json_quote_64bit_integers=0
+                FORMAT JSONEachRow").await
+    }
+
+    async fn installation_rows(
+        &self, parameters: &[(&str, String)], sql: &[u8],
+    ) -> Result<Vec<serde_json::Value>, StorageError> {
+        let _permit = self.reader.acquire().await?;
+        let mut response = self.reader.post(parameters, sql.to_vec()).await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| StorageError::Unavailable)? {
+            if chunk.len() > 8 * 1024 * 1024 - bytes.len() { return Err(StorageError::Busy); }
+            bytes.extend_from_slice(&chunk);
+        }
+        let rows: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter().collect::<Result<_,_>>().map_err(|_| StorageError::Unavailable)?;
+        if rows.len() > 24_000 { return Err(StorageError::Busy); }
+        Ok(rows)
+    }
+
     pub async fn insert_traffic(
         &self,
         installation: Uuid,

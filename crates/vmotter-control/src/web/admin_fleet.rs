@@ -373,6 +373,39 @@ async fn collect_cluster(app: App, id: String, cluster: super::worker_cluster::C
             .authority_report("overview")
             .await
             .and_then(validate_report);
+        if app.observation_master.is_some() && let Ok(report) = &result {
+            let samples: Vec<_> = report["nodes"].as_array().into_iter().flatten().filter_map(|row| {
+                let name = row["name"].as_str()?;
+                let uid = row["uid"].as_str()?;
+                let sampled = time::OffsetDateTime::parse(
+                    row["sampled"].as_str()?, &time::format_description::well_known::Rfc3339,
+                ).ok()?;
+                let sampled_ms = i64::try_from(sampled.unix_timestamp_nanos() / 1_000_000).ok()?;
+                let role = if row["master"].as_bool()? { "master" } else { "worker" };
+                Some(json!({
+                    "cluster": id, "host": name, "uid": uid, "sampled_ms": sampled_ms, "role": role,
+                    "cpu": row["cpu"], "used_cpu": row["usedCpu"], "memory": row["memory"],
+                    "used_memory": row["usedMemory"], "rx": row["rx"], "tx": row["tx"]
+                }))
+            }).collect();
+            if !samples.is_empty() {
+                let published = tokio::task::spawn_blocking(move || -> Result<()> {
+                    let mut db = crate::storage::connect()?;
+                    db.execute(
+                        "SELECT vmotter.append_observation_journal('installation_metric',NULL,i.id,
+                             'vks_node',(sample->>'sampled_ms')::bigint,sample - 'sampled_ms')
+                         FROM vmotter.fleet_installation i CROSS JOIN jsonb_array_elements($1) sample
+                         WHERE i.singleton AND (sample->>'sampled_ms')::bigint BETWEEN
+                             extract(epoch FROM now())*1000-180000 AND extract(epoch FROM now())*1000+5000",
+                        &[&json!(samples)],
+                    )?;
+                    Ok(())
+                }).await;
+                if !matches!(published, Ok(Ok(()))) {
+                    eprintln!("VMOtter could not save Kubernetes node observations");
+                }
+            }
+        }
         if let Collection::Shared(lease) = lease {
             if let Err(error) = lease
                 .publish(
@@ -582,6 +615,7 @@ pub(super) async fn legacy_overview(
             json!(registry.scoped_revision(snapshot.observed_at.unwrap_or_default(), region));
     }
     report["observed_at"] = json!(snapshot.observed_at);
+    report["cluster"] = json!(id);
     report["collection_state"] = json!(state(&snapshots));
     Ok(Json(report))
 }
@@ -872,7 +906,8 @@ async fn region_registry(region: Option<&str>) -> Result<Registry, ApiError> {
     Ok(registry)
 }
 
-fn managed_supply(nodes: Option<Value>) -> Result<Value> {
+fn managed_supply(report: Option<&Value>) -> Result<Value> {
+    let nodes = report.map(|report| &report["nodes"]);
     let rows = crate::storage::connect()?.query(include_str!("vks_supply.sql"), &[&nodes])?;
     let groups: Vec<_> = rows
         .iter()
@@ -890,14 +925,32 @@ fn managed_supply(nodes: Option<Value>) -> Result<Value> {
             })
         })
         .collect();
-    let masters = nodes.as_ref().and_then(Value::as_array).map(|items| {
+    let masters = nodes.and_then(Value::as_array).map(|items| {
         let mut counts = ClusterCounts::default();
         for node in items {
             counts.include_node(node);
         }
         json!({"total": counts.control_plane_nodes, "ready": counts.ready_masters})
     });
-    Ok(json!({"masters":masters,"groups":groups}))
+    let active = groups.iter().filter(|group| group["desired"].as_i64().unwrap_or(0) > 0);
+    let desired_workers: i64 = active.clone().filter_map(|group| group["desired"].as_i64()).sum();
+    let ready_workers = masters.as_ref().map(|_| active.clone().filter_map(|group| group["ready"].as_i64()).sum::<i64>());
+    let running_pods = report.and_then(|report| report["pods"].as_array()).map(|pods| {
+        let mut total = 0;
+        let mut project = 0;
+        for pod in pods.iter().filter(|pod| pod["phase"] == "Running") {
+            total += 1;
+            if pod["namespace"].as_str().is_some_and(|namespace| {
+                namespace == super::PROJECT_NAMESPACE || namespace.strip_prefix("vmotter-project-")
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            }) {
+                project += 1;
+            }
+        }
+        json!({"project":project, "total":total})
+    });
+    Ok(json!({"masters":masters,"groups":groups,"active_groups":active.count(),
+        "managed_workers":{"ready":ready_workers,"desired":desired_workers}, "running_pods":running_pods}))
 }
 
 pub(super) async fn summary(
@@ -909,15 +962,14 @@ pub(super) async fn summary(
     let links = confirmed_vm_links(&ids, &snapshots);
     let managed = app.config.worker_cluster.is_some() && ids.contains(&"default");
     let supply = if managed {
-        let nodes = ids
+        let report = ids
             .iter()
             .zip(&snapshots)
             .find(|(id, snapshot)| {
                 **id == "default" && state(std::slice::from_ref(*snapshot)) == "current"
             })
-            .and_then(|(_, snapshot)| snapshot.report.as_ref())
-            .map(|report| report["nodes"].clone());
-        tokio::task::spawn_blocking(move || managed_supply(nodes))
+            .and_then(|(_, snapshot)| snapshot.report.clone());
+        tokio::task::spawn_blocking(move || managed_supply(report.as_deref()))
             .await
             .map_err(internal)?
             .ok()

@@ -118,9 +118,10 @@ def collect(connection, stats_groups, active_flag, mappings, valid_until_ms, clo
     return output
 
 
-def host_counters(proc, clock_ticks):
+def host_counters(proc, clock_ticks, interfaces=Path("/sys/class/net")):
     with (proc / "stat").open() as stat:
         cpu = stat.readline().split()
+        cores = sum(bool(re.match(r"^cpu[0-9]+\s", line)) for line in stat)
     if len(cpu) < 9 or cpu[0] != "cpu" or clock_ticks <= 0:
         raise ValueError("invalid host CPU data")
     # guest and guest_nice already contribute to user and nice.
@@ -130,6 +131,8 @@ def host_counters(proc, clock_ticks):
     # Omit idle and iowait from the cumulative busy time.
     busy = sum(ticks[:3]) + sum(ticks[5:])
     result = {"cpu_time_ns": str(min(busy * 1_000_000_000 // clock_ticks, MAX_COUNTER))}
+    if 0 < cores < (1 << 32):
+        result["vcpus"] = cores
     memory_fields = {
         "MemTotal:": "host_memory_total_bytes",
         "MemAvailable:": "host_memory_available_bytes",
@@ -141,6 +144,17 @@ def host_counters(proc, clock_ticks):
                 value = int(parts[1]) * 1024
                 if 0 <= value <= MAX_COUNTER:
                     result[memory_fields[parts[0]]] = str(value)
+    try:
+        devices = [entry for entry in interfaces.iterdir() if (entry / "device").exists()]
+        if devices:
+            for key in ("rx", "tx"):
+                counters = [int((entry / "statistics" / f"{key}_bytes").read_text()) for entry in devices]
+                if all(0 <= value <= MAX_COUNTER for value in counters):
+                    result[f"network_{key}_bytes"] = str(min(sum(counters), MAX_COUNTER))
+    except (OSError, ValueError):
+        # An interface can disappear mid-sample. Keep CPU and memory available.
+        result.pop("network_rx_bytes", None)
+        result.pop("network_tx_bytes", None)
     return result
 
 

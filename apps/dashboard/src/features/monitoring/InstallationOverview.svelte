@@ -1,13 +1,14 @@
 <script>
   import PageHeader from '../../shared/ui/PageHeader.svelte';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { roleCount } from '../../shared/observability/observation.js';
-  import Infrastructure from './Infrastructure.svelte';
+  import { pageTitles } from '../../app/admin-navigation.js';
   import InstallationPaths from './InstallationPaths.svelte';
-  import { installationTitle, installationRole } from '../../shared/observability/installation-roles.js';
+  import { installationRole } from '../../shared/observability/installation-roles.js';
   import { observationLabels, observationOptions, observationRefreshMs } from '../../shared/observability/observation.js';
 
-  let { api, t, open, canManage, openNode } = $props();
+  let { api, t, section, open, openNode } = $props();
+  const paths = untrack(() => section === 'communication-paths');
   const order = ['edge', 'controller', 'compute'];
   const scopeFields = ['region', 'zone', 'site', 'role', 'state', 'offset', 'tab'];
   const tabs = { management: 'Management traffic', ingress: 'Inbound traffic', egress: 'Outbound traffic', internal: 'Internal traffic' };
@@ -19,12 +20,12 @@
   let error = $state('');
   let busy = $state(false);
   let fallback = $state(false);
-  let infrastructure = $state();
   let opener;
   const descriptions = { controller: 'Control server', edge: 'Gateway role', compute: 'Compute host' };
   let request;
   let debounce;
   let dialog = $state();
+  let pathList = $state();
   let detail = $derived(data?.rows.find(row => row.server_id === selected?.server_id && row.role === selected?.role));
 
   function urlFilters() {
@@ -45,8 +46,9 @@
   function syncUrl() {
     const url = new URL(location.href);
     url.searchParams.set('area', 'monitor');
+    url.searchParams.set('view', paths ? 'paths' : 'topology');
     for (const key of scopeFields) {
-      if (filters[key]) url.searchParams.set(key, filters[key]);
+      if (filters[key] && (key !== 'tab' || paths)) url.searchParams.set(key, filters[key]);
       else url.searchParams.delete(key);
     }
     if (url.href !== location.href) history.pushState(history.state, '', url);
@@ -138,19 +140,22 @@
   <p role="status">{t('Update the Master to view installation status.')}</p>
 {/if}
   <PageHeader>
-    <div><h1>{t(installationTitle)}</h1>
-      {#if data}<small class="muted">{t('Last refreshed')} · {time(data.as_of)}</small>{/if}
+    <div><h1>{t(pageTitles[section])}</h1>
+      {#if data?.as_of}<small class="muted">{t('Last refreshed')} · {time(data.as_of)}</small>{/if}
     </div>
-    <button type="button" class="secondary" onclick={() => { void refresh(true); void infrastructure?.refresh(); }} disabled={busy}>{t('Refresh')}</button>
+    <div class="action-list">
+      {#if paths}<button type="button" class="secondary" onclick={() => open('edge-history')}>{t('Edge traffic')}</button>{/if}
+      <button type="button" class="secondary" onclick={() => { void refresh(true); void pathList?.refresh(); }} disabled={busy}>{t('Refresh')}</button>
+    </div>
   </PageHeader>
 
   {#if error && !fallback}<p class="error" role="alert">{t(error)}</p>{/if}
   {#if data}
     <section class="panel install-panel" aria-label={t('Installation topology')}>
       <div class="install-toolbar">
-        <strong>{t('Physical servers')} · {data.server_count ?? '—'}</strong>
+        {#if !paths}<strong>{t('Physical servers')} · {data.server_count ?? '—'}</strong>
         <span>{t('Registered roles')} · {data.roles.every(item => Number.isInteger(item.registered))
-          ? data.roles.reduce((total, item) => total + item.registered, 0) : '—'}</span>
+          ? data.roles.reduce((total, item) => total + item.registered, 0) : '—'}</span>{/if}
         {#each [['region','Region'], ['zone','Zone'], ['site','Site']] as [key, label] (key)}
           {@const options = locations(key)}
           {#if options.length > 1 || filters[key]}
@@ -169,68 +174,70 @@
             <small>{t(label)} · {options[0][1]}</small>
           {/if}
         {/each}
-      </div>
-      {#if data.unmapped_compute_count}
-        <p role="status">{t('Nodes missing physical server registration: {count}', { count: data.unmapped_compute_count })}</p>
-      {/if}
-      <div class="install-toolbar">
-        <strong>{t('Responding / registered')}</strong>
-        {#each ['failed', 'stale'] as state}
-          {@const count = roleCount(data.roles, state)}
-          {#if count > 0 || filters.state === state}
-            <button type="button" class="secondary" class:failure={state === 'failed'}
-              class:delay={state === 'stale'} aria-pressed={filters.state === state}
-              onclick={() => { search = ''; change({ role: '', state: filters.state === state ? '' : state }); }}>
-              {t(labels[state])} · {count ?? '—'}
-            </button>
-          {:else}
-            <small>{t(labels[state])} · {count ?? '—'}</small>
-          {/if}
-        {/each}
-      </div>
-      <div class="install-topology" role="group" aria-label={t('Responding / registered')}>
-        {#each order as role (role)}
-          {@const summary = data.roles.find(item => item.role === role)}
-          <button type="button" class="secondary install-role" aria-pressed={filters.role === role}
-            onclick={() => change({ role: filters.role === role ? '' : role })}>
-            <strong>{installationRole(role, t)} · {t(descriptions[role])}</strong>
-            <b class="role-count">{summary?.responding ?? '—'} / {summary?.registered ?? '—'}</b>
-            <small>{t('Installation verified')} · {summary?.verified ?? '—'}</small>
-            {#if summary?.unknown}<small>{t('Unverified')} {summary.unknown}</small>{/if}
-            {#if summary?.states.stale}<small class="delay">{t('Collection delayed')} {summary.states.stale}</small>{/if}
-            {#if summary?.states.failed}<small class="failure">{t('Collection failed')} {summary.states.failed}</small>{/if}
-          </button>
-        {/each}
-      </div>
-      <div class="install-toolbar paths-heading">
-        <h2>{t('Communication paths')}</h2>
-        {#if filters.role}
-          <button type="button" class="text-button" onclick={() => change({ role: '' })}>
-            {installationRole(filters.role, t)} · {t('Clear role filter')}
-          </button>
+        {#if paths}
+          <label>{t('Role')}
+            <select value={filters.role} onchange={event => change({ role: event.currentTarget.value })}>
+              <option value="">{t('All')}</option>
+              {#each order as role (role)}<option value={role}>{installationRole(role, t)}</option>{/each}
+            </select>
+          </label>
         {/if}
       </div>
-      <div class="path-types" role="group" aria-label={t('Communication paths')}>
-        {#each Object.entries(tabs) as [kind, label] (kind)}
-          <button type="button" aria-pressed={filters.tab === kind}
-            onclick={() => { filters.tab = kind; syncUrl(); }}>{t(label)}</button>
-        {/each}
-      </div>
-      {#if filters.tab === 'management'}
-        <p class="muted direction">
-          <span>Edge → Master · {t('Policy retrieval and status reports')}</span>
-          <span>Master → Node · {t('SSH commands and observations')}</span>
-        </p>
-      {/if}
-      {#if filters.tab}
-        {#key JSON.stringify([filters.tab, filters.region, filters.zone, filters.site, filters.role])}
-          <InstallationPaths {api} {t} kind={filters.tab} scope={filters} />
-        {/key}
+      {#if !paths}
+        {#if data.unmapped_compute_count}
+          <p role="status">{t('Nodes missing physical server registration: {count}', { count: data.unmapped_compute_count })}</p>
+        {/if}
+        <div class="install-toolbar">
+          <strong>{t('Responding / registered')}</strong>
+          {#each ['failed', 'stale'] as state}
+            {@const count = roleCount(data.roles, state)}
+            {#if count > 0 || filters.state === state}
+              <button type="button" class="secondary" class:failure={state === 'failed'}
+                class:delay={state === 'stale'} aria-pressed={filters.state === state}
+                onclick={() => { search = ''; change({ role: '', state: filters.state === state ? '' : state }); }}>
+                {t(labels[state])} · {count ?? '—'}
+              </button>
+            {:else}
+              <small>{t(labels[state])} · {count ?? '—'}</small>
+            {/if}
+          {/each}
+        </div>
+        <div class="install-topology" role="group" aria-label={t('Responding / registered')}>
+          {#each order as role (role)}
+            {@const summary = data.roles.find(item => item.role === role)}
+            <button type="button" class="secondary install-role" aria-pressed={filters.role === role}
+              onclick={() => change({ role: filters.role === role ? '' : role })}>
+              <strong>{installationRole(role, t)} · {t(descriptions[role])}</strong>
+              <b class="role-count">{summary?.responding ?? '—'} / {summary?.registered ?? '—'}</b>
+              <small>{t('Installation verified')} · {summary?.verified ?? '—'}</small>
+              {#if summary?.unknown}<small>{t('Unverified')} {summary.unknown}</small>{/if}
+              {#if summary?.states.stale}<small class="delay">{t('Collection delayed')} {summary.states.stale}</small>{/if}
+              {#if summary?.states.failed}<small class="failure">{t('Collection failed')} {summary.states.failed}</small>{/if}
+            </button>
+          {/each}
+        </div>
+      {:else}
+        <div class="path-types" role="group" aria-label={t('Communication paths')}>
+          {#each Object.entries(tabs) as [kind, label] (kind)}
+            <button type="button" aria-pressed={filters.tab === kind}
+              onclick={() => { filters.tab = kind; syncUrl(); }}>{t(label)}</button>
+          {/each}
+        </div>
+        {#if filters.tab === 'management'}
+          <p class="muted direction">
+            <span>Edge → Master · {t('Policy retrieval and status reports')}</span>
+            <span>Master → Node · {t('SSH commands and observations')}</span>
+          </p>
+        {/if}
+        {#if filters.tab}
+          {#key JSON.stringify([filters.tab, filters.region, filters.zone, filters.site, filters.role])}
+            <InstallationPaths bind:this={pathList} {api} {t} kind={filters.tab} scope={filters} />
+          {/key}
+        {/if}
       {/if}
     </section>
-
   {/if}
-  {#if data}
+  {#if data && !paths}
     <section class="panel install-panel">
       <h2>{t('Registered roles')} · {data.total ?? '—'}</h2>
       <div class="install-toolbar">
@@ -277,11 +284,9 @@
       {/if}
     </section>
 
-  {:else if !error && !fallback}
+  {:else if !data && !error && !fallback}
     <p role="status">{t('Loading…')}</p>
   {/if}
-
-  <Infrastructure bind:this={infrastructure} embedded {api} {t} section="fleet" {open} {canManage} localNavigation={false} />
 
 <dialog bind:this={dialog} onclose={() => { selected = null; opener?.focus(); }} aria-labelledby="installation-device">
   {#if detail}
@@ -314,7 +319,6 @@
   .install-panel .failure { color:#a52626; }
   .install-panel .delay { color:#904600; }
   .install-panel [aria-pressed=true] { border-color:var(--accent); color:var(--accent); background:#edf7f3; }
-  .paths-heading { margin-top:1.25rem; justify-content:space-between; }
   .path-types,.direction { display:flex; gap:.5rem 1rem; flex-wrap:wrap; }
   .path-types { border-bottom:1px solid var(--line); }
   .path-types button { border:0; border-radius:0; border-bottom:3px solid transparent; padding:.5rem .25rem; white-space:normal; }

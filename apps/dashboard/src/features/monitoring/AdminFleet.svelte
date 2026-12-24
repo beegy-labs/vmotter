@@ -6,7 +6,7 @@
   import { previousPageOffset, observationLabels, observationOptions } from "../../shared/observability/observation.js";
   import WorkerGroupCapacityTable from "../../shared/ui/WorkerGroupCapacityTable.svelte";
   import SiteInventory from './SiteInventory.svelte';
-  import { formatBytes, formatMetricNumber, formatNullableNumber as number } from '../../shared/format/format-metrics.js';
+  import { formatNullableNumber as number } from '../../shared/format/format-metrics.js';
   import { nodeRoles } from '../../shared/observability/node-roles.js';
   import { onMount, tick } from 'svelte';
 
@@ -502,26 +502,11 @@
       <div class="fleet-static-metric"><span>{t('Zones')}</span><strong>{number(summary.registration?.zones)}</strong></div>
     </div>
     <SiteInventory inventory={summary.site_inventory} {t} {region} {openHosts} />
-    <section class="panel">
-      <div class="panel-heading"><h2>{t('Edge traffic · latest report')}</h2></div>
-      {#if summary.edge_bytes_global}
-        {@const sample = summary.edge_bytes_global}
-        <div class="fleet-details">
-          {#if sample.host}<strong>{sample.host}</strong>{/if}
-          <span>{t('Received')} (RX) <strong>{formatBytes(sample.rx)}</strong> · {formatBytes(sample.rx / sample.seconds)}/s</span>
-          <span>{t('Sent')} (TX) <strong>{formatBytes(sample.tx)}</strong> · {formatBytes(sample.tx / sample.seconds)}/s</span>
-          <small>{t('Last report from this Edge host. Bytes and average rates include IPv4 headers.')}</small>
-          <small>{formatMetricNumber(sample.seconds)} s · {new Date(sample.reported_at * 1000).toLocaleString()}</small>
-        </div>
-      {:else}
-        <p class="muted">{t('No valid Edge sample in the last 90 seconds.')}</p>
-      {/if}
-    </section>
     {#if summary.managed_vks}
       {@const service = summary.vks_global}
       <section class="panel">
         <div class="panel-heading"><h2>VKS · {t('All regions')}</h2>
-          <span>{t('Worker groups')} · {number(service?.groups.length)}</span>
+          <span>{t('Active worker groups')} · {number(service?.active_groups)}</span>
         </div>
         <div class="fleet-details">
           <span>{t('Ready masters / total')} <strong>{number(service?.masters?.ready)} / {number(service?.masters?.total)}</strong></span>

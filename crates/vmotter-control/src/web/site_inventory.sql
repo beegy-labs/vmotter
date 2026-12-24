@@ -1,5 +1,5 @@
 WITH machines AS (
-    SELECT id,name,roles,worker_name,site,zone,region FROM (
+    SELECT id,name,roles,worker_id,worker_name,site,zone,region FROM (
 __INSTALLATION_INVENTORY__
     ) inventory
     WHERE $1::text IS NULL OR coalesce(region_id::text,'unassigned')=$1

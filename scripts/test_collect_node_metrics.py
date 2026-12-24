@@ -47,12 +47,24 @@ class CollectionTests(unittest.TestCase):
     def test_host_keeps_guest_cpu_from_being_counted_twice(self):
         with tempfile.TemporaryDirectory() as location:
             proc = Path(location)
-            (proc / "stat").write_text("cpu 100 2 10 900 12 1 1 0 20 3\n")
+            (proc / "stat").write_text("cpu 100 2 10 900 12 1 1 0 20 3\ncpu0 50\ncpu1 50\n")
             (proc / "meminfo").write_text("MemTotal: 1024 kB\nMemAvailable: 512 kB\n")
-            self.assertEqual(collector.host_counters(proc, 100), {
+            interfaces = proc / "net-devices"
+            for name, rx, tx, device in [("eno1", 100, 500, True), ("eno2", 25, 40, True), ("br0", 125, 540, False)]:
+                interface = interfaces / name
+                statistics = interface / "statistics"
+                statistics.mkdir(parents=True)
+                if device:
+                    (interface / "device").mkdir()
+                (statistics / "rx_bytes").write_text(str(rx))
+                (statistics / "tx_bytes").write_text(str(tx))
+            self.assertEqual(collector.host_counters(proc, 100, interfaces), {
                 "cpu_time_ns": "1140000000",
+                "vcpus": 2,
                 "host_memory_total_bytes": "1048576",
                 "host_memory_available_bytes": "524288",
+                "network_rx_bytes": "125",
+                "network_tx_bytes": "540",
             })
 
     def test_expiry_during_sampling_discards_whole_result(self):

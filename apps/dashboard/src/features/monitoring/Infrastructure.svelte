@@ -5,48 +5,25 @@
   import { pageTitles } from '../../app/admin-navigation.js';
   import { observationOptions, observationRefreshMs } from "../../shared/observability/observation.js";
   import WorkerGroupCapacityTable from "../../shared/ui/WorkerGroupCapacityTable.svelte";
-  import MasterLoad from './MasterLoad.svelte';
-  import { onMount } from 'svelte';
-  import HistoryChart from '../../shared/charts/HistoryChart.svelte';
+  import StoredHistory from './StoredHistory.svelte';
+  import MonitoringHistory from './MonitoringHistory.svelte';
+  import { onMount, untrack } from 'svelte';
   import SiteInventory from './SiteInventory.svelte';
-  import { sumMeasurements as sum, formatMebibytes, formatMetricNumber, formatNullableNumber as number, formatByteRate as rate } from '../../shared/format/format-metrics.js';
+  import { sumMeasurements as sum, formatMebibytes, formatNullableNumber as number } from '../../shared/format/format-metrics.js';
 
-  let { api, t, section, open, canManage, localNavigation = true, embedded = false } = $props();
-  const readFleetEvents = createFleetEventReader(api);
+  let { api, t, section, open } = $props();
+  const readFleetEvents = untrack(() => createFleetEventReader(api));
   let summary = $state(null);
   let error = $state('');
   let request = $state(null);
   let updated = $state(null);
-  let edgeSamples = $state([]);
-  let edgeHost;
-  let direction = $state('rx');
   let events = $state(null);
-  let eventError = $state(false);
-  const trafficWindow = 10 * 60 * 1000;
-  let edgePoints = $derived(edgeSamples.map(sample => ({
-    time: sample.time, value: sample[direction],
-  })));
-
-  function recordEdgeSample(sample, now) {
-    if (sample?.host && sample.host !== edgeHost) {
-      edgeSamples = [];
-      edgeHost = sample.host;
-    }
-    const time = sample?.reported_at * 1000;
-    if (sample && time <= now + 1000 && time >= now - trafficWindow &&
-        Number.isFinite(sample.seconds) && sample.seconds > 0 &&
-        Number.isFinite(sample.rx) && sample.rx >= 0 &&
-        Number.isFinite(sample.tx) && sample.tx >= 0 &&
-        !(edgeSamples.at(-1)?.time >= time)) {
-      edgeSamples = [...edgeSamples, { time, rx: sample.rx / sample.seconds, tx: sample.tx / sample.seconds }];
-    }
-    edgeSamples = edgeSamples.filter(point => point.time >= now - trafficWindow);
-  }
+  let eventError = $state('');
   let groupSearch = $state('');
+  let chart = $state();
   let groups = $derived(summary?.vks_global?.groups ?? []);
   let visibleGroups = $derived(groups.filter(group =>
     [group.project, group.name ?? group.id, group.id].some(value => value.toLowerCase().includes(groupSearch.trim().toLowerCase()))));
-  const headings = { fleet: 'Infrastructure overview', metal: 'Physical servers', vks: pageTitles['vks'] };
   let capacities = $derived((summary?.site_inventory?.servers ?? [])
     .filter(server => server.observation?.state === 'current' && server.observation.capacity)
     .map(server => server.observation.capacity));
@@ -57,7 +34,7 @@
 
   let lastEventsCheck = -Infinity;
 
-  export async function refresh() {
+  async function refresh() {
     if (request) return;
     const active = new AbortController();
     request = active;
@@ -70,16 +47,18 @@
         .then(result => {
           if (!active.signal.aborted) {
             events = result.rows.slice(0, 5);
-            eventError = false;
+            eventError = '';
           }
-        }, () => {
-          if (!active.signal.aborted) eventError = true;
+        }, failure => {
+          if (!active.signal.aborted) {
+            if ([401, 403].includes(failure.status)) events = null;
+            eventError = failure.message;
+          }
         }) : null;
       const result = await api('/api/monitor/summary', options);
       if (active.signal.aborted) return;
       summary = result;
       updated = new Date();
-      recordEdgeSample(result.edge_bytes_global, updated.getTime());
       error = '';
     } catch (failure) {
       if (!active.signal.aborted) error = failure.message;
@@ -90,8 +69,9 @@
   }
 
   onMount(() => {
+    if (section === 'edge-history') return;
     void refresh();
-    const timer = setInterval(refresh, observationRefreshMs);
+    const timer = section === 'resource-history' ? undefined : setInterval(refresh, observationRefreshMs);
     return () => { request?.abort(); clearInterval(timer); };
   });
 </script>
@@ -100,30 +80,36 @@
   <div><dt>{t(label)}</dt><dd>{value}{#if unit} <small>{unit}</small>{/if}</dd></div>
 {/snippet}
 
-{#if embedded}
-  <header class="scope-heading">
-    <h2>{t('All environments')}</h2>
-    {#if updated}<small>{t('Last refreshed')} · {updated.toLocaleTimeString()}</small>{/if}
-  </header>
-{:else}
 <PageHeader>
   <div>
-    <h1>{t(headings[section])}</h1>
-    {#if updated}<small class="muted">{t('Last refreshed')} · {updated.toLocaleTimeString()}</small>{/if}
+    <h1>{t(pageTitles[section])}</h1>
+    {#if updated && section !== 'resource-history'}<small class="muted">{t('Last refreshed')} · {updated.toLocaleTimeString()}</small>{/if}
   </div>
   <div class="action-list">
-    {#if section === 'vks'}<button class="secondary" type="button" onclick={() => open('fleet-diagnostics')}>{t('Kubernetes diagnostics')}</button>{/if}
-    <button class="secondary" type="button" onclick={refresh} disabled={!!request}>{t('Refresh')}</button>
+    {#if section === 'fleet'}
+      <button class="secondary" type="button" onclick={() => open('resource-history')}>{t('Resource history')}</button>
+    {:else if section === 'vks'}
+      <button class="secondary" type="button" onclick={() => open('fleet-diagnostics')}>{t('Kubernetes diagnostics')}</button>
+    {:else if section === 'edge-history'}
+      <button class="secondary" type="button" onclick={() => open('communication-paths')}>{t('Communication paths')}</button>
+    {/if}
+    <button class="secondary" type="button" onclick={() => {
+      chart?.refresh();
+      if (section !== 'edge-history') void refresh();
+    }} disabled={!!request}>{t('Refresh')}</button>
   </div>
 </PageHeader>
-{/if}
 
 {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
-{#if !summary}
+{#if section === 'edge-history'}
+  <StoredHistory bind:this={chart} {api} {t} kind="edge" heading={false} />
+{:else if section === 'resource-history'}
+  <MonitoringHistory bind:this={chart} {api} {t} clusters={summary?.clusters ?? []} servers={summary?.site_inventory?.servers ?? []} />
+{:else if !summary}
   {#if !error}<p role="status" class="muted">{t('Loading…')}</p>{/if}
 {:else if section === 'fleet'}
   <div class="overview-metrics">
-    <button type="button" onclick={() => open('metal')}>
+    <button type="button" onclick={() => open('installation-topology')}>
       <span>{t('Physical servers')}</span>
       <strong>{number(summary.site_inventory?.servers.length)}</strong>
       <small>{t('Open inventory')} →</small>
@@ -173,36 +159,9 @@
         <small>{t('Hosts with current capacity data')} · {capacities.length} / {number(summary.configured_hosts)}</small>
       </div>
     </section>
-    <section class="panel edge-panel">
-      <div class="panel-heading"><h2>{t('Edge traffic')}</h2>
-        <div class="traffic-switch" aria-label={t('Edge traffic')}>
-          <button type="button" aria-pressed={direction === 'rx'} onclick={() => { direction = 'rx'; }}>RX</button>
-          <button type="button" aria-pressed={direction === 'tx'} onclick={() => { direction = 'tx'; }}>TX</button>
-        </div>
-      </div>
-      <div class="network-status">
-        {#if summary.edge_bytes_global}
-          {@const sample = summary.edge_bytes_global}
-          <div class="traffic-values">
-            <span>RX <strong>{rate(sample.rx / sample.seconds)}</strong></span>
-            <span>TX <strong>{rate(sample.tx / sample.seconds)}</strong></span>
-          </div>
-          <small>{sample.host} · {formatMetricNumber(sample.seconds)} s · {new Date(sample.reported_at * 1000).toLocaleTimeString()}</small>
-        {:else}
-          <span class="muted">{t('No valid Edge sample in the last 90 seconds.')}</span>
-        {/if}
-        {#if edgePoints.length}
-          {#key direction}
-            <HistoryChart points={edgePoints} hours={Math.min(trafficWindow, Math.max(120000, updated.getTime() - edgePoints[0].time + 15000)) / 3_600_000} end={Math.max(updated.getTime(), edgePoints.at(-1).time)}
-              label={direction.toUpperCase()} format={rate} maximumGap={90000} {t} />
-          {/key}
-        {/if}
-        <small>{t('Edge samples collected while this view is open.')} {edgePoints.length ? new Date(edgePoints[0].time).toLocaleTimeString() : ''}</small>
-      </div>
-    </section>
     <section class="panel dhcp-panel">
       <div class="panel-heading"><h2>{t('Network status')}</h2>
-        <button type="button" class="text-button" onclick={() => open('fleet-networks')}>{t('Networking')} →</button>
+        <button type="button" class="text-button" onclick={() => open('edge-history')}>{t('Edge traffic')} →</button>
       </div>
       <div class="network-status">
         {#if summary.site_inventory?.external}
@@ -218,25 +177,20 @@
     </section>
   </div>
 {:else if section === 'metal'}
-  {#if localNavigation}
-    <div class="infra-actions">
-      <button class="secondary" type="button" onclick={() => open('fleet-hosts')}>{t('Nodes')}</button>
-      {#if canManage}
-        <button class="secondary" type="button" onclick={() => open('nodes')}>{t('vCPU allocation')}</button>
-        <button class="secondary" type="button" onclick={() => open('fleet-registration')}>{t('Host registration')}</button>
-      {/if}
-    </div>
-  {/if}
+  <StoredHistory bind:this={chart} {api} {t} kind="physical" servers={summary.site_inventory?.servers ?? []} />
   <SiteInventory inventory={summary.site_inventory} {t} region="" openHosts={() => open('fleet-hosts')} showNetwork={false} />
 {:else}
   {#if summary.managed_vks}
     {@const service = summary.vks_global}
     <MetricStrip>
       {@render stat('Ready VKS masters / total', number(service?.masters?.ready) + ' / ' + number(service?.masters?.total))}
-      {@render stat('VKS worker groups', service ? number(groups.length) : '—')}
-      {@render stat('Running pods', number(summary.counts?.running_pods))}
+      {@render stat('Active worker groups', number(service?.active_groups))}
+      {@render stat('Ready managed workers / target', number(service?.managed_workers?.ready) + ' / ' + number(service?.managed_workers?.desired))}
+      <div><dt>{t('Running project pods')}</dt><dd>{number(service?.running_pods?.project)}</dd>
+        <small class="muted">{t('Running pods in cluster')} · {number(service?.running_pods?.total)}</small>
+      </div>
     </MetricStrip>
-    {#if !error}<MasterLoad {api} {t} {updated} clusters={summary.clusters ?? []} />{/if}
+    <StoredHistory bind:this={chart} {api} {t} kind="vks" clusters={summary.clusters ?? []} />
 
       <section class="panel">
         <div class="panel-heading"><h2>{t('VKS worker groups')}</h2>
@@ -260,8 +214,8 @@
       <div class="panel-heading"><h2>{t('Recent host changes')}</h2>
         <button type="button" class="text-button" onclick={() => open('fleet-events')}>{t('View events')} →</button>
       </div>
-      {#if eventError}<p role="status" class="error">{t('Collection failed')}</p>
-      {:else if events?.length}
+      {#if eventError}<p class="activity-message muted" role="status">{t(eventError)}</p>{/if}
+      {#if events?.length}
         <ul class="activity-list">
           {#each events as event (event.id)}
             <li>
@@ -272,14 +226,13 @@
             </li>
           {/each}
         </ul>
-      {:else}
-        <p class="network-status muted">{t(events ? 'No matching resources' : 'Loading…')}</p>
+      {:else if !eventError}
+        <p class="activity-message muted">{t(events ? 'No matching resources' : 'Loading…')}</p>
       {/if}
     </section>
 {/if}
 
 <style>
-  .scope-heading { display:flex; align-items:baseline; flex-wrap:wrap; gap:.5rem 1rem; border-top:1px solid var(--line); padding:1rem 0; }
   .overview-metrics, .overview-columns { display: grid; gap: .8rem; margin-bottom: .9rem; }
   .overview-metrics { grid-template-columns: repeat(5, minmax(0, 1fr)); background:var(--line); gap:1px; border:1px solid var(--line); border-radius:var(--radius); overflow:hidden; }
   .overview-metrics > * { display: grid; align-content: start; justify-items: start; gap: .25rem; margin: 0; padding: .8rem .95rem; border:0; border-radius:0; overflow-wrap:anywhere; background: #fff; text-align: left; white-space: normal; }
@@ -289,10 +242,8 @@
   .overview-metrics :is(strong, dd) { margin: 0; font-size: 1.55rem; font-weight: 730; line-height: 1.25; font-variant-numeric: tabular-nums; }
   .overview-columns {
     grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
-    grid-template-areas: 'edge compute' 'edge dhcp';
-    grid-template-rows: auto 1fr;
+    grid-template-areas: 'compute dhcp';
   }
-  .edge-panel { grid-area: edge; }
   .compute-panel { grid-area: compute; }
   .dhcp-panel { grid-area: dhcp; }
   .overview-columns .panel { margin-bottom: 0; }
@@ -305,21 +256,18 @@
   meter::-webkit-meter-optimum-value { background: #268063; }
   .network-status { display: grid; gap: .75rem; }
   .network-status h3 { margin: 0 0 .25rem; font-size: .88rem; }
-  .traffic-values, .infra-actions, .attention { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem 1rem; }
-  .traffic-switch { display: flex; gap: .25rem; }
-  .traffic-switch button { min-height: 1.85rem; padding: .15rem .5rem; font-size: .75rem; }
-  .traffic-switch button[aria-pressed="true"] { color: white; background: var(--accent); border-color: var(--accent); }
+  .activity-message { padding: .85rem 1rem; margin: 0; }
   .activity-list { list-style: none; margin: 0; padding: 0 .9rem; }
   .activity-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem .75rem; padding: .65rem 0; }
   .activity-list li + li { border-top: 1px solid var(--line); }
   .activity-list :is(small,time) { display: block; color: var(--muted); font-size: .76rem; }
-  .infra-actions, .attention { margin-bottom: .9rem; }
+  .attention { margin-bottom: .9rem; }
   .attention { justify-content: space-between; padding: .55rem .85rem; border: 1px solid #decba7; border-radius: var(--radius); background: #fff8e8; color: #593b17; }
   @media (max-width: 1000px) {
     .overview-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .overview-columns {
       grid-template-columns: 1fr;
-      grid-template-areas: 'compute' 'edge' 'dhcp';
+      grid-template-areas: 'compute' 'dhcp';
       grid-template-rows: auto;
     }
   }

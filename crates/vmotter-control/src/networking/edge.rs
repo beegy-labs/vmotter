@@ -954,6 +954,7 @@ fn acknowledge_withdrawals(
 pub(crate) fn report(
     status: Status,
     archive: bool,
+    monitor: bool,
     private_suffix: Option<&str>,
     managed_subnets: &BTreeSet<Uuid>,
 ) -> Result<bool> {
@@ -1000,6 +1001,16 @@ pub(crate) fn report(
          WHERE id AND generation = $2",
         &[&value, &status.generation, &leases],
     )?;
+    if updated == 1 && monitor && status.applied
+        && let Some(sample) = status.edge_bytes.as_ref()
+    {
+        tx.execute(
+            "SELECT vmotter.append_observation_journal(
+                 'installation_metric',NULL,id,'edge_meter',NULL,$1)
+             FROM vmotter.fleet_installation WHERE singleton",
+            &[&serde_json::to_value(sample)?],
+        )?;
+    }
     if updated == 1 && status.applied && !status.withdrawn.is_empty() {
         acknowledge_withdrawals(&mut tx, &status.withdrawn, managed_subnets)?;
     }
@@ -1158,7 +1169,7 @@ mod target_tests {
                 "managed_leases": [{"subnet": subnet, "address": "172.30.62.2",
                                     "mac": "02:00:00:00:62:02", "expires_at": expires_at}]
             }))?;
-            report(status, false, None, &BTreeSet::from([subnet]))
+            report(status, false, false, None, &BTreeSet::from([subnet]))
         };
         db.execute("UPDATE vmotter.edge_policy SET generation=1 WHERE id", &[])?;
         assert!(report_lease(1, true)?);

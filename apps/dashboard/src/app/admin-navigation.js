@@ -9,12 +9,17 @@ export const pageTitles = {
   'ssh-keys': 'SSH keys',
   overview: 'Kubernetes diagnostics',
   fleet: installationTitle,
+  'resource-history': 'Resource history',
+  'installation-topology': 'Installation topology',
+  'edge-history': 'Edge traffic',
+  'communication-paths': 'Communication paths',
+  'service-observations': 'Service logs and audit',
   metal: 'Physical servers',
   vks: 'VKS operations',
   'fleet-hosts': 'Nodes',
   'fleet-events': 'Host changes',
   'fleet-networks': 'VPCs and network ports',
-  'log-storage-status': 'Log storage status',
+  'log-storage-status': 'Storage and recovery',
   'fleet-registration': 'Host registration',
   'network-settings': 'Network settings',
   'port-verification': 'Port verification',
@@ -45,11 +50,11 @@ const admin = {
   ],
   monitor: [
     [installationTitle, 'fleet'],
-    [pageTitles.metal, 'metal', 'fleet-hosts'],
-    ['Networking', 'fleet-networks'],
-    ['VKS', 'vks'],
-    [pageTitles['fleet-events'], 'fleet-events'],
-    ['Log storage', 'log-storage-status']
+    ['Resources', 'resource-history', 'metal', 'vks'],
+    ['Networking', 'edge-history', 'communication-paths', 'fleet-networks'],
+    ['Events and logs', 'fleet-events', 'service-observations'],
+    ['Inventory', 'installation-topology', 'fleet-hosts'],
+    [pageTitles['log-storage-status'], 'log-storage-status']
   ]
 };
 
@@ -103,6 +108,11 @@ export function consoleArea(page) {
 
 const monitorRoutes = {
   fleet: { view: '' },
+  'resource-history': { view: 'resources' },
+  'installation-topology': { view: 'topology' },
+  'edge-history': { view: 'edge' },
+  'communication-paths': { view: 'paths' },
+  'service-observations': { view: 'service-logs' },
   metal: { view: 'metal' },
   vks: { view: 'vks' },
   'log-storage-status': { view: 'log-storage-status' },
@@ -118,6 +128,10 @@ const managementViews = { 'fleet-registration': 'hosts', 'network-settings': 'ne
 export function monitorRoute(params) {
   if (params.get('area') !== 'monitor') return { page: 'fleet' };
   const view = params.get('view');
+  if (!view && params.has('tab')) return { page: 'communication-paths' };
+  if (!view && ['region', 'zone', 'site', 'role', 'state', 'offset'].some(key => params.has(key))) {
+    return { page: 'installation-topology' };
+  }
   const route = Object.entries(monitorRoutes).find(([, route]) => route.view === view || route.aliases?.includes(view));
   if (!route) return { page: 'fleet' };
   const [page, { scope = [] }] = route;

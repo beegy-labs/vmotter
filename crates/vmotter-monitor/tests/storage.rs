@@ -34,7 +34,7 @@ async fn writes_only_authorized_batches_and_reads_logical_samples() {
     let installation = Uuid::from_u128(1);
     let project = Uuid::from_u128(2);
     let resource = Uuid::from_u128(3);
-    let policy = Snapshot {
+    let mut policy = Snapshot {
         installation_id: installation,
         revision: 1,
         issued_at_ms: now,
@@ -151,4 +151,46 @@ async fn writes_only_authorized_batches_and_reads_logical_samples() {
     assert_eq!(page["rows"][0]["id"], 1);
     let other = store.fleet_events(Uuid::from_u128(9), &selection).await.unwrap();
     assert!(other["rows"].as_array().unwrap().is_empty());
+    let host = Uuid::from_u128(4);
+    policy.senders.get_mut("test-node").unwrap().host_collector = true;
+    let host_request = Ingest {
+        version: VERSION,
+        batches: vec![Batch {
+            batch_id: Uuid::from_u128(60),
+            source_id: "test-node".into(),
+            kind: Kind::HostMetrics,
+            resource_id: host,
+            generation: 1,
+            records: vec![Sample {
+                event_id: Uuid::from_u128(61),
+                sampled_at_ms: now,
+                counters: Counters {
+                    vcpus: Some(4),
+                    cpu_time_ns: Some(Counter(u64::MAX)),
+                    host_memory_total_bytes: Some(Counter(8_000)),
+                    host_memory_available_bytes: Some(Counter(3_000)),
+                    ..Default::default()
+                },
+            }],
+        }],
+    };
+    store.insert(&host_request, &policy, &fingerprint, now).await.unwrap();
+    let physical = store.physical_history(installation, &[host].into(), now-1000, now+1, 60_000).await.unwrap();
+    assert_eq!(physical[0]["vcpus"], 4);
+    assert_eq!(physical[0]["cpu_time_ns"], u64::MAX.to_string());
+    let rows = [("edge_meter", serde_json::json!({"host":"edge", "rx":300, "seconds":30})),
+        ("vks_node", serde_json::json!({"cluster":"blue", "uid":"node", "host":"vks", "role":"master"}))];
+    let metrics = rows.into_iter().enumerate().map(|(i,(action,data))| Entry {
+        id: 10+i as i64, kind: JournalKind::InstallationMetric, project_id: None,
+        resource_id: installation, action: action.into(), occurred_at_ms: now as i64,
+        data: Some(data.to_string()),
+    }).collect::<Vec<_>>();
+    store.insert_journal(installation, &metrics).await.unwrap();
+    for (action,cluster) in [("edge_meter",""),("vks_node","blue")] {
+        let records = store.installation_history(installation,action,cluster,now-1000,now+1,60_000).await.unwrap();
+        assert_eq!(records.len(),1);
+    }
+    let filtered = store.installation_history(installation,"vks_node","red",now-1000,now+1,60_000).await.unwrap();
+    assert!(filtered.is_empty());
+
 }

@@ -443,12 +443,13 @@ pub(super) async fn edge_report(
     let generation = status.generation;
     let route_offer = status.route_offer;
     let applied = status.applied;
+    let monitor = app.observation_master.is_some();
     let archive = app.observation_master.is_some()
         || app.config.instance_history.as_ref().is_some_and(|settings| settings.load_balancers);
     let suffix = private_balancer_suffix(&app.config).map(str::to_owned);
     let subnets = app.config.edge_dhcp_subnets.clone();
     let accepted = task::spawn_blocking(move || {
-        let accepted = edge::report(status, archive, suffix.as_deref(), &subnets)?;
+        let accepted = edge::report(status, archive, monitor, suffix.as_deref(), &subnets)?;
         if accepted && let Some(offer) = route_offer {
             let outcome = crate::storage::connect().and_then(|mut db| {
                 crate::route_evidence::acknowledge(&mut db, offer, generation, applied)

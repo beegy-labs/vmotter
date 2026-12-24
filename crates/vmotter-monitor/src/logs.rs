@@ -101,6 +101,7 @@ async fn receive(
 
 #[derive(Deserialize)]
 pub struct LogQuery {
+    hours: Option<u8>,
     from_ms: Option<u64>,
     to_ms: Option<u64>,
     before: Option<String>,
@@ -113,11 +114,15 @@ pub struct LogQuery {
 
 impl LogQuery {
     fn selection(&self, now: u64) -> Result<LogSelection, Failure> {
-        if self.raw && (self.from_ms.is_none() || self.to_ms.is_none()) {
+        let hours = self.hours.unwrap_or(1);
+        if !(1..=24).contains(&hours)
+            || (self.hours.is_some() && self.from_ms.is_some())
+            || (self.raw && (self.from_ms.is_none() || self.to_ms.is_none()))
+        {
             return Err(Failure::Invalid);
         }
         let to = self.to_ms.unwrap_or(now);
-        let from = self.from_ms.unwrap_or_else(|| to.saturating_sub(3_600_000));
+        let from = self.from_ms.unwrap_or_else(|| to.saturating_sub(u64::from(hours) * 3_600_000));
         if from >= to || to > now || to - from > 86_400_000 {
             return Err(Failure::Invalid);
         }

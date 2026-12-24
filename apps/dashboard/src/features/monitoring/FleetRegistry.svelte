@@ -3,6 +3,7 @@
   import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
   import { previousPageOffset, observationLabels, observationOptions } from "../../shared/observability/observation.js";
+  import StoredHistory from './StoredHistory.svelte';
   import HostCapacity from './HostCapacity.svelte';
   import { onMount } from 'svelte';
 
@@ -448,6 +449,10 @@
       {/if}
     </details>
   </section>
+{/if}
+
+{#if detail && mode !== 'manage'}
+  {#key detail.id}<StoredHistory {api} {t} kind="physical" host={detail.id} />{/key}
 {/if}
 
 {#if detail && mode !== 'manage'}

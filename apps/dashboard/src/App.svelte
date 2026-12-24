@@ -33,6 +33,7 @@
   import FleetRegistry from './features/monitoring/FleetRegistry.svelte';
   import WorkerGroup from './features/vks/WorkerGroup.svelte';
   import LogStorageStatus from './features/monitoring/LogStorageStatus.svelte';
+  import BackupStatus from './features/monitoring/BackupStatus.svelte';
   import Monitoring from './features/monitoring/Monitoring.svelte';
   import InstanceTemplates from './features/compute/InstanceTemplates.svelte';
   import InstanceMetrics from './shared/observability/InstanceMetrics.svelte';
@@ -808,25 +809,30 @@
       {:else if page === 'vks-access'}
         <WorkerGroup monitorCapabilities={ui?.monitor_capabilities} {api} {t} scoped historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
       {:else if page === 'log-storage-status' && observing}
-        <PageHeader><h1>{t('Log storage status')}</h1></PageHeader>
+        <PageHeader><h1>{t(pageTitles[page])}</h1></PageHeader>
         <LogStorageStatus {api} {t} />
+        <BackupStatus {api} {t} />
+      {:else if page === 'service-observations' && observing}
+        <PageHeader><h1>{t(pageTitles[page])}</h1></PageHeader>
+        <InstallationObservation {api} {t} />
       {:else if page === 'monitoring' && management}
         <Monitoring {api} {t} />
         {#if ui?.monitor_enabled}
           <ObservationPolicies {api} {jobs} {t} />
-          <InstallationObservation {api} {t} />
         {/if}
       {:else if page === 'templates'}
         <InstanceTemplates {api} {t} {images} limits={ui?.vm_size_limits} />
-      {:else if observing && page === 'fleet'}
-        {@render deferredView(() => import('./features/monitoring/InstallationOverview.svelte'), {
-          api, t, open: selectWorkspacePage, canManage: management,
-          openNode: (id, region) => { observedHost = id; hostRegion = region ?? ''; hostStatus = ''; navigate('fleet-hosts'); }
-        })}
-      {:else if observing && ['metal', 'vks'].includes(page)}
+      {:else if observing && ['installation-topology', 'communication-paths'].includes(page)}
+        {#key page}
+          {@render deferredView(() => import('./features/monitoring/InstallationOverview.svelte'), {
+            api, t, section: page, open: selectWorkspacePage,
+            openNode: (id, region) => { observedHost = id; hostRegion = region ?? ''; hostStatus = ''; navigate('fleet-hosts'); }
+          })}
+        {/key}
+      {:else if observing && ['fleet', 'resource-history', 'edge-history', 'metal', 'vks'].includes(page)}
         {#key page}
           {@render deferredView(() => import('./features/monitoring/Infrastructure.svelte'), {
-            api, t, section: page, canManage: management, localNavigation: false, open: selectWorkspacePage
+            api, t, section: page, open: selectWorkspacePage
           })}
         {/key}
       {:else if page === 'fleet-diagnostics' && observing}
@@ -855,7 +861,8 @@
       {:else if page === 'overview'}
         {#key JSON.stringify([overviewCluster, overviewRegion])}
           {@render deferredView(() => import('./features/vks/ClusterOverview.svelte'), {
-            api, t, cluster: overviewCluster, region: overviewRegion
+            api, t, cluster: overviewCluster, region: overviewRegion,
+            openHistory: observing ? () => selectWorkspacePage('vks') : undefined
           })}
         {/key}
       {:else if page === 'jobs'}

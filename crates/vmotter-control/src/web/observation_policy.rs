@@ -820,6 +820,7 @@ async fn journal(
                 kind: match row.get::<_, &str>(1) {
                     "event" => Kind::Event,
                     "traffic" => Kind::Traffic,
+                    "installation_metric" => Kind::InstallationMetric,
                     _ => Kind::Audit,
                 },
                 data: row.get(6),

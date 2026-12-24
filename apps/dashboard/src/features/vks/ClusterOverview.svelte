@@ -1,13 +1,12 @@
 <script>
   import PageHeader from '../../shared/ui/PageHeader.svelte';
-  import { counterRate } from '../../shared/charts/history-series.js';
+  import StoredHistory from '../monitoring/StoredHistory.svelte';
   import { observationOptions, observationRefreshMs } from "../../shared/observability/observation.js";
   import { onMount } from 'svelte';
-  import { sumMeasurements as sum, formatBytes, formatByteRate as rate } from '../../shared/format/format-metrics.js';
+  import { sumMeasurements as sum, formatBytes } from '../../shared/format/format-metrics.js';
   import { isWorker, nodeRoles } from '../../shared/observability/node-roles.js';
-  let { api, t, cluster = '', region = '' } = $props();
+  let { api, t, cluster = '', region = '', openHistory } = $props();
   let data = $state(null);
-  let previous = new Map();
   let busy = $state(false);
   let error = $state('');
   const lifetime = new AbortController();
@@ -51,8 +50,6 @@
     view = 'pods';
     if (name) document.getElementById('cluster-lists')?.scrollIntoView({block: 'start'});
   }
-  const cpu = value => value == null ? '—' : (value / 1e9).toFixed(2);
-
   async function refresh() {
     if (busy) return;
     busy = true;
@@ -67,14 +64,6 @@
         error = '';
         return;
       }
-      for (const node of report.nodes) {
-        const last = previous.get(node.name);
-        const elapsed = Date.parse(node.sampled) - Date.parse(last?.sampled);
-        for (const key of ['rx', 'tx']) {
-          node[key + 'Rate'] = counterRate(node[key], last?.[key], elapsed);
-        }
-      }
-      previous = new Map(report.nodes.map(node => [node.name, node]));
       data = report;
       timestamp = new Date(report.observed_at ? report.observed_at * 1000 : Date.now()).toLocaleTimeString();
       error = '';
@@ -96,7 +85,12 @@
     <h1>Kubernetes{cluster ? ' · ' + cluster : ''}</h1>
     <p class="muted">{[region === 'unassigned' ? t('Unassigned region') : data?.region_name, timestamp, t('Refresh every 30 seconds')].filter(Boolean).join(' · ')}</p>
   </div>
-  <button class="secondary" disabled={busy} onclick={refresh}>{t('Refresh')}</button>
+  <div class="action-list">
+    {#if openHistory && region}
+      <button class="secondary" onclick={openHistory}>{t('VKS node history')}</button>
+    {/if}
+    <button class="secondary" disabled={busy} onclick={refresh}>{t('Refresh')}</button>
+  </div>
 </PageHeader>
 {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
 {#if data?.collection_state === 'failed' || data?.collection_state === 'stale'}
@@ -120,6 +114,11 @@
       <span class="track"><span style:width={pods.length ? pending/pods.length*100+'%' : '0%'}></span></span>
     </button>
   </div>
+  {#if openHistory && !region && (data.cluster || cluster)}
+    {#key data.cluster || cluster}
+      <StoredHistory {api} {t} kind="vks" clusters={[data.cluster || cluster]} />
+    {/key}
+  {/if}
   <div id="cluster-lists" class="switcher">
     <button aria-pressed={view === 'nodes'} onclick={() => view = 'nodes'}>{t('VKS nodes')} · {nodes.length.toLocaleString()}</button>
     <button aria-pressed={view === 'pods'} onclick={() => view = 'pods'}>{t('Pods')} · {pods.length.toLocaleString()}</button>
@@ -130,7 +129,7 @@
   {#if view === 'nodes'}
   <section class="panel">
     <div class="list-toolbar">
-      <h2>{t('Node usage')} ({shown.length})</h2>
+      <h2>{t('VKS nodes')} ({shown.length})</h2>
       <input class="instance-search" type="search" aria-label={t('Search nodes')} placeholder={t('Search nodes')} bind:value={nodeQuery} oninput={() => nodeLimit = 25} />
       <select aria-label={t('VKS nodes')} bind:value={role} onchange={() => nodeLimit = 25}>
         <option value="all">{t('All nodes')}</option>
@@ -142,29 +141,25 @@
     </div>
     <div class="table-scroll">
       <table>
-        <thead><tr><th>{t('VKS nodes')}</th><th>{t('Pods')}</th><th>CPU</th><th>{t('Memory')}</th><th>RX</th><th>TX</th></tr></thead>
+        <thead><tr><th>{t('VKS nodes')}</th><th>{t('Pods')}</th><th>CPU</th><th>{t('Memory')}</th></tr></thead>
         <tbody>
           {#each shown.slice(0, nodeLimit) as node (node.name)}
             <tr>
               <td><button class="text-button" onclick={() => showPods(node.name)}>{node.name}</button>
                 <small>{nodeRoles(node, t)} · <span class:down={!node.ready}>{t(node.ready ? 'Ready' : 'Unavailable')}</span></small></td>
               <td data-label="{t('Pods')}">{podCounts.get(node.name) ?? 0} / {node.slots}</td>
-              <td data-label="CPU">{cpu(node.usedCpu)} / {node.cpu}</td>
-              <td data-label="{t('Memory')}">{formatBytes(node.usedMemory)} / {formatBytes(node.memory)}</td>
-              <td data-label="RX">{rate(node.rxRate)}<small>{formatBytes(node.rx)}</small></td>
-              <td data-label="TX">{rate(node.txRate)}<small>{formatBytes(node.tx)}</small></td>
+              <td data-label="CPU">{node.cpu ?? '—'}</td>
+              <td data-label="{t('Memory')}">{formatBytes(node.memory)}</td>
             </tr>
           {:else}
-            <tr><td colspan="6" class="empty">{t('No matching nodes')}</td></tr>
+            <tr><td colspan="4" class="empty">{t('No matching nodes')}</td></tr>
           {/each}
         </tbody>
-        {#if role === 'all' && !nodeQuery}<tfoot><tr><th>{t('Node totals')}</th><td>{pods.length} / {sum(nodes,'slots')}</td><td>{cpu(sum(nodes,'usedCpu'))} / {sum(nodes,'cpu')}</td>
-          <td>{formatBytes(sum(nodes,'usedMemory'))} / {formatBytes(sum(nodes,'memory'))}</td>
-          <td>{rate(sum(nodes,'rxRate'))}</td><td>{rate(sum(nodes,'txRate'))}</td></tr></tfoot>{/if}
+        {#if role === 'all' && !nodeQuery}<tfoot><tr><th>{t('Node totals')}</th><td>{pods.length} / {sum(nodes,'slots')}</td><td>{sum(nodes,'cpu')}</td>
+          <td>{formatBytes(sum(nodes,'memory'))}</td></tr></tfoot>{/if}
       </table>
     </div>
     {#if shown.length > nodeLimit}<button class="more secondary" onclick={() => nodeLimit += 25}>{t('Show more')} · {nodeLimit} / {shown.length}</button>{/if}
-    <p class="empty muted">{t('Node interfaces · rates after two samples · cumulative bytes below')}</p>
   </section>
   {:else}
   <section class="panel">

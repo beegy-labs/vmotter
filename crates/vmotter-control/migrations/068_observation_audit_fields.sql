@@ -1,14 +1,3 @@
-ALTER TABLE vmotter.observation_journal
-    DROP CONSTRAINT IF EXISTS observation_journal_check1,
-    DROP CONSTRAINT IF EXISTS observation_journal_kind_fields;
-
-ALTER TABLE vmotter.observation_journal
-    ADD CONSTRAINT observation_journal_kind_fields CHECK (
-        (kind='traffic' AND data IS NOT NULL AND project_id IS NOT NULL)
-        OR (kind='event' AND data IS NULL AND project_id IS NOT NULL)
-        OR kind='audit'
-    );
-
 CREATE OR REPLACE FUNCTION vmotter.audit_observation_modes()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE old_policy jsonb;

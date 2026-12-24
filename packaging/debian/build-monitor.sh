@@ -52,6 +52,7 @@ if [ "$role" = monitor ]; then
     install -d "$root/usr/share/vmotter-monitor/sql"
     install -m 0644 "$packaging/../../crates/vmotter-monitor/sql/metrics_v1.sql" \
         "$packaging/../../crates/vmotter-monitor/sql/journal_v1.sql" \
+        "$packaging/../../crates/vmotter-monitor/sql/journal_installation_metrics.sql" \
         "$packaging/../../crates/vmotter-monitor/sql/logs_v1.sql" "$root/usr/share/vmotter-monitor/sql/"
 else
     install -d "$root/usr/lib/vmotter"

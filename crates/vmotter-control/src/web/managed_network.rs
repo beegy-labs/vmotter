@@ -613,7 +613,7 @@ mod tests {
                 "gateway_offer": gateway_offer,
                 "drained_gateway_ports": drained_gateway_ports,
             }))?;
-            crate::edge::report(status, false, None, &subnets)
+            crate::edge::report(status, false, false, None, &subnets)
         };
         let vpc: Uuid = db.query_one("SELECT vpc_id FROM vmotter.subnets WHERE id=$1", &[&subnet])?.get(0);
         let dedicated = BTreeMap::from([(vpc, "app.example.test".to_owned())]);
@@ -711,7 +711,7 @@ mod tests {
                 "tcp_routes": 0,
                 "withdrawn": [proof],
             }))?;
-            crate::edge::report(status, false, None, &subnets)
+            crate::edge::report(status, false, false, None, &subnets)
         };
         report(stale, true, generation)?;
         report(current, false, generation)?;

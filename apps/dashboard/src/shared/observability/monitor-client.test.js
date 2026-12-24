@@ -101,3 +101,27 @@ test('fleet history uses installation event access without forwarding the sessio
   assert.deepEqual(await read('offset=25', options), { rows: [] });
   assert.equal(issued, 1);
 });
+
+test('fleet history retries token and policy synchronization before reporting a failure', async () => {
+  let attempts = 0;
+  let reads = 0;
+  const read = createFleetEventReader(async () => {
+    if (++attempts === 1) throw Object.assign(new Error('Monitor policy is synchronizing.'), { status: 503 });
+    return grant('fleet');
+  }, async () => ++reads === 1
+    ? response(401, { error: 'invalid_identity' })
+    : response(200, { rows: [{ id: 1 }] }));
+  assert.deepEqual(await read('recent=true', options), { rows: [{ id: 1 }] });
+  assert.equal(attempts, 3);
+  assert.equal(reads, 2);
+});
+
+test('fleet history does not immediately retry an unavailable ClickHouse', async () => {
+  let reads = 0;
+  const read = createFleetEventReader(async () => grant('fleet'), async () => {
+    reads++;
+    return response(503, { error: 'storage_unavailable' });
+  });
+  await assert.rejects(read('recent=true', options), { status: 503 });
+  assert.equal(reads, 1);
+});

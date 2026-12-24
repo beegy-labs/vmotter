@@ -1,5 +1,4 @@
 <script>
-  import { formatByteRate } from '../../shared/format/format-metrics.js';
   import { onMount } from 'svelte';
   import { installationRole } from '../../shared/observability/installation-roles.js';
   import { observationOptions, observationRefreshMs } from '../../shared/observability/observation.js';
@@ -15,7 +14,7 @@
   let busy = $state(false);
   let active;
 
-  async function refresh(page = offset) {
+  export async function refresh(page = offset) {
     active?.abort();
     const request = new AbortController();
     active = request;
@@ -43,10 +42,6 @@
     return value.label ? role + ' · ' + value.label : role;
   }
 
-  function rate(bytes) {
-    return formatByteRate(Number.isFinite(bytes) && bytes >= 0 ? bytes / data.edge_bytes.window_seconds : null);
-  }
-
   onMount(() => {
     void refresh();
     const timer = setInterval(() => { if (!busy) void refresh(); }, observationRefreshMs);
@@ -56,11 +51,6 @@
 
 {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
 {#if data}
-  {#if data.edge_bytes?.window_seconds > 0}
-    <p>{t('Edge traffic')} · RX {rate(data.edge_bytes.rx_bytes)} ·
-      TX {rate(data.edge_bytes.tx_bytes)}
-      · {new Date(data.edge_bytes.observed_at * 1000).toLocaleString()}</p>
-  {/if}
   {#if data.coverage === 'partial'}
     <p class="muted">{t(data.rows.some(row => row.evidence === 'configured')
       ? 'Configured paths do not confirm traffic.' : 'Some links have no observations.')}</p>
@@ -81,17 +71,21 @@
           <p class="muted">{row.observed_at ? t('Latest sample') + ' · ' + new Date(row.observed_at * 1000).toLocaleString() : t('No observation time')}</p>
         {/if}
       </li>
-    {:else}<li>{t('No matching paths')}</li>{/each}
+    {:else}<li class="path-empty muted">{t('No matching paths')}</li>{/each}
   </ul>
   {#if data.previous_offset != null || data.next_offset != null}
+    <div class="path-pagination">
     <button class="secondary" type="button" disabled={data.previous_offset == null || busy}
       onclick={() => refresh(data.previous_offset)}>{t('Previous')}</button>
     <button class="secondary" type="button" disabled={data.next_offset == null || busy}
       onclick={() => refresh(data.next_offset)}>{t('Next')}</button>
+    </div>
   {/if}
 {:else if !error}<p role="status">{t('Loading…')}</p>{/if}
 
 <style>
+  .path-empty { padding: .85rem 0; }
+  .path-pagination { display: flex; gap: .5rem; margin: .75rem 0; }
   .installation-paths { container-type:inline-size; list-style:none; padding:0; margin:.75rem 0 0; }
   li { border-top:1px solid var(--line); }
   .installation-paths button {

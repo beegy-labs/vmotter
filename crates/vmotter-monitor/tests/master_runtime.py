@@ -103,6 +103,7 @@ def main():
         ingest_origin = f"https://127.0.0.1:{ingest}"
         query_origin = f"http://127.0.0.1:{query}"
         admin = uuid.uuid4().hex
+        edge_token = uuid.uuid4().hex
 
         def identity(cert):
             return {
@@ -123,9 +124,25 @@ def main():
             context.load_cert_chain(cert, key)
             return context
 
+        authority = directory / "fixture-authority"
+        authority.write_text(f"""#!{os.sys.executable}
+from datetime import datetime, timezone
+import json
+sampled = datetime.now(timezone.utc).isoformat()
+print(json.dumps({{"nodes": [
+    {{"name":"fixture-master","uid":"fixture-master","master":True,"ready":True,"sampled":sampled,
+      "cpu":4,"usedCpu":1000000000,"memory":8000,"usedMemory":2000,"rx":6000,"tx":9000}},
+    {{"name":"fixture-worker","uid":"fixture-worker","master":False,"ready":True,"sampled":sampled,
+      "cpu":2,"usedCpu":300000000,"memory":4000,"usedMemory":1000,"rx":2000,"tx":4000}}
+], "pods":[]}}))
+""")
+        authority.chmod(0o700)
         master_settings = settings("master.json", {
             "dashboard_hosts": {"console": "console.example.test", "admin": "admin.example.test"},
             "instance_history": {"endpoint": clickhouse, "instances": [resource]},
+            "admin_clusters": {"fixture": {"kubectl": "/usr/bin/false", "kubeconfig": "/nonexistent",
+                "node_pool": "fixture", "join": {"admission_command": str(authority),
+                    "endpoint": "fixture.example.test:6443", "ca_sha256": "0" * 64}}},
             "workers": {"node": {"ssh_target": "127.0.0.1", "binary": "/nonexistent/worker",
                                  "storage": "/nonexistent", "images": {"test": "/nonexistent/image"}}},
             "observation_master": {
@@ -158,7 +175,7 @@ else:
         def run_master():
             return start(os.environ.get("VMOTTER_TEST_MASTER", "target/debug/vmotter"), "serve",
                          "--config", master_settings, "--bind", f"127.0.0.1:{http}", "--dashboard", str(static),
-                         env={**os.environ, "VMOTTER_ADMIN_TOKEN": admin,
+                         env={**os.environ, "VMOTTER_ADMIN_TOKEN": admin, "VMOTTER_EDGE_TOKEN": edge_token,
                               "PATH": str(directory) + os.pathsep + os.environ["PATH"]})
 
         _, stop_master = run_master()
@@ -588,6 +605,21 @@ else:
         service_headers = {"Authorization": "Bearer " + service_token["access_token"]}
         service_url = query_origin + f"/monitor/v1/services/{service_id}/logs"
         assert json.loads(eventually(lambda: journal_rows(service_url, service_headers), 200))["items"] == data["records"]
+        assert json.loads(request(service_url + "?hours=6", headers=service_headers)[1])["items"] == data["records"]
+        assert request(service_url + "?hours=25", headers=service_headers)[0] == 400
+        edge_report_headers = {**json_headers, "Host": "admin.example.test", "Authorization": "Bearer " + edge_token}
+        edge_generation = int(pg("SELECT generation FROM vmotter.edge_policy WHERE id"))
+        assert request(dashboard + "/edge/status", {"generation": edge_generation, "applied": True,
+            "http_routes": 0, "tcp_routes": 0, "edge_bytes": {"host": "fixture-edge",
+            "rx": 120, "tx": 240, "seconds": 30}}, edge_report_headers)[0] == 204
+        stored_url = query_origin + "/monitor/v1/installation/history?kind=edge&hours=6"
+        saved = json.loads(eventually(lambda: journal_rows(stored_url, service_headers, "rows"), 200))["rows"]
+        assert json.loads(saved[0]["payload"])["rx"] == 120
+        assert isinstance(saved[0]["sampled_at_ms"], int)
+        vks_url = query_origin + "/monitor/v1/installation/history?kind=vks&hours=24&cluster=fixture"
+        nodes = json.loads(eventually(lambda: journal_rows(vks_url, service_headers, "rows"), 200))["rows"]
+        assert {json.loads(row["payload"])["role"] for row in nodes} == {"master", "worker"}
+        assert request(stored_url, headers=logs_headers)[0] == 403
         assert request(service_url, headers=logs_headers)[0] == 403
         event = {"event_id": str(uuid.uuid4()), "sampled_at_ms": int(time.time()*1000), "service_errors": "3"}
         envelope = {"version": 1, "batches": [{"source_id": source, "batch_id": str(uuid.uuid4()),
@@ -665,6 +697,13 @@ else:
         assert copied_ids == expected_ids
         assert request(dashboard + "/api/logout", {}, headers)[0] == 200
         eventually(lambda: request(metrics, headers=authorization), 401)
+
+        # Startup replays the schema against a journal that already contains installation metrics.
+        saved_metric = int(pg("SELECT max(id) FROM vmotter.observation_journal WHERE kind='installation_metric'"))
+        stop_master()
+        _, stop_master = run_master()
+        eventually(lambda: request(dashboard + "/ui/config"), 200)
+        assert pg(f"SELECT kind FROM vmotter.observation_journal WHERE id={saved_metric}") == "installation_metric"
 
         if os.getenv("VMOTTER_TEST_MASTER_OUTAGE") == "1":
             with urlopen(login, timeout=5) as result:

@@ -237,7 +237,16 @@ pub(crate) fn authorize(
         |kid| policy.keys.get(kid).map(|key| key.as_slice()),
     )
     .map_err(|_| Failure::Authentication)?;
-    policy.snapshot.authorize(&claims, scope, now)?;
+    match policy.snapshot.authorize(&claims, scope, now) {
+        Err(vmotter_observation::policy::Denied::Identity)
+            if !policy.snapshot.sessions.contains_key(&claims.session_id)
+                && claims.iat.saturating_mul(1_000).saturating_add(999) >= policy.snapshot.issued_at_ms =>
+        {
+            // A valid newly issued token can arrive before Monitor has the session in its policy.
+            return Err(Failure::Stale);
+        }
+        result => result?,
+    }
     Ok(claims)
 }
 
@@ -888,6 +897,7 @@ pub fn query(runtime: Shared) -> Router {
         .route("/monitor/v1/services/{id}/logs", get(crate::logs::service))
         .route("/monitor/v1/audit", get(audit))
         .route("/monitor/v1/fleet/events", get(fleet_events))
+        .route("/monitor/v1/installation/history", get(crate::installation_history::read))
         .route("/monitor/v1/load-balancers/{id}/traffic", get(traffic))
         .route("/monitor/v1/instances/{job}/metrics", get(latest))
         .with_state(runtime)

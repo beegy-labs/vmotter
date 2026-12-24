@@ -8,6 +8,7 @@ use tokio::net::TcpListener;
 use vmotter_monitor::storage::{ConnectionSettings, MetricsStore};
 mod api;
 mod journal;
+mod installation_history;
 mod logs;
 mod sync;
 mod traffic;

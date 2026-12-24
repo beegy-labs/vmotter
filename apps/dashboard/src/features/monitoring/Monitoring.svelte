@@ -1,8 +1,6 @@
 <script>
   import { onMount } from 'svelte';
   import PageHeader from '../../shared/ui/PageHeader.svelte';
-  import LogStorageStatus from './LogStorageStatus.svelte';
-  import BackupStatus from './BackupStatus.svelte';
   let { api, t } = $props();
   let overview = $state(null);
   let count = $state(0);
@@ -79,8 +77,6 @@
   <button type="button" class="secondary" onclick={load} disabled={saving || loading}>{t('Refresh')}</button>
 </PageHeader>
 
-<LogStorageStatus {api} {t} />
-<BackupStatus {api} {t} />
 {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
 {#if overview}
   {#if overview.deployment_error}<p role="alert">{t(overview.deployment_error)}</p>{/if}
@@ -124,16 +120,16 @@
     </form>
   </section>
   {#if overview.machines.length}
-    <section class="panel">
-      <div class="table-scroll"><table>
-        <thead><tr><th>{t('Role')}</th><th>{t('Node')}</th><th>{t('Status')}</th><th>{t('Private DNS')}</th></tr></thead>
-        <tbody>
+    <section class="panel adaptive-table-panel">
+      <div class="table-scroll"><table class="adaptive-table" role="table">
+        <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">{t('Role')}</th><th scope="col" role="columnheader">{t('Node')}</th><th scope="col" role="columnheader">{t('Status')}</th><th scope="col" role="columnheader">{t('Private DNS')}</th></tr></thead>
+        <tbody role="rowgroup">
           {#each overview.machines as machine (machine.slot)}
-            <tr>
-              <td>{t(machine.role)}</td>
-              <td>{machine.host}</td>
-              <td>{t(machine.status)}{#if !machine.selected} · {t('Retained')}{/if}{#if machine.error}<p>{machine.error}</p>{/if}</td>
-              <td>{machine.private_dns}</td>
+            <tr role="row">
+              <th scope="row" role="rowheader">{t(machine.role)}</th>
+              <td role="cell" data-label={t('Node')}>{machine.host}</td>
+              <td role="cell" data-label={t('Status')}>{t(machine.status)}{#if !machine.selected} · {t('Retained')}{/if}{#if machine.error}<p>{machine.error}</p>{/if}</td>
+              <td role="cell" data-label={t('Private DNS')}>{machine.private_dns}</td>
             </tr>
           {/each}
         </tbody>

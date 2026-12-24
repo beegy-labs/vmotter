@@ -46,6 +46,13 @@ test('scoped admin routes restore the filters encoded by navigation', async () =
   assert.equal(monitorRoute(new URLSearchParams('area=monitor&view=pods')).page, 'fleet-diagnostics');
   assert.equal(managementPage(managementView('network-settings')), 'network-settings');
   assert.equal(managementPage('vks'), null);
+  assert.equal(monitorRoute(new URLSearchParams('area=monitor&tab=ingress')).page, 'communication-paths');
+  assert.equal(monitorRoute(new URLSearchParams('area=monitor&site=unassigned')).page, 'installation-topology');
+  for (const page of ['resource-history', 'installation-topology', 'edge-history', 'communication-paths', 'service-observations']) {
+    writeMonitorRoute(params, page);
+    assert.equal(monitorRoute(params).page, page);
+    assert.equal(canOpenAdminPage(page, false), true);
+  }
 });
 
 test('project account navigation exposes scoped VM, VKS, SSH and load balancer pages', () => {

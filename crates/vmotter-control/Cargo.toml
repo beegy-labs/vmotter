@@ -19,6 +19,7 @@ chacha20poly1305 = "0.10"
 
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 tempfile = "3"
+time = { version = "0.3", features = ["parsing"] }
 tower-http = { version = "0.6", features = ["fs"] }
 tower = { version = "0.5", features = ["util"] }
 argon2 = "0.5.3"

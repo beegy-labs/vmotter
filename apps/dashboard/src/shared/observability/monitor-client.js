@@ -121,8 +121,14 @@ export function createMonitorClient(api, id, capabilitiesEnabled, onChange, sign
         }).toString();
       }
       const url = '/monitor/v1/' + collection + '/' + resource + '/' + route + parameters;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const grant = await getToken(current);
+      let retriedUnauthorized = false;
+      for (const delay of [0, 500, 1_000, 2_000, 2_000, 2_000]) {
+        if (delay) await waitForPolicy(delay, requestSignal);
+        let grant;
+        try { grant = await getToken(current); } catch (error) {
+          if (error.status === 503 && /synchronizing/i.test(error.message)) continue;
+          throw error;
+        }
         requestSignal.throwIfAborted();
         const response = await fetchMonitor(url, {
           ...options, signal: requestSignal, credentials: 'omit',
@@ -134,16 +140,19 @@ export function createMonitorClient(api, id, capabilitiesEnabled, onChange, sign
           requestSignal.throwIfAborted();
           return { mode, data };
         }
-        if (response.status === 401 && attempt === 0) {
+        const reason = await response.json().catch(() => ({}));
+        requestSignal.throwIfAborted();
+        if (response.status === 401 && !retriedUnauthorized) {
+          retriedUnauthorized = true;
           if (token === grant) token = undefined;
           await capabilities(true);
           requestSignal.throwIfAborted();
           continue;
         }
-        const reason = await response.json().catch(() => ({}));
-        requestSignal.throwIfAborted();
+        if (response.status === 503 && reason.error === 'policy_stale') continue;
         throw failure(response.status, reason.error || 'Monitor query unavailable.');
       }
+      throw failure(503, 'Monitor query unavailable.');
     } catch (error) {
       if (!requestSignal.aborted && ([401, 403, 404].includes(error.status)
         || error.message === 'policy_stale')) {
@@ -156,31 +165,64 @@ export function createMonitorClient(api, id, capabilitiesEnabled, onChange, sign
   return { capabilities, read };
 }
 
-// Installation fleet history uses its own scope. It does not share audit access.
-export function createFleetEventReader(api, fetchMonitor = fetch) {
+// A newly authenticated session can reach Master before Monitor receives its policy.
+export function createInstallationReader(api, scopes, fetchMonitor = fetch) {
   let grant;
-  return async (params, { signal }) => {
-    for (let attempt = 0; attempt < 2; attempt++) {
+  return async (path, { signal }) => {
+    let lastFailure;
+    for (const delay of [0, 500, 1_000, 2_000, 2_000, 2_000]) {
+      if (delay) await waitForPolicy(delay, signal);
       if (!grant || grant.expires_at * 1000 - Date.now() < 20_000) {
-        const token = await api('/api/monitor-token', {
-          method: 'POST', signal, cache: 'no-store', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ scope_type: 'installation', scopes: ['events:read'] }),
-        });
-        if (token.monitor_url !== '/monitor/v1' || typeof token.access_token !== 'string'
-          || !Number.isFinite(token.expires_at)) {
-          throw failure(503, 'Monitor authorization unavailable.');
+        let token;
+        try {
+          token = await api('/api/monitor-token', {
+            method: 'POST', signal, cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ scope_type: 'installation', scopes }),
+          });
+        } catch (error) {
+          if (error.status !== 503 || !/synchronizing/i.test(error.message)) throw error;
+          lastFailure = error;
+          continue;
         }
+        signal.throwIfAborted();
+        if (token.monitor_url !== '/monitor/v1' || typeof token.access_token !== 'string'
+          || !Number.isFinite(token.expires_at)) throw failure(503, 'Monitor authorization unavailable.');
         grant = token;
       }
       signal.throwIfAborted();
-      const response = await fetchMonitor('/monitor/v1/fleet/events?' + params, {
-        signal, cache: 'no-store', credentials: 'omit', headers: { Authorization: 'Bearer ' + grant.access_token },
+      const token = grant;
+      const response = await fetchMonitor('/monitor/v1/' + path, {
+        signal, cache: 'no-store', credentials: 'omit',
+        headers: { Authorization: 'Bearer ' + token.access_token },
       });
+      signal.throwIfAborted();
       if (response.ok) return response.json();
-      grant = undefined;
-      if (response.status !== 401 || attempt === 1) {
-        throw failure(response.status, 'Monitor query unavailable.');
-      }
+      const reason = await response.json().catch(() => ({}));
+      const error = failure(response.status, 'Monitor query unavailable.');
+      if (response.status === 401 && grant === token) grant = undefined;
+      if (response.status !== 401 && (response.status !== 503 || reason.error !== 'policy_stale')) throw error;
+      lastFailure = error;
     }
+    throw lastFailure;
   };
+}
+
+function waitForPolicy(ms, signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+export function createFleetEventReader(api, fetchMonitor = fetch) {
+  const read = createInstallationReader(api, ['events:read'], fetchMonitor);
+  return (params, options) => read('fleet/events?' + params, options);
 }

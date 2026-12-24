@@ -12,6 +12,7 @@ pub enum Kind {
     Event,
     Audit,
     Traffic,
+    InstallationMetric,
 }
 
 impl Kind {
@@ -20,6 +21,7 @@ impl Kind {
             Self::Event => "event",
             Self::Audit => "audit",
             Self::Traffic => "traffic",
+            Self::InstallationMetric => "installation_metric",
         }
     }
 }

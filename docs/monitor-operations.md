@@ -37,6 +37,16 @@ Set `observation_master.collect_instance_logs` alongside `collect_instance_metri
 
 Master publishes VM lifecycle events, installation audits and fleet registration events through its transaction journal. Fleet history backfills the preceding year during migration and uses a dedicated Monitor query authorized for installation operators and viewers. Wait for the Monitor journal checkpoint to catch up before testing fleet search and page navigation. Recent logs and traffic update from stored data at bounded intervals. Explicit disabled policies and missing stored samples remain visible in the dashboard.
 
+## Physical host, VKS and Edge history
+
+The Admin dashboard reads 1-, 6- and 24-hour windows from Monitor's installation history endpoint using an installation Metrics grant. Node observers continue to write physical host metrics to ClickHouse. Master adds VKS node samples from its scheduled cluster collector and applied Edge meter reports to the journal. Monitor reads that journal into ClickHouse. VKS history can be filtered by cluster, master or worker, and individual node.
+
+The combined view shows physical hosts and VKS nodes on the same interval with separate aggregates. Each aggregate sums network rates and weights CPU and memory utilization by the capacity of sources reporting for that interval. Edge rates use counter deltas between stored samples from the same meter window. Missing samples leave gaps in the chart.
+
+The Admin overview shows current capacity, collection status and recent host changes. Resources opens metric history. Networking contains Edge history, configured communication paths and VPC evidence. Events and logs contains host changes, service diagnostics and authorized audit history. Inventory lists installation roles and Nodes. Storage and recovery shows ClickHouse usage and backup verification. The overview reads only the summaries it displays, and the detail pages load when opened.
+
+For an existing ClickHouse installation, apply the packaged `journal_installation_metrics.sql` against the telemetry database before enabling the new writers. Upgrade Monitor before Master, then publish the dashboard after the journal checkpoint advances. Confirm recent samples for all active collection paths before handing off. Existing physical samples are queryable immediately. Edge meter and VKS history starts when the new collectors publish. Keep the updated Monitor consumer running during a Master rollback so it can read any queued installation metrics.
+
 ## Backups and recovery
 
 Use an independently recoverable repository outside the control and database hosts. Test credentials and retention from a separate restore environment. Separate expiration and recovery privileges from the scheduled backup account. Document the backup destination's independent retention or deletion protection. Record WAL lag and ClickHouse backup start and finish times independently.
