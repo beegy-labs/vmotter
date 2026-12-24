@@ -71,6 +71,10 @@ if [ "${1:-}" = "--rust" ]; then
     query "$endpoint" --data "CREATE USER $writer IDENTIFIED WITH no_password HOST LOCAL"
     query "$endpoint" --data "GRANT SELECT ON $database.observation_metrics_v1 TO $reader"
     query "$endpoint" --data "GRANT INSERT ON $database.observation_metrics_v1 TO $writer"
+    awk '{ print } /;$/ { exit }' "$sql_directory/journal_v1.sql" |
+        query "$endpoint/?database=$database" --data-binary @-
+    query "$endpoint" --data "GRANT SELECT ON $database.observation_journal_v1 TO $reader"
+    query "$endpoint" --data "GRANT INSERT ON $database.observation_journal_v1 TO $writer"
     VMOTTER_TEST_CLICKHOUSE_DB="$database" \
     VMOTTER_TEST_CLICKHOUSE_READER="$reader" \
     VMOTTER_TEST_CLICKHOUSE_WRITER="$writer" \

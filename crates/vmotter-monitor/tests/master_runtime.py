@@ -543,6 +543,16 @@ else:
         pg("ALTER TABLE vmotter.observation_audit_access DROP CONSTRAINT fixture_denied")
         set_mode(job, "disabled", False)
         eventually(lambda: request(logs_url, headers=logs_headers), 404)
+        fleet_id = pg(f"INSERT INTO vmotter.fleet_host_events(host_id,actor,source,action,details) "
+                      f"VALUES('{host}','fixture-admin','console','registered','{{}}') RETURNING id").splitlines()[0]
+        fleet_grant = json.loads(eventually(lambda: request(dashboard + "/api/monitor-token",
+            {"scope_type": "installation", "scopes": ["events:read"]}, headers), 200))
+        fleet_headers = {"Authorization": "Bearer " + fleet_grant["access_token"]}
+        fleet_url = query_origin + f"/monitor/v1/fleet/events?event={fleet_id}"
+        fleet_rows = json.loads(eventually(lambda: journal_rows(fleet_url, fleet_headers, "rows"), 200))["rows"]
+        assert [row["actor"] for row in fleet_rows] == ["fixture-admin"]
+        assert request(fleet_url, headers=logs_headers)[0] == 403
+
         edge_grant = json.loads(eventually(lambda: request(dashboard + "/api/settings/observation/registrations",
             {"host_id": host, "role": "edge"}, headers), 201))
         edge_pem = directory / "edge-observer.pem"

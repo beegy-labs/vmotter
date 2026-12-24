@@ -1,4 +1,5 @@
 <script>
+  import { createFleetEventReader } from "../../shared/observability/monitor-client.js";
   import MetricStrip from '../../shared/ui/MetricStrip.svelte';
   import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
@@ -11,6 +12,7 @@
   import { sumMeasurements as sum, formatMebibytes, formatMetricNumber, formatNullableNumber as number, formatByteRate as rate } from '../../shared/format/format-metrics.js';
 
   let { api, t, section, open, canManage, localNavigation = true, embedded = false } = $props();
+  const readFleetEvents = createFleetEventReader(api);
   let summary = $state(null);
   let error = $state('');
   let request = $state(null);
@@ -53,6 +55,8 @@
   let budget = $derived(sum(capacities, 'allocatable_vcpus'));
   let unavailable = $derived(summary ? summary.configured_hosts - summary.reachable_hosts : 0);
 
+  let lastEventsCheck = -Infinity;
+
   export async function refresh() {
     if (request) return;
     const active = new AbortController();
@@ -60,7 +64,9 @@
     let activity;
     try {
       const options = observationOptions(active.signal);
-      activity = section === 'fleet' ? api('/api/monitor/events?recent=true', options)
+      const checkEvents = section === 'fleet' && Date.now() - lastEventsCheck >= 30_000;
+      if (checkEvents) lastEventsCheck = Date.now();
+      activity = checkEvents ? readFleetEvents(new URLSearchParams({recent: 'true'}), options)
         .then(result => {
           if (!active.signal.aborted) {
             events = result.rows.slice(0, 5);

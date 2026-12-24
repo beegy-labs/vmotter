@@ -5,38 +5,6 @@ export function createBalancerModel(api, navigate, refresh, workspace) {
   let pool = $derived(loadBalancers?.find(item => item.hostname === selectedPool));
   let balancer = $state(null);
   let loadBalancers = $state(null);
-  let balancerTraffic = $state(null);
-  let trafficFailed = $state(false);
-  let refreshedAt = $state(null);
-
-  $effect(() => {
-    if (!['load-balancers', 'balancer-traffic'].includes(workspace.page) || !workspace.connected) return;
-    const controller = new AbortController();
-    let timer;
-    async function refreshTraffic() {
-      try {
-        const result = await api('/api/load-balancers/traffic', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]), cache: 'no-store' });
-        if (controller.signal.aborted) return;
-        trafficFailed = !result;
-        refreshedAt = new Date();
-        balancerTraffic = result;
-      } catch {
-        if (controller.signal.aborted) return;
-        trafficFailed = true;
-        balancerTraffic = null;
-      }
-      timer = setTimeout(refreshTraffic, 15000);
-    }
-    void refreshTraffic();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-      trafficFailed = false;
-      refreshedAt = null;
-      balancerTraffic = null;
-    };
-  });
-
   let listRequest;
   async function refreshLoadBalancers() {
     listRequest?.abort();
@@ -135,9 +103,6 @@ export function createBalancerModel(api, navigate, refresh, workspace) {
   return {
     get pool() { return pool; },
     get loadBalancers() { return loadBalancers; },
-    get trafficFailed() { return trafficFailed; },
-    get refreshedAt() { return refreshedAt; },
-    get balancerTraffic() { return balancerTraffic; },
     get selectedPool() { return selectedPool; },
     set selectedPool(value) { selectedPool = value; },
     get balancer() { return balancer; },

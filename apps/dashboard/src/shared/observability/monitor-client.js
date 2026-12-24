@@ -1,4 +1,4 @@
-const scopeFor = { metrics: 'metrics:read', history: 'history:read', logs: 'logs:read', raw_logs: 'logs:raw', traffic: 'traffic:read' };
+const scopeFor = { metrics: 'metrics:read', history: 'history:read', logs: 'logs:read', raw_logs: 'logs:raw', events: 'events:read', traffic: 'traffic:read' };
 const knownModes = new Set(['legacy', 'shadow', 'monitor', 'disabled']);
 const bucketField = {
   cpu: 'cpu_percent',
@@ -25,7 +25,6 @@ function failure(status, message) {
 export function createMonitorClient(api, id, capabilitiesEnabled, onChange, signal, fetchMonitor = fetch, resourceType = "instance") {
   const resource = encodeURIComponent(id);
   const collection = resourceType === 'load_balancer' ? 'load-balancers' : 'instances';
-  const legacy = '/api/' + collection + '/' + resource;
   let policy;
   let policyRequest;
   let lastPolicy;
@@ -44,7 +43,7 @@ export function createMonitorClient(api, id, capabilitiesEnabled, onChange, sign
 
   async function capabilities(force = false) {
     if (!capabilitiesEnabled) {
-      return { features: { metrics: 'legacy', history: 'legacy', logs: 'disabled', raw_logs: 'disabled', traffic: 'legacy' } };
+      return { features: { metrics: 'legacy', history: 'legacy', logs: 'disabled', raw_logs: 'disabled', events: 'disabled', traffic: 'legacy' } };
     }
     if (!force && policy && performance.now() - policy.checked < 4_000) return policy;
     if (policyRequest) return policyRequest;
@@ -54,7 +53,7 @@ export function createMonitorClient(api, id, capabilitiesEnabled, onChange, sign
           signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]), cache: 'no-store',
         });
         signal.throwIfAborted();
-        next.features = { logs: 'disabled', raw_logs: 'disabled', traffic: 'disabled', ...next.features };
+        next.features = { logs: 'disabled', raw_logs: 'disabled', events: 'disabled', traffic: 'disabled', ...next.features };
         if (typeof next.project_id !== 'string' || typeof next.revision !== 'string'
           || !Object.keys(scopeFor).every(kind => knownModes.has(next.features?.[kind]))) {
           throw failure(503, 'Monitor policy unavailable.');
@@ -107,15 +106,8 @@ export function createMonitorClient(api, id, capabilitiesEnabled, onChange, sign
     const current = await capabilities();
     const requestSignal = AbortSignal.any([options.signal, signal, generation.signal]);
     const mode = current.features[kind];
-    if (mode === 'disabled') return { mode, data: null };
+    if (mode !== 'monitor') return { mode: 'disabled', data: null };
     try {
-      if (mode !== 'monitor') {
-        const legacyKind = kind === 'traffic' ? 'history' : kind;
-        const data = await api(legacy + '/' + legacyKind + (legacyKind === 'history' ? '?hours=' + hours : ''),
-          { ...options, signal: requestSignal });
-        requestSignal.throwIfAborted();
-        return { mode, data };
-      }
       // Let Monitor choose its own clock when the requested history ends now.
       let route = kind;
       let parameters = '';
@@ -155,12 +147,40 @@ export function createMonitorClient(api, id, capabilitiesEnabled, onChange, sign
     } catch (error) {
       if (!requestSignal.aborted && ([401, 403, 404].includes(error.status)
         || error.message === 'policy_stale')) {
-        // A legacy history 404 has historically meant there is no history.
-        if (mode === 'monitor' || kind !== 'history' || error.status !== 404) invalidate();
+        invalidate();
       }
       throw error;
     }
   }
 
   return { capabilities, read };
+}
+
+// Installation fleet history uses its own scope. It does not share audit access.
+export function createFleetEventReader(api, fetchMonitor = fetch) {
+  let grant;
+  return async (params, { signal }) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!grant || grant.expires_at * 1000 - Date.now() < 20_000) {
+        const token = await api('/api/monitor-token', {
+          method: 'POST', signal, cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scope_type: 'installation', scopes: ['events:read'] }),
+        });
+        if (token.monitor_url !== '/monitor/v1' || typeof token.access_token !== 'string'
+          || !Number.isFinite(token.expires_at)) {
+          throw failure(503, 'Monitor authorization unavailable.');
+        }
+        grant = token;
+      }
+      signal.throwIfAborted();
+      const response = await fetchMonitor('/monitor/v1/fleet/events?' + params, {
+        signal, cache: 'no-store', credentials: 'omit', headers: { Authorization: 'Bearer ' + grant.access_token },
+      });
+      if (response.ok) return response.json();
+      grant = undefined;
+      if (response.status !== 401 || attempt === 1) {
+        throw failure(response.status, 'Monitor query unavailable.');
+      }
+    }
+  };
 }

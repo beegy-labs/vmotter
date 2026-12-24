@@ -23,6 +23,20 @@ Enroll a role once with `vmotter-observation-identity enroll`. Keep the combined
 
 Enable `vmotter-observation-renew@node.timer` and check its paired service journal. Use a separate instance for each identity. Active Node and Monitor clients reload their credentials. Expired credentials require a new authorized enrollment. Test each role's renewal and revocation before increasing collection.
 
+## VM metrics and history
+
+Once Node collection and Monitor ingestion are ready, set `observation_master.collect_instance_metrics` to `true` in the Master configuration to enable default VM metrics collection for the installation. Master registers policy for existing and newly provisioned VMs on registered Nodes. Explicit per-VM policies take precedence. Turning off the installation setting stops default enrollment. Use the per-VM policy API to revoke collection for an already enrolled VM.
+
+The VM dashboard reads the most recent stored samples and history from Monitor. It displays an unavailable state when Monitor access is disabled and waits for the first stored sample after enrollment. Verify that samples arrive in ClickHouse before treating the rollout as complete.
+
+## Stored logs, events and traffic
+
+Enable the Monitor log and journal modules before switching the dashboard. Configure the Node serial helper and enrolled Master and Edge service observer timers for the relevant hosts. The timers and Node processes run independently of dashboard requests. Monitor stores classified VM and service diagnostics in ClickHouse. Raw VM console text remains subject to the separate installation and per-VM policies.
+
+Set `observation_master.collect_instance_logs` alongside `collect_instance_metrics` to enable classified serial diagnostics for newly enrolled VM policies. Use the per-VM policy API for existing policies. Enable `observation_master.collect_balancer_traffic` to enroll load balancers without a traffic policy. The existing Edge minute archive is replicated through the Master journal. A balancer can instead use direct Edge ingestion with the registered Edge identities and its explicit traffic policy. Verify a closed minute in ClickHouse for each active path before switching the dashboard.
+
+Master publishes VM lifecycle events, installation audits and fleet registration events through its transaction journal. Fleet history backfills the preceding year during migration and uses a dedicated Monitor query authorized for installation operators and viewers. Wait for the Monitor journal checkpoint to catch up before testing fleet search and page navigation. Recent logs and traffic update from stored data at bounded intervals. Explicit disabled policies and missing stored samples remain visible in the dashboard.
+
 ## Backups and recovery
 
 Use an independently recoverable repository outside the control and database hosts. Test credentials and retention from a separate restore environment. Separate expiration and recovery privileges from the scheduled backup account. Document the backup destination's independent retention or deletion protection. Record WAL lag and ClickHouse backup start and finish times independently.

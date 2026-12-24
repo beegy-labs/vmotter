@@ -1,5 +1,10 @@
 {
+  "No events in the last hour.": "过去一小时没有已保存的事件。",
+  "Instance events": "实例事件",
+  "Latest stored traffic minute": "最近保存的分钟流量",
   "Search workers": "搜索工作节点",
+  "Latest sample refresh interval (seconds)": "最新样本查询间隔（秒）",
+  "Latest samples and history are read from Monitor. History refreshes every 30 seconds.": "从 Monitor 查询最新样本与历史记录。历史记录每 30 秒刷新一次。",
   "Live refresh interval (seconds)": "实时刷新间隔（秒）",
   "Choose 1 to 60 seconds. Saved history is checked every 30 seconds.": "请选择 1 至 60 秒。每 30 秒查询一次已保存的历史记录。",
   "You do not have permission to view this resource.": "您没有权限查看此资源。",

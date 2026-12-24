@@ -59,7 +59,7 @@
           error = failure.message;
         }
       } finally {
-        if (!cancellation.signal.aborted) timer = setTimeout(refresh, 5000);
+        if (!cancellation.signal.aborted) timer = setTimeout(refresh, 30_000);
       }
     }
     untrack(() => { void refresh(); });
@@ -116,7 +116,7 @@
           error = failure.message;
         }
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(refresh, 5000);
+        if (!controller.signal.aborted) timer = setTimeout(refresh, readAudit || readLogs ? 30_000 : 5000);
       }
     }
     untrack(() => { clear(); void refresh(); });

@@ -121,4 +121,34 @@ async fn writes_only_authorized_batches_and_reads_logical_samples() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].sample.counters.cpu_time_ns, Some(Counter(u64::MAX)));
     assert_eq!(rows[0].first_received_at_ms, now);
+
+    use vmotter_monitor::storage::FleetEventSelection;
+    use vmotter_observation::journal::{Entry, Kind as JournalKind};
+    let events = [1, 2].map(|id| Entry {
+        id,
+        kind: JournalKind::Audit,
+        project_id: None,
+        resource_id: resource,
+        action: "fleet_host_event".into(),
+        occurred_at_ms: now as i64,
+        data: Some(serde_json::json!({
+            "id": id, "actor": "operator", "worker_name": "Node A", "region_id": "unassigned"
+        }).to_string()),
+    });
+    store.insert_journal(installation, &events).await.unwrap();
+    store.insert_journal(installation, &events).await.unwrap();
+    let mut selection = FleetEventSelection {
+        region: "unassigned", search: "node a", host: resource,
+        anchor: 0, event: 0, offset: 0, recent: false,
+    };
+    let page = store.fleet_events(installation, &selection).await.unwrap();
+    assert_eq!(page["anchor"], 2);
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["rows"][0]["id"], 2);
+    selection.anchor = 1;
+    let page = store.fleet_events(installation, &selection).await.unwrap();
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["rows"][0]["id"], 1);
+    let other = store.fleet_events(Uuid::from_u128(9), &selection).await.unwrap();
+    assert!(other["rows"].as_array().unwrap().is_empty());
 }

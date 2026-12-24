@@ -6,7 +6,7 @@
   import { onMount, untrack } from 'svelte';
   import { formatBytes, formatMetricNumber } from '../format/format-metrics.js';
   import HistoryChart from '../charts/HistoryChart.svelte';
-  import { legacyHistoryWindows, counterRate, cpuUtilization, instanceHistoryPoints, instancePlotGap } from '../charts/history-series.js';
+  import { legacyHistoryWindows, counterRate, cpuUtilization, instancePlotGap } from '../charts/history-series.js';
   let { id, api, t, monitorCapabilities = false, windows = legacyHistoryWindows, standalone = false, showHeading = !standalone } = $props();
   let current = $state(null);
   let rates = $state({});
@@ -14,19 +14,17 @@
   let sampleInterval = $state(5);
   let intervalDraft = $state(5);
   let rescheduleLive;
-  const liveWindowMs = 10 * 60 * 1000;
-  let liveEnd = $state(0);
-  let liveRows = $state([]);
   let historyDisabled = $state(false);
-  let useLive = $derived(historyDisabled || !historyHours || (!!historyStatus && !historyRows?.length) ||
-    (historyRows === null || historyRows.length < 2));
   let historyHours = $state(untrack(() => windows[0]));
   let historyMetric = $state('cpu');
   let historyEnd = $state(0);
-  let historyMode = $state('legacy');
-  let currentMode = $state('legacy');
+  let currentMode = $state(null);
   let dataRevision = $state(0);
   let canReadLogs = $state(false);
+  let canReadEvents = $state(false);
+  let eventsOpen = $state(false);
+  let events = $state([]);
+  let eventError = $state('');
   let canReadRawLogs = $state(false);
   let rawRows = $state([]);
   let rawVisible = $state(false);
@@ -69,19 +67,19 @@
   }
 
   const component = new AbortController();
-  let sampleRevision = 0;
   const client = untrack(() => createMonitorClient(api, id, monitorCapabilities, (reload) => {
-    sampleRevision++;
     if (reload) dataRevision++;
     current = null;
     cpuPercent = null;
     rates = {};
-    liveRows = [];
-    liveEnd = 0;
     historyRows = null;
     historyEnd = 0;
     logRows = [];
     canReadLogs = false;
+    canReadEvents = false;
+    eventsOpen = false;
+    events = [];
+    eventError = '';
     canReadRawLogs = false;
     rawRows = [];
     rawVisible = false;
@@ -98,16 +96,12 @@
     } catch {}
     const cancellation = component;
     let timer;
-    let previous;
-    let previousRevision;
     let requesting = false;
     let started = 0;
-    let bootstrap = false;
-    let bootstrapped = false;
     function schedule() {
       clearTimeout(timer);
       if (!requesting && !cancellation.signal.aborted) {
-        const delay = bootstrap ? 1000 : Math.max(250, sampleInterval * 1000 - (performance.now() - started));
+        const delay = Math.max(250, sampleInterval * 1000 - (performance.now() - started));
         timer = setTimeout(refresh, delay);
       }
     }
@@ -120,6 +114,7 @@
         const policy = await client.capabilities(true);
         if (!cancellation.signal.aborted) {
           canReadLogs = policy.features.logs === 'monitor';
+          canReadEvents = policy.features.events === 'monitor';
           canReadRawLogs = policy.features.raw_logs === 'monitor';
         }
       } catch {} finally { refreshingPolicy = false; }
@@ -129,7 +124,6 @@
     async function refresh() {
       requesting = true;
       started = performance.now();
-      bootstrap = false;
       try {
         const { mode, data } = await client.read('metrics', undefined, {
           signal: AbortSignal.any([cancellation.signal, AbortSignal.timeout(15000)]),
@@ -137,46 +131,22 @@
         });
         if (cancellation.signal.aborted) return;
         currentMode = mode;
-        if (previousRevision !== sampleRevision) {
-          previous = undefined;
-          bootstrapped = false;
-          previousRevision = sampleRevision;
-        }
         if (mode === 'disabled' || data === null) {
+          current = null;
+          cpuPercent = null;
+          rates = {};
           unavailable = mode === 'disabled';
           return;
         }
-        const { previous_sample: cachedBaseline, ...values } = data;
-        unavailable = values.cpu_time_ns == null && counters.every(([key]) => values[key] == null);
-        if (!unavailable) {
-          const time = performance.now();
-          const now = Date.now();
-          const sampledAt = Number.isFinite(values.sampled_at_ms) ? values.sampled_at_ms : now;
-          const baseline = previous?.values ?? cachedBaseline;
-          const elapsed = Number.isFinite(values.sampled_at_ms) && Number.isFinite(baseline?.sampled_at_ms)
-            ? values.sampled_at_ms - baseline.sampled_at_ms
-            : time - previous?.time;
-          if (!previous || elapsed > 0) {
-            waiting = !baseline || !(elapsed > 0 && elapsed <= instancePlotGap);
-            cpuPercent = cpuUtilization(values, baseline, elapsed, instancePlotGap);
-            rates = Object.fromEntries(counters.map(([key]) => [
-              key, counterRate(values[key], baseline?.[key], elapsed, instancePlotGap)
-            ]));
-            if (!previous && !waiting && Number.isFinite(cachedBaseline?.sampled_at_ms)) {
-              liveRows = [cachedBaseline];
-            }
-            liveEnd = sampledAt;
-            liveRows = [...liveRows.filter(row => row.sampled_at_ms >= sampledAt - liveWindowMs),
-              { ...values, sampled_at_ms: sampledAt }].slice(-601);
-            if (!bootstrapped) {
-              // Take the second measurement promptly when the controller has no recent baseline.
-              bootstrap = !baseline || waiting;
-              bootstrapped = true;
-            }
-            current = values;
-            previous = { values, time };
-          }
-        }
+        const { previous_sample: baseline, ...sample } = data;
+        const elapsed = sample.sampled_at_ms - baseline?.sampled_at_ms;
+        waiting = !(elapsed > 0 && elapsed <= instancePlotGap);
+        unavailable = sample.stale || (sample.cpu_time_ns == null && counters.every(([key]) => sample[key] == null));
+        cpuPercent = cpuUtilization(sample, baseline, elapsed, instancePlotGap);
+        rates = Object.fromEntries(counters.map(([key]) => [
+          key, counterRate(sample[key], baseline?.[key], elapsed, instancePlotGap)
+        ]));
+        current = sample;
       } catch {
         if (cancellation.signal.aborted) return;
         unavailable = true;
@@ -214,18 +184,13 @@
         });
         if (cancellation.signal.aborted || revision !== dataRevision) return;
         historyDisabled = mode === 'disabled';
-        historyMode = mode;
-        const rows = historyDisabled ? [] : mode === 'monitor' ? data.points : data;
         historyEnd = Date.now();
         loadedHistoryHours = hours;
-        historyRows = mode === 'monitor' && !rows.some(row => row.coverage_ms > 0) ? [] : rows;
+        historyRows = historyDisabled ? [] : data.points;
+        if (!historyRows.some(row => row.coverage_ms > 0)) historyRows = [];
         historyStatus = historyDisabled ? 'Instance history is not enabled.' : '';
       } catch (error) {
         if (cancellation.signal.aborted) return;
-        if (!monitorCapabilities && error.status === 404) {
-          historyDisabled = true;
-          historyRows = null;
-        }
         historyStatus = error.message;
       } finally {
         if (!cancellation.signal.aborted) historyLoading = false;
@@ -257,7 +222,7 @@
       } finally {
         if (!cancellation.signal.aborted) {
           logLoading = false;
-          timer = setTimeout(loadLogs, 15_000);
+          timer = setTimeout(loadLogs, 30_000);
         }
       }
     }
@@ -266,6 +231,29 @@
       cancellation.abort();
       clearTimeout(timer);
     };
+  });
+
+  $effect(() => {
+    if (!eventsOpen || !canReadEvents) return;
+    const cancellation = new AbortController();
+    let timer;
+    eventError = '';
+    async function load() {
+      try {
+        const { data } = await client.read('events', 1, {
+          cache: 'no-store', signal: AbortSignal.any([cancellation.signal, AbortSignal.timeout(10_000)]),
+        });
+        if (cancellation.signal.aborted) return;
+        events = data?.items ?? [];
+        eventError = '';
+      } catch (error) {
+        if (!cancellation.signal.aborted) eventError = error.message;
+      } finally {
+        if (!cancellation.signal.aborted) timer = setTimeout(load, 30_000);
+      }
+    }
+    untrack(() => { void load(); });
+    return () => { cancellation.abort(); clearTimeout(timer); };
   });
 
   async function showRawLogs(exportFile = false) {
@@ -308,7 +296,7 @@
     <p class="muted" role="status">{t('Instance metrics are unavailable.')}</p>
   {:else if unavailable || !current}
     <p class="muted" role="status">
-      {t(unavailable ? (current ? 'Showing the last available sample.' : 'Instance metrics are temporarily unavailable.') : 'Reading instance metrics…')}
+      {t(unavailable ? (current ? 'Showing the last available sample.' : 'Instance metrics are temporarily unavailable.') : (currentMode === 'monitor' ? 'No samples in this period.' : 'Reading instance metrics…'))}
     </p>
   {/if}
   {#if current?.sampled_at_ms}
@@ -327,37 +315,25 @@
         <HistoryPeriod {t} {windows} bind:hours={historyHours} />
       {/if}
       <label class="interval">
-        {t('Live refresh interval (seconds)')}
+        {t('Latest sample refresh interval (seconds)')}
         <input type="number" min="1" max="60" step="1" bind:value={intervalDraft}
           onchange={saveInterval} aria-describedby={intervalKey + '-' + id} />
       </label>
     </div>
-    <small id={intervalKey + '-' + id}>{t('Choose 1 to 60 seconds. Saved history is checked every 30 seconds.')}</small>
+    <small id={intervalKey + '-' + id}>{t('Latest samples and history are read from Monitor. History refreshes every 30 seconds.')}</small>
     {#if historyLoading}
       <p role="status">{t('Loading history…')}</p>
     {:else if historyStatus}
       <p role="status">{t(historyStatus)}</p>
     {/if}
-    {#if historyRows?.length === 0 && !historyLoading}
+    {#if historyRows?.length === 0 && !historyLoading && !historyStatus}
       <p role="status">{t('No samples in this period.')}</p>
     {/if}
-    {#if useLive}
+    {#if historyRows?.length}
       {@const metric = counters.find(([key]) => key === historyMetric)}
       {@const label = t(metric?.[1] ?? 'CPU usage')}
-      <div class="chart-title"><strong>{label}</strong><small>{t('Live samples from this view, up to 10 minutes. Rates require two samples.')}</small></div>
-      {#if !waiting || liveRows.length > 1}
-        {#key historyMetric}
-          <HistoryChart points={instanceHistoryPoints(liveRows, historyMetric)} hours={1/6}
-            end={liveEnd} {label} {t} maximumGap={instancePlotGap}
-            format={(value) => historyMetric === 'cpu' ? formatMetricNumber(value) + '%' : format(value, metric?.[2]) + '/s'} />
-        {/key}
-      {/if}
-    {:else if historyRows?.length}
-      {@const metric = counters.find(([key]) => key === historyMetric)}
-      {@const label = t(metric?.[1] ?? 'CPU usage')}
-      {@const latest = historyMode === 'monitor' ? historyRows.findLast(row => row.coverage_ms > 0).time_ms : historyRows.at(-1).sampled_at_ms}
-      {@const historyPoints = historyMode === 'monitor' ? monitorHistoryPoints(historyRows, historyMetric) : instanceHistoryPoints(historyRows, historyMetric)}
-      {@const livePoints = instanceHistoryPoints(liveRows, historyMetric).filter(point => point.time > latest)}
+      {@const latest = historyRows.findLast(row => row.coverage_ms > 0).time_ms}
+      {@const historyPoints = monitorHistoryPoints(historyRows, historyMetric)}
       <div class="chart-title">
         <strong>{label} · {historyMetric === 'cpu' ? '%' : t('Per second')}</strong>
         <small>{t('Usage history')} · {t('Latest sample')} · <time datetime={new Date(latest).toISOString()}>{new Date(latest).toLocaleString()}</time></small>
@@ -366,22 +342,22 @@
         <p class="muted" role="status">{t('Recent samples are missing.')}</p>
       {/if}
       {#key historyMetric}
-        <HistoryChart points={[...historyPoints, ...livePoints]} hours={loadedHistoryHours}
-          end={Math.max(historyEnd, liveEnd, latest)} {label} {t} maximumGap={instancePlotGap}
+        <HistoryChart points={historyPoints} hours={loadedHistoryHours}
+          end={Math.max(historyEnd, latest)} {label} {t} maximumGap={instancePlotGap}
           format={(value) => historyMetric === 'cpu' ? formatMetricNumber(value) + '%' : format(value, metric?.[2]) + '/s'} />
       {/key}
       <SampleDetails {t} count={historyRows.length}>
         <table>
         <thead><tr>
           <th scope="col">{t('Sample time')}</th>
-          {#each counters as [, label]}<th scope="col">{t(label)}{historyMode === 'monitor' ? ' / s' : ''}</th>{/each}
+          {#each counters as [, label]}<th scope="col">{t(label)} / s</th>{/each}
         </tr></thead>
         <tbody>
-          {#each historyRows.slice(-12).reverse() as sample ((historyMode === 'monitor' ? sample.time_ms : sample.sampled_at_ms))}
+          {#each historyRows.slice(-12).reverse() as sample (sample.time_ms)}
             <tr>
-              <th scope="row">{new Date(historyMode === 'monitor' ? sample.time_ms : sample.sampled_at_ms).toLocaleString()}</th>
+              <th scope="row">{new Date(sample.time_ms).toLocaleString()}</th>
               {#each counters as [key, , operations]}
-                <td>{format(historyMode === 'monitor' ? monitorHistoryValue(sample, key) : sample[key], operations)}</td>
+                <td>{format(monitorHistoryValue(sample, key), operations)}</td>
               {/each}
             </tr>
           {/each}
@@ -395,6 +371,20 @@
     <summary>{t('Total')} · {t('Per second')}</summary>
     {@render countersTable()}
   </details>
+  {#if canReadEvents}
+    <details bind:open={eventsOpen}>
+      <summary>{t('Instance events')}</summary>
+      {#if eventError}<p role="alert">{t(eventError)}</p>
+      {:else if events.length}
+        <ul>
+          {#each events as entry (entry.id)}
+            <li><time datetime={new Date(entry.occurred_at_ms).toISOString()}>{new Date(entry.occurred_at_ms).toLocaleString()}</time>
+              {t(entry.action)}</li>
+          {/each}
+        </ul>
+      {:else if eventsOpen}<p>{t('No events in the last hour.')}</p>{/if}
+    </details>
+  {/if}
   {#if canReadLogs}
     <button type="button" class="secondary" aria-expanded={logsOpen} onclick={() => { logsOpen = !logsOpen; rawRows = []; rawVisible = false; }}>
       {t(logsOpen ? 'Hide console diagnostics' : 'Show console diagnostics')}

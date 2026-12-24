@@ -136,6 +136,16 @@ pub struct JournalSelection {
     pub to: i64,
 }
 
+pub struct FleetEventSelection<'a> {
+    pub region: &'a str,
+    pub host: Uuid,
+    pub search: &'a str,
+    pub anchor: i64,
+    pub event: i64,
+    pub offset: i64,
+    pub recent: bool,
+}
+
 pub struct MetricsStore {
     legacy_reader: Option<Connection>,
     reader: Connection,
@@ -629,7 +639,7 @@ impl MetricsStore {
               FROM observation_journal_v1 WHERE installation_id={installation:UUID}
                 AND kind={kind:String} AND (kind='audit' OR project_id={project:UUID})
                 AND ({resource:UUID}=toUUID('00000000-0000-0000-0000-000000000000') OR resource_id={resource:UUID})
-                AND id<{before:Int64} AND occurred_at_ms>={from:Int64} AND occurred_at_ms<{to:Int64}
+                AND action!='fleet_host_event' AND id<{before:Int64} AND occurred_at_ms>={from:Int64} AND occurred_at_ms<{to:Int64}
             ) GROUP BY id HAVING uniqExact(record)=1 ORDER BY id DESC LIMIT 101
             SETTINGS max_execution_time=2,max_rows_to_read=1000000,output_format_json_quote_64bit_integers=0
             FORMAT JSONEachRow";
@@ -669,6 +679,77 @@ impl MetricsStore {
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| StorageError::Unavailable)
+    }
+
+    pub async fn fleet_events(
+        &self,
+        installation: Uuid,
+        selection: &FleetEventSelection<'_>,
+    ) -> Result<serde_json::Value, StorageError> {
+        let _permit = self.reader.acquire().await?;
+        let sql = b"WITH source AS (
+                SELECT assumeNotNull(any(data)) AS payload, JSONExtractInt(payload,'id') AS event_id,
+                    JSONExtractString(payload,'region_id') AS region_id
+                FROM observation_journal_v1
+                WHERE installation_id={installation:UUID} AND kind='audit' AND action='fleet_host_event'
+                    AND data IS NOT NULL
+                    AND ({host:UUID}=toUUID('00000000-0000-0000-0000-000000000000') OR resource_id={host:UUID})
+                GROUP BY id HAVING uniqExact(data)=1 AND event_id>0
+            ), matched AS (
+                SELECT * FROM source WHERE
+                    ({anchor:Int64}=0 OR event_id<={anchor:Int64})
+                    AND ({event:Int64}=0 OR event_id={event:Int64})
+                    AND ({region:String}='' OR if(region_id='', 'unassigned', region_id)={region:String})
+                    AND ({search:String}='' OR positionCaseInsensitiveUTF8(concat(
+                      JSONExtractString(payload,'actor'),' ',JSONExtractString(payload,'source'),' ',
+                      JSONExtractString(payload,'action'),' ',JSONExtractString(payload,'worker_name'),' ',
+                      JSONExtractString(payload,'site'),' ',JSONExtractString(payload,'zone'),' ',
+                      JSONExtractString(payload,'region')), {search:String})>0)
+            )
+            SELECT if({anchor:Int64}=0,(SELECT max(event_id) FROM source), {anchor:Int64}) AS anchor,
+                if({recent:UInt8},0,(SELECT count() FROM matched)) AS total,
+                groupArray(payload) AS entries
+            FROM (SELECT payload FROM matched ORDER BY event_id DESC
+                  LIMIT {limit:UInt64} OFFSET {offset:UInt64})
+            SETTINGS max_execution_time=2,max_rows_to_read=1000000,output_format_json_quote_64bit_integers=0
+            FORMAT JSONEachRow";
+        let mut response = self.reader.post(&[
+            ("param_installation", installation.to_string()),
+            ("param_host", selection.host.to_string()),
+            ("param_region", selection.region.to_owned()),
+            ("param_search", selection.search.to_owned()),
+            ("param_anchor", selection.anchor.to_string()),
+            ("param_event", selection.event.to_string()),
+            ("param_offset", selection.offset.to_string()),
+            ("param_recent", u8::from(selection.recent).to_string()),
+            ("param_limit", if selection.recent { "5" } else { "25" }.to_owned()),
+        ], sql.to_vec()).await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| StorageError::Unavailable)? {
+            if chunk.len() > 2 * 1024 * 1024 - bytes.len() {
+                return Err(StorageError::Unavailable);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        #[derive(Deserialize)]
+        struct Page {
+            anchor: i64,
+            total: i64,
+            entries: Vec<String>,
+        }
+        let page: Page = serde_json::from_slice(&bytes).map_err(|_| StorageError::Unavailable)?;
+        let mut rows: Vec<serde_json::Value> = page.entries.into_iter()
+            .map(|entry| serde_json::from_str(&entry))
+            .collect::<Result<_,_>>().map_err(|_| StorageError::Unavailable)?;
+        rows.sort_unstable_by_key(|row| std::cmp::Reverse(row["id"].as_i64()));
+        let next = selection.offset + 25;
+        Ok(serde_json::json!({
+            "rows": rows,
+            "total": (!selection.recent).then_some(page.total),
+            "anchor": page.anchor,
+            "next_offset": (next < page.total).then_some(next),
+            "previous_offset": (selection.offset > 0).then_some((selection.offset - 25).max(0))
+        }))
     }
 
     pub async fn insert_traffic(

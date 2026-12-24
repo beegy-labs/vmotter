@@ -507,7 +507,7 @@ async fn latest(
         stale: bool,
     }
     Ok(no_store(Json(Latest {
-        stale: now - current.sampled_at_ms >= 15_000,
+        stale: now.saturating_sub(current.sampled_at_ms) >= 15_000,
         current,
         previous_sample: previous,
         received_at_ms: received,
@@ -711,6 +711,57 @@ async fn journal_page(
     )))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FleetEventsQuery {
+    region: Option<String>,
+    q: Option<String>,
+    offset: Option<i64>,
+    anchor: Option<i64>,
+    event: Option<i64>,
+    host: Option<Uuid>,
+    #[serde(default)]
+    recent: bool,
+}
+
+async fn fleet_events(
+    State(runtime): State<Shared>,
+    headers: HeaderMap,
+    Query(query): Query<FleetEventsQuery>,
+) -> Result<Response, Failure> {
+    if !runtime.journal {
+        return Err(Failure::Missing);
+    }
+    let region = query.region.as_deref().unwrap_or_default();
+    let search = query.q.as_deref().unwrap_or_default().trim();
+    let offset = query.offset.unwrap_or_default();
+    if (query.region.is_some() && region != "unassigned" && region.parse::<Uuid>().is_err())
+        || search.len() > 253 || !(0..=1_000_000).contains(&offset)
+        || query.anchor.is_some_and(|value| value < 0)
+        || query.event.is_some_and(|value| value <= 0)
+        || query.recent && (offset != 0 || query.anchor.is_some() || query.event.is_some())
+    {
+        return Err(Failure::Invalid);
+    }
+    let now = now_ms();
+    let initial = policy(&runtime, now).await?;
+    let claims = authorize(&runtime, &initial, &headers, Scope::Events, now)?;
+    if claims.scope_type != ScopeType::Installation {
+        return Err(Failure::Forbidden);
+    }
+    let page = runtime.store.fleet_events(claims.installation_id, &vmotter_monitor::storage::FleetEventSelection {
+        region, search, host: query.host.unwrap_or_default(), offset,
+        anchor: query.anchor.unwrap_or_default(), event: query.event.unwrap_or_default(), recent: query.recent,
+    }).await?;
+    let end = now_ms();
+    let refreshed = policy(&runtime, end).await?;
+    if refreshed.snapshot.revision != initial.snapshot.revision {
+        return Err(Failure::Stale);
+    }
+    authorize(&runtime, &refreshed, &headers, Scope::Events, end)?;
+    Ok(no_store(Json(page)))
+}
+
 async fn traffic(
     State(runtime): State<Shared>,
     Path(balancer): Path<Uuid>,
@@ -836,6 +887,7 @@ pub fn query(runtime: Shared) -> Router {
         .route("/monitor/v1/instances/{job}/logs", get(crate::logs::serial))
         .route("/monitor/v1/services/{id}/logs", get(crate::logs::service))
         .route("/monitor/v1/audit", get(audit))
+        .route("/monitor/v1/fleet/events", get(fleet_events))
         .route("/monitor/v1/load-balancers/{id}/traffic", get(traffic))
         .route("/monitor/v1/instances/{job}/metrics", get(latest))
         .with_state(runtime)

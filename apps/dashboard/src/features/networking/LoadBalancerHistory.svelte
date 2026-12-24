@@ -6,27 +6,23 @@
   import { formatBytes, formatMetricNumber } from '../../shared/format/format-metrics.js';
   import HistoryChart from '../../shared/charts/HistoryChart.svelte';
   import { trafficWindow, periodResponseRate, legacyHistoryWindows, trafficHistoryPoints, trafficPlotGap } from '../../shared/charts/history-series.js';
-  let { api, id, t, windows = legacyHistoryWindows, endpoint = null, expanded = false, monitorCapabilities = false, updateTraffic } = $props();
+  let { api, id, t, windows = legacyHistoryWindows, expanded = false, monitorCapabilities = false, updateTraffic } = $props();
   let open = $state(false);
   onMount(() => { open = expanded; return () => lifetime.abort(); });
   const lifetime = new AbortController();
-  let mode = $state(untrack(() => monitorCapabilities ? null : 'legacy'));
   let generation = $state(0);
   const client = untrack(() => createMonitorClient(api, id, monitorCapabilities, (changed) => {
     rows = null;
-    mode = null;
     updateTraffic?.(null, null);
     if (changed) generation++;
   }, lifetime.signal, fetch, 'load_balancer'));
   let hours = $state(untrack(() => windows[0]));
   let rows = $state(null);
   let end = $state(0);
-  let hostname = $state('');
   let metric = $state('requests');
   let incompleteEdges = $state(false);
-  let hostnames = $derived([...new Set(rows?.map((row) => row.hostname) ?? [])].sort());
-  let selectedHost = $derived(mode === 'monitor' ? hostnames[0] : endpoint ?? (hostnames.includes(hostname) ? hostname : hostnames[0]));
-  let samples = $derived(rows?.filter(row => row.hostname === selectedHost) ?? []);
+  const selectedHost = $derived(t('All endpoints'));
+  let samples = $derived(rows ?? []);
   let rate = $derived(periodResponseRate(samples));
   let retry = $state(0);
   const labels = {
@@ -54,39 +50,33 @@
           cache: 'no-store',
         });
         if (request.signal.aborted) return;
-        model(result);
-      } catch (failure) {
-        if (!request.signal.aborted) {
-          error = failure.status === 404 ? 'Load balancer history is not available.'
-            : 'Load balancer history is temporarily unavailable.';
+        end = Date.now();
+        if (result.mode === 'disabled') {
+          rows = [];
+          error = 'Load balancer history is not available.';
+          updateTraffic?.('disabled', null);
+          return;
         }
-      } finally {
-        if (!request.signal.aborted) timer = setTimeout(load, 5000);
-      }
-    }
-    function model(result) {
-      mode = result.mode;
-      end = Date.now();
-      error = '';
-      if (mode === 'disabled') {
-        rows = [];
-        error = 'Load balancer history is not available.';
-        updateTraffic?.(mode, null);
-      } else if (mode === 'monitor') {
         rows = result.data.windows.map(row => ({
           window_start: Number(row.window_start),
           requests: Number(row.requests),
           errors_5xx: Number(row.errors_5xx),
           received_bytes: Number(row.received_bytes),
           sent_bytes: Number(row.sent_bytes),
-          hostname: t('All endpoints'),
+          hostname: selectedHost,
         }));
         incompleteEdges = result.data.expected_edges != null && result.data.windows.some(row =>
           row.observed_edges != null && Number(row.observed_edges) < result.data.expected_edges);
-        updateTraffic?.(mode, rows.at(-1) ?? null);
-      } else {
-        rows = result.data;
-        updateTraffic?.(mode, null);
+        const latest = rows.length ? rows.reduce((latest, row) => row.window_start > latest.window_start ? row : latest) : null;
+        updateTraffic?.('monitor', latest);
+        error = '';
+      } catch (failure) {
+        if (!request.signal.aborted) {
+          error = failure.status === 404 ? 'Load balancer history is not available.'
+            : 'Load balancer history is temporarily unavailable.';
+        }
+      } finally {
+        if (!request.signal.aborted) timer = setTimeout(load, 30_000);
       }
     }
     untrack(() => { void load(); });
@@ -106,15 +96,7 @@
     <p role="status">{t(error)}</p>
     <button class="secondary" onclick={() => retry++}>{t('Retry')}</button>
   {:else if rows?.length}
-    {#if mode === 'monitor' && incompleteEdges}<p role="status">{t('Some Edge observations are missing.')}</p>{/if}
-    {#if !endpoint && mode !== 'monitor'}
-      <label>
-        {t('Hostname')}
-        <select value={selectedHost} onchange={(event) => { hostname = event.currentTarget.value; }}>
-          {#each hostnames as host}<option value={host}>{host}</option>{/each}
-        </select>
-      </label>
-    {/if}
+    {#if incompleteEdges}<p role="status">{t('Some Edge observations are missing.')}</p>{/if}
     {#if samples.length}
       {@const period = trafficWindow(samples, end)}
       {#if period}

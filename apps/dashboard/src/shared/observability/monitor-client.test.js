@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createMonitorClient } from './monitor-client.js';
+import { createFleetEventReader, createMonitorClient } from './monitor-client.js';
 
 const grant = access_token => ({ access_token, expires_at: Date.now() / 1000 + 120, monitor_url: '/monitor/v1' });
 const policy = (revision, metrics = 'monitor', history = 'monitor') => ({
@@ -61,4 +61,43 @@ test('monitor retries an unauthorized token once, then purges authorization', as
   assert.equal(minted, 2);
   assert.equal(reads, 2);
   assert.equal(invalidated, 1);
+});
+
+test('VM metrics and history never fall back to request-time collection', async () => {
+  for (const [enabled, mode] of [[false, 'legacy'], [true, 'legacy'], [true, 'shadow']]) {
+    const client = createMonitorClient(async url => {
+      assert.match(url, /^\/api\/monitor-capabilities\?/);
+      return policy('1', mode, mode);
+    }, 'job', enabled, () => {}, options.signal, () => assert.fail('Unexpected Monitor request'));
+    assert.deepEqual(await client.read('metrics', undefined, options), { mode: 'disabled', data: null });
+    assert.deepEqual(await client.read('history', 1, options), { mode: 'disabled', data: null });
+  }
+});
+
+test('load balancer traffic does not query the compatibility API', async () => {
+  const client = createMonitorClient(async url => {
+    assert.match(url, /^\/api\/monitor-capabilities\?/);
+    const p = policy('1');
+    p.features.traffic = 'shadow';
+    return p;
+  }, 'lb', true, () => {}, options.signal, () => assert.fail('Unexpected Monitor request'), 'load_balancer');
+  assert.deepEqual(await client.read('traffic', 1, options), { mode: 'disabled', data: null });
+});
+
+test('fleet history uses installation event access without forwarding the session cookie', async () => {
+  let issued = 0;
+  const read = createFleetEventReader(async (url, init) => {
+    assert.equal(url, '/api/monitor-token');
+    assert.deepEqual(JSON.parse(init.body), { scope_type: 'installation', scopes: ['events:read'] });
+    issued++;
+    return grant('fleet');
+  }, async (url, init) => {
+    assert.match(url, /^\/monitor\/v1\/fleet\/events\?/);
+    assert.equal(init.credentials, 'omit');
+    assert.equal(init.headers.Authorization, 'Bearer fleet');
+    return response(200, { rows: [] });
+  });
+  await read('recent=true', options);
+  assert.deepEqual(await read('offset=25', options), { rows: [] });
+  assert.equal(issued, 1);
 });

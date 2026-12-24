@@ -112,10 +112,7 @@ pub(super) async fn host(
                  'installation_id', i.id, 'site', s.name, 'zone', z.name, 'region', r.name,
                  'configured', h.worker_name = ANY($2::text[]),
                  'management_source', CASE WHEN h.worker_name = ANY($2::text[]) THEN 'configuration' END,
-                 'registration_revision', coalesce((SELECT max(id) FROM vmotter.fleet_host_events WHERE host_id=h.id),0),
-                 'events', (SELECT COALESCE(jsonb_agg(x ORDER BY id DESC), '[]') FROM (
-                     SELECT * FROM vmotter.fleet_host_events WHERE host_id = h.id ORDER BY id DESC LIMIT 25
-                 ) x)
+                 'registration_revision', coalesce((SELECT max(id) FROM vmotter.fleet_host_events WHERE host_id=h.id),0)
              )
              FROM vmotter.fleet_hosts h CROSS JOIN vmotter.fleet_installation i
              LEFT JOIN vmotter.fleet_sites s ON s.id = h.site_id

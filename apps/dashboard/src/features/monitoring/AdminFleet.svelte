@@ -1,4 +1,5 @@
 <script>
+  import { createFleetEventReader } from "../../shared/observability/monitor-client.js";
   import ListPagination from '../../shared/ui/ListPagination.svelte';
   import ResourceInspector from '../../shared/ui/ResourceInspector.svelte';
   import PageHeader from '../../shared/ui/PageHeader.svelte';
@@ -10,6 +11,7 @@
   import { onMount, tick } from 'svelte';
 
   let { api, t, openCluster, openHosts, openNetwork, openEvents } = $props();
+  const readFleetEvents = createFleetEventReader(api);
   const views = ['summary', 'clusters', 'nodes', 'pods'];
   const states = {
     disabled: 'Kubernetes is not configured.',
@@ -143,7 +145,7 @@
     const params = new URLSearchParams({recent:'true'});
     if (region) params.set('region', region);
     try {
-      const report = await api('/api/monitor/events?' + params, observationOptions(request.signal));
+      const report = await readFleetEvents(params, observationOptions(request.signal));
       if (request.signal.aborted) return;
       recentEvents = report.rows;
       eventError = '';

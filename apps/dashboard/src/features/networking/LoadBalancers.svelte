@@ -1,8 +1,7 @@
 <script>
   import PageHeader from '../../shared/ui/PageHeader.svelte';
-  let { t, api, ui, pool, loadBalancers, balancerPrivateHostname, balancerTraffic, busy, domainSettings, editBalancer, deleteBalancer, refreshLoadBalancers, balancerGuests, selectedPool = $bindable() } = $props();
+  let { t, api, ui, pool, loadBalancers, balancerPrivateHostname, busy, domainSettings, editBalancer, deleteBalancer, refreshLoadBalancers, balancerGuests, selectedPool = $bindable() } = $props();
   import LoadBalancerHistory from './LoadBalancerHistory.svelte';
-  import { formatBytes } from '../../shared/format/format-metrics.js';
   import { balancerName } from './balancer.js';
 </script>
 
@@ -14,7 +13,7 @@
   <section class="panel">
     <div class="panel-heading"><h2>{t('Load balancer configuration')}</h2><button class="secondary" onclick={refreshLoadBalancers}>{t('Refresh')}</button></div>
       <div class="table-scroll"><table>
-        <thead><tr><th>{t('Endpoint')}</th><th>{t('Targets')}</th><th>{t('HTTP traffic · last minute')}</th><th>{t('Actions')}</th></tr></thead>
+        <thead><tr><th>{t('Endpoint')}</th><th>{t('Targets')}</th><th>{t('Actions')}</th></tr></thead>
         <tbody>
 
 
@@ -34,18 +33,6 @@
                   {/if}
                 {:else}<small>{t('No targets')}</small>{/each}
                 {#if pool.unavailable_targets}<small>{t('{count} targets need replacement.', { count: pool.unavailable_targets })}</small>{/if}
-              </td>
-              <td>
-                {#each [[pool.public ?? true, pool.hostname, 'Public HTTPS'], [Boolean(privateHost), privateHost, 'Private HTTP']] as [enabled, endpoint, label] (label)}
-                  {#if enabled}
-                    {@const traffic = balancerTraffic?.endpoints?.[endpoint]}
-                    <small>{t(label)} · {traffic ? `${traffic.requests} ${t('Requests')} · ${traffic.errors_5xx} × 5xx` : '—'}</small>
-                    {#if traffic}
-                      <small>RX {formatBytes(traffic.received_bytes)} · TX {formatBytes(traffic.sent_bytes)}</small>
-                    {/if}
-                  {/if}
-                {/each}
-                {#if balancerTraffic?.truncated}<small>{t('Partial sample')}</small>{/if}
               </td>
               <td>
                 <button class="secondary" type="button" disabled={busy} onclick={() => editBalancer(pool)}>{t('Edit')}</button>

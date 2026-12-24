@@ -1,5 +1,10 @@
 {
+  "No events in the last hour.": "過去1時間に保存されたイベントはありません。",
+  "Instance events": "インスタンスイベント",
+  "Latest stored traffic minute": "最新の保存済みトラフィック（1分）",
   "Search workers": "ワーカーを検索",
+  "Latest sample refresh interval (seconds)": "最新サンプルの取得間隔（秒）",
+  "Latest samples and history are read from Monitor. History refreshes every 30 seconds.": "最新サンプルと履歴は Monitor から取得します。履歴は30秒ごとに更新します。",
   "Live refresh interval (seconds)": "ライブ更新間隔（秒）",
   "Choose 1 to 60 seconds. Saved history is checked every 30 seconds.": "1〜60秒を選択してください。保存済みの履歴は30秒ごとに取得します。",
   "You do not have permission to view this resource.": "このリソースを表示する権限がありません。",

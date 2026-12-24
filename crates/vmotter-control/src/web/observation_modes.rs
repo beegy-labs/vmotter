@@ -156,7 +156,13 @@ pub(super) async fn capabilities(
             } else {
                 Mode::Disabled
             },
-            events: Mode::Disabled,
+            events: if configured && (matches!(mode(1, Mode::Disabled), Mode::Monitor)
+                || matches!(mode(2, Mode::Disabled), Mode::Monitor) || row.get::<_, bool>(3))
+            {
+                Mode::Monitor
+            } else {
+                Mode::Disabled
+            },
             audit: Mode::Disabled,
             traffic: Mode::Disabled,
             direct_edge: false,
@@ -187,12 +193,13 @@ pub(super) async fn capabilities(
     };
     // The revision for this resource changes only when its query paths change.
     let revision = format!(
-        "{}:{}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}:{}:{}",
         features.metrics.as_str(),
         features.history.as_str(),
         features.logs.as_str(),
         features.raw_logs.as_str(),
         features.traffic.as_str(),
+        features.events.as_str(),
         features.direct_edge
     );
     Ok((

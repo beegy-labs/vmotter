@@ -62,6 +62,12 @@ pub(super) struct Settings {
     #[serde(default)]
     raw_log_read: bool,
     #[serde(default)]
+    collect_instance_metrics: bool,
+    #[serde(default)]
+    collect_instance_logs: bool,
+    #[serde(default)]
+    collect_balancer_traffic: bool,
+    #[serde(default)]
     nodes: BTreeMap<String, Node>,
 }
 
@@ -101,6 +107,9 @@ pub(super) struct Master {
     pub(super) authority: Option<Authority>,
     audit_read: bool,
     pub(super) raw_log_read: bool,
+    collect_instance_metrics: bool,
+    collect_instance_logs: bool,
+    collect_balancer_traffic: bool,
     private_balancer_suffix: Option<String>,
     policy: RwLock<Option<Arc<Policy>>>,
 }
@@ -196,6 +205,9 @@ impl Settings {
             authority,
             audit_read: self.audit_read,
             raw_log_read: self.raw_log_read,
+            collect_instance_metrics: self.collect_instance_metrics,
+            collect_instance_logs: self.collect_instance_logs,
+            collect_balancer_traffic: self.collect_balancer_traffic,
             private_balancer_suffix,
             viewer_fingerprint,
             policy: RwLock::new(None),
@@ -278,6 +290,7 @@ fn installation_scopes(role: AccountRole, audit_enabled: bool) -> BTreeSet<Scope
     let mut scopes = BTreeSet::new();
     if matches!(role, AccountRole::Admin | AccountRole::Viewer) {
         scopes.insert(Scope::Metrics);
+        scopes.insert(Scope::Events);
         if role == AccountRole::Admin {
             scopes.insert(Scope::Logs);
         }
@@ -380,6 +393,18 @@ impl Master {
                     .is_none(),
                 "duplicate observation session"
             );
+        }
+        if self.collect_balancer_traffic {
+            tx.execute(
+                "INSERT INTO vmotter.observation_balancer_policy (balancer_id, mode)
+                 SELECT b.id, 'monitor' FROM vmotter.load_balancer_identities b
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM vmotter.observation_balancer_policy p WHERE p.balancer_id=b.id
+                 )
+                 FOR SHARE OF b
+                 ON CONFLICT (balancer_id) DO NOTHING",
+                &[],
+            )?;
         }
         let balancers: HashMap<Uuid, Uuid> = tx
             .query(
@@ -579,6 +604,23 @@ impl Master {
         BTreeSet<Uuid>,
         BTreeSet<Uuid>,
     )> {
+        if self.collect_instance_metrics && !worker_sources.is_empty() {
+            let workers: Vec<&str> = worker_sources.keys().map(String::as_str).collect();
+            tx.execute(
+                "INSERT INTO vmotter.observation_instance_policy
+                    (job_id,store_metrics,metrics,history,metrics_mode,history_mode,store_serial)
+                 SELECT j.id,true,true,true,'monitor','monitor',$2
+                 FROM vmotter.jobs j
+                 WHERE j.host=ANY($1) AND j.status='succeeded' AND j.deletion_state IS NULL
+                   AND j.monitoring_slot IS NULL AND jsonb_typeof(j.result->'id')='string'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM vmotter.observation_instance_policy f WHERE f.job_id=j.id
+                   )
+                 FOR SHARE OF j
+                 ON CONFLICT (job_id) DO NOTHING",
+                &[&workers, &self.collect_instance_logs],
+            )?;
+        }
         let rows = tx.query(
             "SELECT j.id, j.result->>'id', p.observation_id, j.host, coalesce(f.metrics_mode='monitor',f.metrics), coalesce(f.history_mode='monitor',f.history), f.store_metrics, f.store_serial, f.store_raw_serial
              FROM vmotter.observation_instance_policy f JOIN vmotter.jobs j ON f.job_id=j.id
@@ -1242,7 +1284,7 @@ mod tests {
             .map_err(|_| anyhow::anyhow!("generate test key"))?;
         let key = Ed25519KeyPair::from_pkcs8(private.as_ref())
             .map_err(|_| anyhow::anyhow!("read test key"))?;
-        let master = Master {
+        let mut master = Master {
             issuer: "test".into(),
             key_id: "test".into(),
             keys: HashMap::from([("test".into(), key.public_key().as_ref().try_into()?)]),
@@ -1253,6 +1295,9 @@ mod tests {
             authority: None,
             audit_read: false,
             raw_log_read: false,
+            collect_instance_metrics: false,
+            collect_instance_logs: false,
+            collect_balancer_traffic: false,
             private_balancer_suffix: None,
             viewer_fingerprint: None,
             policy: RwLock::new(None),
@@ -1272,6 +1317,17 @@ mod tests {
                 },
             )),
         };
+        let fleet_event_id: i64 = db.query_one(
+            "INSERT INTO vmotter.fleet_host_events(host_id,actor,source,action,details)
+             VALUES($1,'test-admin','console','registered','{}') RETURNING id",
+            &[&host],
+        )?.get(0);
+        let mirrored: serde_json::Value = db.query_one(
+            "SELECT data FROM vmotter.observation_journal WHERE resource_id=$1 AND action='fleet_host_event'",
+            &[&host],
+        )?.get(0);
+        assert_eq!(mirrored["id"], fleet_event_id);
+        assert_eq!(mirrored["worker_name"], "first");
         let job = Uuid::new_v4();
         let resource = Uuid::new_v4();
         let hash = auth::session_hash(Uuid::new_v4());
@@ -1286,12 +1342,10 @@ mod tests {
             initial.snapshot.sessions[&session].all_projects,
             read_scopes()
         );
-        db.execute(
-            "INSERT INTO vmotter.observation_instance_policy(job_id,store_metrics,metrics,history)
-                    VALUES($1,true,true,true)",
-            &[&job],
-        )?;
+        master.collect_instance_metrics = true;
         let enabled = master.build_policy()?;
+        assert!(enabled.metrics_access[&job].metrics);
+        assert!(enabled.metrics_access[&job].history);
         let first = &enabled.snapshot.placements[&resource][0];
         assert_eq!(first.source_id, host.to_string());
         assert!(enabled.snapshot.revision > initial.snapshot.revision);
@@ -1310,7 +1364,7 @@ mod tests {
         );
         assert_eq!(placements[1].source_id, other.to_string());
         assert!(placements[1].generation > first.generation);
-        db.execute("UPDATE vmotter.observation_instance_policy SET store_metrics=false,metrics=false,history=false WHERE job_id=$1", &[&job])?;
+        db.execute("UPDATE vmotter.observation_instance_policy SET store_metrics=false,metrics=false,history=false,metrics_mode='disabled',history_mode='disabled' WHERE job_id=$1", &[&job])?;
         db.execute(
             "DELETE FROM vmotter.admin_sessions WHERE token_hash=$1",
             &[&&hash[..]],

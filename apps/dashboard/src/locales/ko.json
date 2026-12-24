@@ -1,5 +1,10 @@
 {
+  "No events in the last hour.": "최근 1시간 동안 저장된 이벤트가 없습니다.",
+  "Instance events": "인스턴스 이벤트",
+  "Latest stored traffic minute": "최근 저장된 트래픽 1분 집계",
   "Search workers": "워커 검색",
+  "Latest sample refresh interval (seconds)": "최신 표본 조회 간격(초)",
+  "Latest samples and history are read from Monitor. History refreshes every 30 seconds.": "최신 표본과 이력은 Monitor에서 조회합니다. 이력은 30초마다 갱신합니다.",
   "Live refresh interval (seconds)": "실시간 갱신 간격(초)",
   "Choose 1 to 60 seconds. Saved history is checked every 30 seconds.": "1~60초를 선택하세요. 저장 이력은 30초마다 조회합니다.",
   "You do not have permission to view this resource.": "이 리소스를 조회할 권한이 없습니다.",

@@ -884,10 +884,10 @@
         <ProjectConnectivity {api} {t} />
         {#if computing}<ProjectInternet {api} {t} />{/if}
       {:else if page === 'balancer-traffic' && computing}
-        <BalancerTraffic trafficFailed={balancers.trafficFailed} refreshedAt={balancers.refreshedAt}
-          settings={hostname => { navigate('load-balancers'); balancers.selectedPool = hostname; }} {t} {api} {ui} pool={balancers.pool} loadBalancers={balancers.loadBalancers} balancerPrivateHostname={balancers.balancerPrivateHostname} balancerTraffic={balancers.balancerTraffic} bind:selectedPool={balancers.selectedPool} />
+        <BalancerTraffic
+          settings={hostname => { navigate('load-balancers'); balancers.selectedPool = hostname; }} {t} {api} {ui} pool={balancers.pool} loadBalancers={balancers.loadBalancers} bind:selectedPool={balancers.selectedPool} />
       {:else if page === 'load-balancers'}
-        <LoadBalancers {t} {api} {ui} pool={balancers.pool} loadBalancers={balancers.loadBalancers} balancerPrivateHostname={balancers.balancerPrivateHostname} balancerTraffic={balancers.balancerTraffic} {busy} {domainSettings} editBalancer={balancers.editBalancer} deleteBalancer={balancers.deleteBalancer} refreshLoadBalancers={balancers.refreshLoadBalancers} {balancerGuests} bind:selectedPool={balancers.selectedPool} />
+        <LoadBalancers {t} {api} {ui} pool={balancers.pool} loadBalancers={balancers.loadBalancers} balancerPrivateHostname={balancers.balancerPrivateHostname} {busy} {domainSettings} editBalancer={balancers.editBalancer} deleteBalancer={balancers.deleteBalancer} refreshLoadBalancers={balancers.refreshLoadBalancers} {balancerGuests} bind:selectedPool={balancers.selectedPool} />
       {:else if page === 'balancer-form' && balancers.balancer}
         <BalancerForm {t} {busy} {domainSettings} closeBalancerForm={balancers.closeBalancerForm} saveBalancer={balancers.saveBalancer} addBalancerTarget={balancers.addBalancerTarget} {balancerGuests} {maxBalancerTargets} bind:balancer={balancers.balancer} />
       {:else if page === 'domains'}

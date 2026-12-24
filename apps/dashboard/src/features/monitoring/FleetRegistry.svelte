@@ -1,4 +1,5 @@
 <script>
+  import { createFleetEventReader } from "../../shared/observability/monitor-client.js";
   import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
   import { previousPageOffset, observationLabels, observationOptions } from "../../shared/observability/observation.js";
@@ -6,6 +7,7 @@
   import { onMount } from 'svelte';
 
   let { api, t, mode, hostId = '', region = '', eventId = '', statusFilter = '', openManagement, openPorts, selectHost, selectManagedHost } = $props();
+  const readFleetEvents = createFleetEventReader(api);
   let list = $state(null);
   let detail = $state(null);
   let instances = $state(null);
@@ -29,6 +31,9 @@
   let zoneId = $state('');
   let active;
   let viewedHost = null;
+  let hostHistoryOpen = $state(false);
+  let hostHistory = $state([]);
+  let hostHistoryError = $state('');
 
   const hostObservationLabels = { ...observationLabels, current: "Reachable" };
   const date = (value) => value ? new Date(value).toLocaleString() : '—';
@@ -64,7 +69,9 @@
       if (region) params.set('region', region);
       if (mode === 'hosts' && hostObservation) params.set('status', hostObservation);
       if (mode === 'events' && keepAnchor && anchor != null) params.set('anchor', anchor);
-      const result = await api('/api/monitor/' + (mode === 'events' ? 'events' : 'hosts') + '?' + params, {signal: request.signal});
+      const options = observationOptions(request.signal);
+      const result = mode === 'events' ? await readFleetEvents(params, options)
+        : await api('/api/monitor/hosts?' + params, options);
       if (request.signal.aborted) return;
       list = result;
       anchor = result.anchor ?? null;
@@ -94,7 +101,7 @@
     const params = new URLSearchParams({event: id});
     if (region) params.set('region', region);
     try {
-      const result = await api('/api/monitor/events?' + params, observationOptions(request.signal));
+      const result = await readFleetEvents(params, observationOptions(request.signal));
       if (request.signal.aborted) return;
       activity = result.rows[0] ?? null;
       if (!activity) eventError = 'Event not found in this scope.';
@@ -171,6 +178,9 @@
     instances = null;
     instanceError = '';
     selected = id;
+    hostHistoryOpen = false;
+    hostHistory = [];
+    hostHistoryError = '';
     detail = null;
     error = '';
     try {
@@ -183,6 +193,21 @@
       if (viewedHost === request) error = failure.message;
     }
   }
+
+  $effect(() => {
+    const host = detail?.id;
+    if (!host || !hostHistoryOpen) return;
+    const request = new AbortController();
+    void readFleetEvents(new URLSearchParams({host}), observationOptions(request.signal)).then(result => {
+      if (!request.signal.aborted) {
+        hostHistory = result.rows;
+        hostHistoryError = '';
+      }
+    }, failure => {
+      if (!request.signal.aborted) hostHistoryError = failure.message;
+    });
+    return () => request.abort();
+  });
 
   async function loadLocations() {
     try { locations = await api('/api/settings/fleet-sites'); }
@@ -411,16 +436,17 @@
         </div>
       {/if}
     {/if}
-    {#if detail.events.length}
-      <details class="metadata">
-        <summary>{t('Change history')} · {detail.events.length}</summary>
-      <ul class="registry-events">
-        {#each detail.events as item (item.id)}
-          <li>{date(item.recorded_at)} · {t(item.action === 'registered' ? 'Registered' : 'Updated')} · {item.actor}</li>
-        {/each}
-      </ul>
-      </details>
-    {/if}
+    <details class="metadata" bind:open={hostHistoryOpen}>
+      <summary>{t('Change history')}</summary>
+      {#if hostHistoryError}<p role="alert">{t(hostHistoryError)}</p>
+      {:else if hostHistory.length}
+        <ul class="registry-events">
+          {#each hostHistory as item (item.id)}
+            <li>{date(item.recorded_at)} · {t(item.action === 'registered' ? 'Registered' : 'Updated')} · {item.actor}</li>
+          {/each}
+        </ul>
+      {/if}
+    </details>
   </section>
 {/if}
 
