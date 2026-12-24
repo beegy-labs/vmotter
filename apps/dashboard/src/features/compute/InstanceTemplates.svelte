@@ -6,7 +6,7 @@
   let { api, images, t, limits } = $props();
   let templates = $state(null);
   let workerReleases = $state(null);
-  let workerCluster = $state(null);
+  let workerReleaseError = $state('');
   let draft = $state(null);
   let nameInput = $state(null);
   let busy = $state(false);
@@ -23,12 +23,9 @@
 
   onMount(() => {
     void load();
-    Promise.all([api('/api/settings/worker-releases'), api('/api/worker-cluster')])
-      .then(([catalog, cluster]) => {
-        workerReleases = Object.entries(catalog);
-        workerCluster = cluster;
-      })
-      .catch((failure) => { error = failure.message; });
+    api('/api/settings/worker-releases')
+      .then(catalog => { workerReleases = Object.entries(catalog); })
+      .catch(failure => { workerReleaseError = failure.message; });
   });
 
   async function edit(template) {
@@ -114,20 +111,20 @@
     </form>
   </section>
 {:else}
-  <section class="panel" aria-label={t(pageTitles['templates'])}>
+  <section class="panel adaptive-table-panel" aria-label={t(pageTitles['templates'])}>
     {#if templates?.length}
       <div class="table-scroll">
-        <table>
-          <thead><tr><th>{t('Template name')}</th><th>{t('Size')}</th><th>{t('Root disk (GiB)')}</th><th>{t('Data disk (GiB)')}</th><th>{t('Status')}</th><th>{t('Actions')}</th></tr></thead>
-          <tbody>
+        <table class="adaptive-table" role="table">
+          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{t('Template name')}</th><th role="columnheader" scope="col">{t('Size')}</th><th role="columnheader" scope="col">{t('Root disk (GiB)')}</th><th role="columnheader" scope="col">{t('Data disk (GiB)')}</th><th role="columnheader" scope="col">{t('Status')}</th><th role="columnheader" scope="col">{t('Actions')}</th></tr></thead>
+          <tbody role="rowgroup">
             {#each templates as template (template.id)}
-              <tr>
-                <td><strong>{t(template.name)}</strong><small>{template.image}</small></td>
-                <td>{template.vcpus} vCPU · {template.memory_mib / 1024} GiB</td>
-                <td>{template.root_disk_gib}</td>
-                <td>{template.data_disk_gib}</td>
-                <td><span class="pill" class:green={template.enabled && images.includes(template.image)}>{t(!template.enabled ? 'Disabled' : !images.includes(template.image) ? 'Unavailable' : 'Enabled')}</span></td>
-                <td><button type="button" class="secondary" onclick={() => edit(template)} disabled={busy}>{t('Edit')}</button></td>
+              <tr role="row">
+                <th role="rowheader" scope="row">{t(template.name)}<small>{template.image}</small></th>
+                <td role="cell" data-label={t('Size')}>{template.vcpus} vCPU · {template.memory_mib / 1024} GiB</td>
+                <td role="cell" data-label={t('Root disk (GiB)')}>{template.root_disk_gib}</td>
+                <td role="cell" data-label={t('Data disk (GiB)')}>{template.data_disk_gib}</td>
+                <td role="cell" data-label={t('Status')}><span class="pill" class:green={template.enabled && images.includes(template.image)}>{t(!template.enabled ? 'Disabled' : !images.includes(template.image) ? 'Unavailable' : 'Enabled')}</span></td>
+                <td role="cell" data-label={t('Actions')}><button type="button" class="secondary" onclick={() => edit(template)} disabled={busy}>{t('Edit')}</button></td>
               </tr>
             {/each}
           </tbody>
@@ -140,27 +137,21 @@
     {/if}
   </section>
 
-  {#if workerCluster}
-    <section class="panel">
+  {#if workerReleases || workerReleaseError}
+    <section class="panel adaptive-table-panel">
       <div class="panel-heading"><h2>{t('Kubernetes worker releases')}</h2></div>
-      <div class="create-form">
-        {#if workerCluster.configured}
-          <p>{workerCluster.node_pool} · {workerCluster.reachable ? workerCluster.version : t('Kubernetes API unavailable')}</p>
-          <p>{t(workerCluster.worker_join_enabled ? 'Worker joining is configured.' : 'Worker joining is not configured.')}</p>
-        {:else}
-          <p>{t('Connect a Kubernetes cluster to manage worker groups.')}</p>
-        {/if}
-      </div>
-      {#if workerReleases.length}
-      <div class="table-scroll"><table>
-        <thead><tr><th>{t('Template name')}</th><th>{t('Image')}</th><th>Kubernetes</th><th>OpenYurt</th></tr></thead>
-        <tbody>
+      {#if workerReleaseError}
+        <p class="empty error" role="alert">{t(workerReleaseError)}</p>
+      {:else if workerReleases.length}
+      <div class="table-scroll"><table class="adaptive-table" role="table">
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{t('Template name')}</th><th role="columnheader" scope="col">{t('Image')}</th><th role="columnheader" scope="col">Kubernetes</th><th role="columnheader" scope="col">OpenYurt</th></tr></thead>
+        <tbody role="rowgroup">
           {#each workerReleases as [id, release] (id)}
-            <tr>
-              <td><strong>{id}</strong></td>
-              <td>{release.image}</td>
-              <td>{release.kubernetes}</td>
-              <td>{release.openyurt}</td>
+            <tr role="row">
+              <th role="rowheader" scope="row">{id}</th>
+              <td role="cell" data-label={t('Image')}>{release.image}</td>
+              <td role="cell" data-label="Kubernetes">{release.kubernetes}</td>
+              <td role="cell" data-label="OpenYurt">{release.openyurt}</td>
             </tr>
           {/each}
         </tbody>
