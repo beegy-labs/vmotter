@@ -166,26 +166,29 @@
     {#if settings?.zone}<span class="connected">{t('Connected')}</span>{/if}
   </header>
   {#if settings?.supported}
-    <form class="card-body" onsubmit={save}>
-      <div class="fields">
-        <label>{t('Cloudflare API token')}
-          <input type="password" bind:value={token} disabled={busy} autocomplete="new-password" maxlength="256"
-            placeholder={settings.zone ? t('Saved token') : undefined} oninput={() => { zones = []; zone = ''; }} />
-        </label>
-        {#if zones.length}
-          <label>{t('Cloudflare domain')}
-            <select bind:value={zone} disabled={busy}>
-              {#each zones as domain (domain.id)}<option value={domain.id}>{domain.name}</option>{/each}
-            </select>
+    <details class="setting" open={!settings.zone}>
+      <summary>{t('Cloudflare DNS')} · {t('Edit')}</summary>
+      <form class="card-body" onsubmit={save}>
+        <div class="fields">
+          <label>{t('Cloudflare API token')}
+            <input type="password" bind:value={token} disabled={busy} autocomplete="new-password" maxlength="256"
+              placeholder={settings.zone ? t('Saved token') : undefined} oninput={() => { zones = []; zone = ''; }} />
           </label>
-        {/if}
-      </div>
-      <p>{t('Grant Zone Read and DNS Write for the zone you want to use.')}</p>
-      <div class="actions">
-        <button type="button" onclick={loadZones} disabled={busy || (!token.trim() && !settings.zone)}>{t('Load Cloudflare domains')}</button>
-        {#if zones.length}<button class="primary" type="submit" disabled={busy || !zone}>{t('Save DNS integration')}</button>{/if}
-      </div>
-    </form>
+          {#if zones.length}
+            <label>{t('Cloudflare domain')}
+              <select bind:value={zone} disabled={busy}>
+                {#each zones as domain (domain.id)}<option value={domain.id}>{domain.name}</option>{/each}
+              </select>
+            </label>
+          {/if}
+        </div>
+        <p>{t('Grant Zone Read and DNS Write for the zone you want to use.')}</p>
+        <div class="actions">
+          <button type="button" onclick={loadZones} disabled={busy || (!token.trim() && !settings.zone)}>{t('Load Cloudflare domains')}</button>
+          {#if zones.length}<button class="primary" type="submit" disabled={busy || !zone}>{t('Save DNS integration')}</button>{/if}
+        </div>
+      </form>
+    </details>
   {:else if settings}
     <div class="card-body"><p>{t('Cloudflare DNS is disabled.')}</p></div>
   {/if}

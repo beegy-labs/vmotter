@@ -115,14 +115,14 @@
     {#if templates?.length}
       <div class="table-scroll">
         <table class="adaptive-table" role="table">
-          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{t('Template name')}</th><th role="columnheader" scope="col">{t('Size')}</th><th role="columnheader" scope="col">{t('Root disk (GiB)')}</th><th role="columnheader" scope="col">{t('Data disk (GiB)')}</th><th role="columnheader" scope="col">{t('Status')}</th><th role="columnheader" scope="col">{t('Actions')}</th></tr></thead>
+          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{t('Template name')}</th><th role="columnheader" scope="col">{t('Size')}</th><th role="columnheader" scope="col">{t('Status')}</th><th role="columnheader" scope="col">{t('Actions')}</th></tr></thead>
           <tbody role="rowgroup">
             {#each templates as template (template.id)}
               <tr role="row">
                 <th role="rowheader" scope="row">{t(template.name)}<small>{template.image}</small></th>
-                <td role="cell" data-label={t('Size')}>{template.vcpus} vCPU · {template.memory_mib / 1024} GiB</td>
-                <td role="cell" data-label={t('Root disk (GiB)')}>{template.root_disk_gib}</td>
-                <td role="cell" data-label={t('Data disk (GiB)')}>{template.data_disk_gib}</td>
+                <td role="cell" data-label={t('Size')}>{template.vcpus} vCPU · {template.memory_mib / 1024} GiB
+                  <small>{t('Root disk')} {template.root_disk_gib} GiB · {t('Data disk')} {template.data_disk_gib} GiB</small>
+                </td>
                 <td role="cell" data-label={t('Status')}><span class="pill" class:green={template.enabled && images.includes(template.image)}>{t(!template.enabled ? 'Disabled' : !images.includes(template.image) ? 'Unavailable' : 'Enabled')}</span></td>
                 <td role="cell" data-label={t('Actions')}><button type="button" class="secondary" onclick={() => edit(template)} disabled={busy}>{t('Edit')}</button></td>
               </tr>
@@ -138,8 +138,8 @@
   </section>
 
   {#if workerReleases || workerReleaseError}
-    <section class="panel adaptive-table-panel">
-      <div class="panel-heading"><h2>{t('Kubernetes worker releases')}</h2></div>
+    <details class="panel adaptive-table-panel setting" open={!!workerReleaseError}>
+      <summary>{t('Kubernetes worker releases')} · {workerReleases?.length ?? '—'}</summary>
       {#if workerReleaseError}
         <p class="empty error" role="alert">{t(workerReleaseError)}</p>
       {:else if workerReleases.length}
@@ -159,7 +159,7 @@
       {:else}
         <p class="empty muted">{t('No Kubernetes worker releases published.')}</p>
       {/if}
-    </section>
+    </details>
   {/if}
 {/if}
 

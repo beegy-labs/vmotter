@@ -106,16 +106,19 @@
     {/if}
   </form>
   {#if user && !user.legacy_project}
-    <form class="create-form" onsubmit={membership}>
-      <label>{t('Project ID')} <input bind:value={project} required /></label>
-      <label>{t('Project role')}
-        <select bind:value={projectRole}>
-          <option value="operator">{t('Operator')}</option>
-          <option value="viewer">{t('Viewer')}</option>
-        </select>
-      </label>
-      <button class="secondary" disabled={busy}>{t('Save membership')}</button>
-    </form>
+    <details class="setting">
+      <summary>{t('Save membership')}</summary>
+      <form class="create-form" onsubmit={membership}>
+        <label>{t('Project ID')} <input bind:value={project} required /></label>
+        <label>{t('Project role')}
+          <select bind:value={projectRole}>
+            <option value="operator">{t('Operator')}</option>
+            <option value="viewer">{t('Viewer')}</option>
+          </select>
+        </label>
+        <button class="secondary" disabled={busy}>{t('Save membership')}</button>
+      </form>
+    </details>
     <ul>
       {#each user.memberships as member (member.project_id)}
         <li>

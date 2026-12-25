@@ -238,16 +238,19 @@
         {/each}
       {/if}
       {#if !readOnly && !sectionErrors.operations && !activePatch && patches.versions.length}
-        <form class="detail-form" onsubmit={schedulePatch}>
-          <label>{t('Kubernetes version')}
-            <select required bind:value={patchVersion} disabled={working}>
-              <option value="">{t('Select')}</option>
-              {#each patches.versions as version}<option value={version}>{version}</option>{/each}
-            </select>
-          </label>
-          <label>{t('Maintenance time')} <input type="datetime-local" required bind:value={maintenanceTime} disabled={working} /></label>
-          <button type="submit" disabled={working || loading}>{t('Schedule Kubernetes upgrade')}</button>
-        </form>
+        <details class="setting">
+          <summary>{t('Schedule Kubernetes upgrade')}</summary>
+          <form class="detail-form" onsubmit={schedulePatch}>
+            <label>{t('Kubernetes version')}
+              <select required bind:value={patchVersion} disabled={working}>
+                <option value="">{t('Select')}</option>
+                {#each patches.versions as version}<option value={version}>{version}</option>{/each}
+              </select>
+            </label>
+            <label>{t('Maintenance time')} <input type="datetime-local" required bind:value={maintenanceTime} disabled={working} /></label>
+            <button type="submit" disabled={working || loading}>{t('Schedule Kubernetes upgrade')}</button>
+          </form>
+        </details>
       {/if}
     {/if}
     <h4>{t('Operation history')}</h4>
@@ -331,7 +334,7 @@
       <div class="table-scroll">
         <table>
           <thead><tr>
-            {#each ['Worker group', 'Desired workers', 'Recorded ready', 'Confirmed ready', 'Awaiting placement', 'Provisioning in progress', 'Joining', 'Reclaiming', 'Failed', 'Reserved workers'] as label}
+            {#each ['Worker group', 'Ready managed workers / target', 'Status'] as label}
               <th scope="col">{t(label)}</th>
             {/each}
             {#if canScale}<th scope="col">{t('Actions')}</th>{/if}
@@ -348,36 +351,49 @@
                     {#if group.rollout.reason}<div class="muted">{t('vks_rollout_' + group.rollout.reason)}</div>{/if}
                   {/if}
                 </th>
-                <td>{group.desired}</td><td>{group.ready}</td><td>{group.confirmed_ready ?? '—'}</td><td>{group.awaiting_host}</td>
-                <td>{group.provisioning}</td>
-                <td>{group.joining}{#if group.join_blocked}<div class="muted">{t('Blocked workers · {count}', { count: group.join_blocked })}</div>{/if}</td>
-                <td>{group.reclaiming}{#if group.reclaim_blocked}<div class="muted">{t('Blocked workers · {count}', { count: group.reclaim_blocked })}</div>{/if}</td>
-                <td>{group.failed}</td><td>{group.reserved}</td>
+                <td>
+                  <strong>{group.confirmed_ready ?? '—'} / {group.desired}</strong>
+                  <div class="muted">{t('Recorded ready')} · {group.ready}</div>
+                </td>
+                <td>
+                  {#each [['Awaiting placement', group.awaiting_host], ['Provisioning in progress', group.provisioning],
+                    ['Joining', group.joining], ['Reclaiming', group.reclaiming], ['Failed', group.failed],
+                    ['Reserved workers', group.reserved]].filter(([, value]) => value) as [label, count]}
+                    <div class:error={label === 'Failed'}>{t(label)} · {count}</div>
+                  {:else}
+                    {#if !group.join_blocked && !group.reclaim_blocked}—{/if}
+                  {/each}
+                  {#if group.join_blocked}<div class="error">{t('Joining')} · {t('Blocked workers · {count}', { count: group.join_blocked })}</div>{/if}
+                  {#if group.reclaim_blocked}<div class="error">{t('Reclaiming')} · {t('Blocked workers · {count}', { count: group.reclaim_blocked })}</div>{/if}
+                </td>
                 {#if canScale}
                   <td>
-                    <form class="group-actions" onsubmit={event => changeGroup(event, group)}>
-                      <input type="number" min="0" step="1" required aria-label={t('Desired workers for {name}', { name: group.name })}
-                        bind:value={targets[group.id]} disabled={loading || working || group.retiring || rolloutActive(group)} />
-                      <button type="submit" class="secondary" disabled={loading || working || group.retiring || rolloutActive(group) || targets[group.id] === group.desired}>{t('Change worker count')}</button>
-                      {#if group.desired === 0}
-                        <button type="button" class="secondary" disabled={loading || working || group.retiring || rolloutActive(group)} onclick={event => changeGroup(event, group, true)}>{t('Delete empty worker group')}</button>
-                      {/if}
-                    </form>
-                    {#if group.rollout?.state === 'waiting'}
-                      <button type="button" class="secondary" disabled={working || loading}
-                        onclick={() => mutate('/worker-groups/' + encodeURIComponent(group.name) + '/rollouts/' + group.rollout.id, 'DELETE')}>{t('Cancel worker rollout')}</button>
-                    {/if}
-                    {#if !activePatch && !group.retiring && !rolloutActive(group) && rolloutChoices(group).length}
-                      <form class="group-actions" onsubmit={event => rollout(event, group)}>
-                        <select required aria-label={t('Replacement worker release')} bind:value={rolloutProfiles[group.id]} disabled={working}>
-                          <option value="">{t('Replacement worker release')}</option>
-                          {#each rolloutChoices(group) as choice (profileId(choice))}
-                            <option value={profileId(choice)}>{choice.name} · {choice.release_id}</option>
-                          {/each}
-                        </select>
-                        <button type="submit" class="secondary" disabled={working || loading || !rolloutProfiles[group.id]}>{t('Roll out workers')}</button>
+                    <details open={group.rollout?.state === 'waiting'}>
+                      <summary>{t('Edit')}</summary>
+                      <form class="group-actions" onsubmit={event => changeGroup(event, group)}>
+                        <input type="number" min="0" step="1" required aria-label={t('Desired workers for {name}', { name: group.name })}
+                          bind:value={targets[group.id]} disabled={loading || working || group.retiring || rolloutActive(group)} />
+                        <button type="submit" class="secondary" disabled={loading || working || group.retiring || rolloutActive(group) || targets[group.id] === group.desired}>{t('Change worker count')}</button>
+                        {#if group.desired === 0}
+                          <button type="button" class="secondary" disabled={loading || working || group.retiring || rolloutActive(group)} onclick={event => changeGroup(event, group, true)}>{t('Delete empty worker group')}</button>
+                        {/if}
                       </form>
-                    {/if}
+                      {#if group.rollout?.state === 'waiting'}
+                        <button type="button" class="secondary" disabled={working || loading}
+                          onclick={() => mutate('/worker-groups/' + encodeURIComponent(group.name) + '/rollouts/' + group.rollout.id, 'DELETE')}>{t('Cancel worker rollout')}</button>
+                      {/if}
+                      {#if !activePatch && !group.retiring && !rolloutActive(group) && rolloutChoices(group).length}
+                        <form class="group-actions" onsubmit={event => rollout(event, group)}>
+                          <select required aria-label={t('Replacement worker release')} bind:value={rolloutProfiles[group.id]} disabled={working}>
+                            <option value="">{t('Replacement worker release')}</option>
+                            {#each rolloutChoices(group) as choice (profileId(choice))}
+                              <option value={profileId(choice)}>{choice.name} · {choice.release_id}</option>
+                            {/each}
+                          </select>
+                          <button type="submit" class="secondary" disabled={working || loading || !rolloutProfiles[group.id]}>{t('Roll out workers')}</button>
+                        </form>
+                      {/if}
+                    </details>
                   </td>
                 {/if}
               </tr>
@@ -390,26 +406,28 @@
     {/if}
 
     {#if canScale && options.subnets?.length && options.profiles?.length}
-      <form class="detail-form" onsubmit={addGroup}>
-        <h4>{t('Add worker group')}</h4>
-        <div class="form-grid">
-          <label>{t('Worker group')} <input required maxlength="63" pattern={groupNamePattern} bind:value={name} disabled={working} /></label>
-          <label>{t('Subnet')}
-            <select required bind:value={subnet} disabled={working} onchange={() => { profile = ''; }}>
-              <option value="">{t('Select subnet')}</option>
-              {#each options.subnets as option (option.id)}<option value={option.id}>{option.zone} / {option.name}</option>{/each}
-            </select>
-          </label>
-          <label>{t('Worker release and template')}
-            <select required bind:value={profile} disabled={working || !subnet}>
-              <option value="">{t('Select worker profile')}</option>
-              {#each eligibleProfiles as option (profileId(option))}<option value={profileId(option)}>{option.name} · {option.release_id}</option>{/each}
-            </select>
-          </label>
-          <label>{t('Desired workers')} <input type="number" min="0" step="1" required bind:value={initial} disabled={working} /></label>
-        </div>
-        <button type="submit" disabled={loading || working || !profile}>{t('Add worker group')}</button>
-      </form>
+      <details class="setting">
+        <summary>{t('Add worker group')}</summary>
+        <form class="detail-form" onsubmit={addGroup}>
+          <div class="form-grid">
+            <label>{t('Worker group')} <input required maxlength="63" pattern={groupNamePattern} bind:value={name} disabled={working} /></label>
+            <label>{t('Subnet')}
+              <select required bind:value={subnet} disabled={working} onchange={() => { profile = ''; }}>
+                <option value="">{t('Select subnet')}</option>
+                {#each options.subnets as option (option.id)}<option value={option.id}>{option.zone} / {option.name}</option>{/each}
+              </select>
+            </label>
+            <label>{t('Worker release and template')}
+              <select required bind:value={profile} disabled={working || !subnet}>
+                <option value="">{t('Select worker profile')}</option>
+                {#each eligibleProfiles as option (profileId(option))}<option value={profileId(option)}>{option.name} · {option.release_id}</option>{/each}
+              </select>
+            </label>
+            <label>{t('Desired workers')} <input type="number" min="0" step="1" required bind:value={initial} disabled={working} /></label>
+          </div>
+          <button type="submit" disabled={loading || working || !profile}>{t('Add worker group')}</button>
+        </form>
+      </details>
     {/if}
   </section>
 

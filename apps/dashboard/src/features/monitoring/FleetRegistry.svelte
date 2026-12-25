@@ -312,7 +312,7 @@
   {#if list?.rows.length}
     <div class="table-scroll">
       <table class="admin-table" role={'table'}>
-        <thead role={'rowgroup'}><tr role={'row'}><th role={'columnheader'} scope="col">{t('Name')}</th>{#if mode === 'events'}<th role={'columnheader'} scope="col">{t('Event')}</th>{/if}<th role={'columnheader'} scope="col">{t('Location')}</th><th role={'columnheader'} scope="col">{t('Source')}</th><th role={'columnheader'} scope="col">{t(mode === 'events' ? 'Time' : 'Status')}</th>{#if mode === 'events'}<th role={'columnheader'} scope="col">{t('Result')}</th>{/if}</tr></thead>
+        <thead role={'rowgroup'}><tr role={'row'}><th role={'columnheader'} scope="col">{t('Name')}</th>{#if mode === 'events'}<th role={'columnheader'} scope="col">{t('Event')}</th>{/if}<th role={'columnheader'} scope="col">{t('Source')}</th><th role={'columnheader'} scope="col">{t(mode === 'events' ? 'Time' : 'Status')}</th></tr></thead>
         <tbody role={'rowgroup'}>
           {#each list.rows as row (row.id)}
             <tr role={'row'}>
@@ -322,12 +322,10 @@
                   else if (mode === 'hosts' && selectHost) selectHost(row.id, hostObservation);
                   else if (mode === 'manage' && selectManagedHost) selectManagedHost(row.id);
                   else void openHost(row.id);
-                }}>{row.worker_name}</button></td>
-              {#if mode === 'events'}<td role={'cell'} data-label={t('Event')}>{t(row.action === 'registered' ? 'Registered' : 'Updated')}</td>{/if}
-              <td role={'cell'} data-label={t('Location')}>{location(row)}</td>
+                }}>{row.worker_name}</button><small>{location(row)}</small></td>
+              {#if mode === 'events'}<td role={'cell'} data-label={t('Event')}>{t(row.action === 'registered' ? 'Registered' : 'Updated')} · {t(row.result === 'applied' ? 'Applied' : 'Unknown')}</td>{/if}
               <td role={'cell'} data-label={t('Source')}>{mode === 'events' ? t(row.source) + ' · ' + row.actor : t(row.install_source)}</td>
               <td role={'cell'} data-label={t(mode === 'events' ? 'Time' : 'Status')}>{mode === 'events' ? date(row.recorded_at) : t(row.configured ? hostObservationLabels[row.observation?.state] ?? 'Waiting for observation' : 'Archived')}</td>
-              {#if mode === 'events'}<td role={'cell'} data-label={t('Result')}>{t(row.result === 'applied' ? 'Applied' : 'Unknown')}</td>{/if}
             </tr>
           {/each}
         </tbody>

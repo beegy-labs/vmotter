@@ -129,8 +129,8 @@
   <PageHeader><h1>{t('SSH keys')}</h1></PageHeader>
 {/if}
 {#if settings?.enabled && settings.keys.length && instances.length}
-  <section class="panel">
-    <h2>{t('VM SSH certificate')}</h2>
+  <details class="panel">
+    <summary>{t('VM SSH certificate')}</summary>
     <form onsubmit={issueCertificate}>
       <label>{t('Target VM')}
         <select required bind:value={instanceId} onchange={() => (credentials = null)} disabled={busy}>
@@ -166,7 +166,7 @@
         <code>ssh -i ./device-key -o CertificateFile=vmotter-cert.pub -o UserKnownHostsFile=vmotter-known-hosts -o HostKeyAlias={credentials.vm_id} -o StrictHostKeyChecking=yes ubuntu@{credentials.private_ip}</code>
       {/if}
     {/if}
-  </section>
+  </details>
 {/if}
 {#if settings?.pending_instances}
   <p role="status">{t('Waiting to update {count} VMs', { count: settings.pending_instances })}</p>
@@ -174,8 +174,8 @@
 {#if error}<p class="warning" role="alert">{t(error)}</p>{/if}
 {#if notice}<p role="status">{t(notice)}</p>{/if}
 {#if settings?.enabled}
-  <section class="panel">
-    <h2>{t('Register device SSH key')}</h2>
+  <details class="panel" open={embedded || !settings.keys.length}>
+    <summary>{t('Register device SSH key')}</summary>
     <form onsubmit={register}>
       <label>{t('Device name')}
         <input bind:value={name} placeholder={t('Work laptop')} required maxlength="64" disabled={busy} />
@@ -190,7 +190,7 @@
       <p id="public-key-help">{t('VMOtter extracts the public key in your browser. Your private key stays on this device.')}</p>
       <button class="primary" type="submit" disabled={busy || selecting || !name.trim() || !publicKey.trim()}>{t('Register key')}</button>
     </form>
-  </section>
+  </details>
 {:else if settings}
   <p>{t('Managed SSH is disabled.')}</p>
 {/if}
@@ -211,6 +211,7 @@
 
 <style>
   h1 { font-size: clamp(1.65rem, 4vw, 2.4rem); letter-spacing: -.035em; }
+  summary { font-size: 1.12rem; font-weight: 650; cursor: pointer; }
   h1, h2, p, ul { margin: 0; }
   p { color: #53695e; }
   .warning { color: #963b34; }

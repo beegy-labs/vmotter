@@ -60,15 +60,14 @@
     <div class="table-scroll">
       <table>
         <thead><tr>
-          <th>{t('Load balancer name')}</th><th>{t('Endpoint')}</th>
+          <th>{t('Load balancer name')}</th>
           <th>{t('Targets')} · DHCP</th><th>{t('Actions')}</th>
         </tr></thead>
         <tbody>
           {#each loadBalancers as item (item.hostname)}
             {@const count = item.targets.filter(target => balancerGuests.some(job => job.result.id === target.vm && job.private_ip)).length}
             <tr>
-              <td><button class="text-button" onclick={() => { selectedPool = item.hostname; }}>{balancerName(item.hostname)}</button></td>
-              <td>
+              <td><button class="text-button" onclick={() => { selectedPool = item.hostname; }}>{balancerName(item.hostname)}</button>
                 {#if item.public ?? true}<small>{t('Public HTTPS')} · {item.hostname}</small>{/if}
                 {#if balancerPrivateHostname(item)}<small>{t('Private HTTP')} · {balancerPrivateHostname(item)}</small>{/if}
               </td>
@@ -79,7 +78,7 @@
               </div></td>
             </tr>
           {:else}
-            <tr><td colspan="4" class="empty muted">{t('No load balancers yet.')}</td></tr>
+            <tr><td colspan="3" class="empty muted">{t('No load balancers yet.')}</td></tr>
           {/each}
         </tbody>
       </table>

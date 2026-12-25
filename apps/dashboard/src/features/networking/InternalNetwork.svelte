@@ -235,7 +235,7 @@
               <div class="table-scroll">
                 <table class="admin-table" role={'table'}>
                   <thead role={'rowgroup'}><tr role={'row'}>
-                    {#each ['VPC', 'Subnet', 'Zone', 'IPv4 prefix', 'DHCP', 'VXLAN VNI', 'IPs awaiting release'] as label}
+                    {#each ['VPC', 'Subnet', 'IPv4 prefix', 'VXLAN VNI', 'IPs awaiting release'] as label}
                       <th role={'columnheader'} scope="col">{t(label)}</th>
                     {/each}
                   </tr></thead>
@@ -244,10 +244,12 @@
                       {#each inventory.subnets.filter(row => row.vpc_id === network.id) as subnet (subnet.id)}
                         <tr role={'row'}>
                           <th role={'rowheader'} scope="row">{network.project_id} / {network.name}</th>
-                          <td role={'cell'} data-label={t('Subnet')}>{subnet.name}</td>
-                          <td role={'cell'} data-label={t('Zone')}>{resourceName(regionZones, subnet.zone_id)}</td>
-                          <td role={'cell'} data-label={t('IPv4 prefix')}><code>{subnet.prefix}</code></td>
-                          <td role={'cell'} data-label={t('DHCP')}>{subnet.external_dhcp ? t('External DHCP') : '—'}</td>
+                          <td role={'cell'} data-label={t('Subnet')}>{subnet.name}
+                            <small>{t('Zone')} · {resourceName(regionZones, subnet.zone_id)}</small>
+                          </td>
+                          <td role={'cell'} data-label={t('IPv4 prefix')}><code>{subnet.prefix}</code>
+                            {#if subnet.external_dhcp}<small>{t('External DHCP')}</small>{/if}
+                          </td>
                           <td role={'cell'} data-label={t('VXLAN VNI')}>
                             {#if subnet.vni}
                               <code>{subnet.vni}</code>
@@ -261,7 +263,7 @@
                           <td role={'cell'} data-label={t('IPs awaiting release')}>{subnet.pending_address_releases ?? '—'}</td>
                         </tr>
                       {:else}
-                        <tr role={'row'}><th role={'rowheader'} scope="row">{network.project_id} / {network.name}</th><td role={'cell'} colspan="6" class="muted">{t('No subnets registered.')}</td></tr>
+                        <tr role={'row'}><th role={'rowheader'} scope="row">{network.project_id} / {network.name}</th><td role={'cell'} colspan="4" class="muted">{t('No subnets registered.')}</td></tr>
                       {/each}
                     {/each}
                   </tbody>

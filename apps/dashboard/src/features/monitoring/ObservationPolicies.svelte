@@ -78,8 +78,8 @@
   }
 </script>
 
-<section class="panel">
-  <div class="panel-heading"><h2>{t('Observation policy')}</h2></div>
+<details class="panel setting">
+  <summary>{t('Observation policy')}</summary>
   <form class="create-form" onsubmit={load}>
     <label>{t('Resource type')}
       <select bind:value={resourceType} onchange={changed} disabled={busy}>
@@ -120,5 +120,5 @@
       <button class="primary" disabled={busy}>{t('Save observation policy')}</button>
     </form>
   {/if}
-  {#if status}<p role="status">{t(status)}</p>{/if}
-</section>
+</details>
+{#if status}<p role="status">{t(status)}</p>{/if}

@@ -145,17 +145,20 @@
   {#if rows?.length}
     <div class="table-scroll">
       <table>
-        <thead><tr><th scope="col">{t('Server')}</th><th scope="col">{t('Project')}</th><th scope="col">{t('Zone')}</th>
-          <th scope="col">{t('Private management IP')}</th><th scope="col">{t('Status')}</th><th scope="col">{t('Actions')}</th></tr></thead>
+        <thead><tr><th scope="col">{t('Server')}</th><th scope="col">{t('Location')}</th><th scope="col">{t('Status')}</th><th scope="col">{t('Actions')}</th></tr></thead>
         <tbody>
           {#each rows as row (row.id)}
             <tr>
-              <th scope="row">{row.name}</th><td>{row.project_id}</td><td>{row.region} / {row.zone}</td><td>{row.management_address}</td>
+              <th scope="row">{row.name}<div class="muted">{t('Project')} · {row.project_id}</div></th>
+              <td>{row.region} / {row.zone}<div class="muted">{row.management_address}</div></td>
               <td>
                 {row.cluster_id ? t('Preflight reserved') + ' · ' + row.cluster_name : t('Verification required')}
                 {#if row.preflight}
-                  <div>{row.preflight.architecture} · {row.preflight.logical_cpus} CPU · {Math.floor(row.preflight.memory_bytes / 2**30)} GiB</div>
-                  <div>{t('Root disk available')} · {Math.floor(row.preflight.root_available_bytes / 2**30)} GiB</div>
+                  <details class="setting">
+                    <summary>{t('Size')}</summary>
+                    <div>{row.preflight.architecture} · {row.preflight.logical_cpus} CPU · {Math.floor(row.preflight.memory_bytes / 2**30)} GiB</div>
+                    <div>{t('Root disk available')} · {Math.floor(row.preflight.root_available_bytes / 2**30)} GiB</div>
+                  </details>
                   <div>{t(row.preflight.api_tls_reachable ? 'Cluster API TLS verified' : 'Cluster API TLS check failed')}</div>
                   {#if row.preflight.kubernetes_config_present}<div>{t('Kubernetes configuration detected')}</div>{/if}
                 {:else if row.preflight_completed_at}

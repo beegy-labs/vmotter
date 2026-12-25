@@ -590,15 +590,15 @@
         {#if recentEvents?.length}
           <div class="table-scroll">
             <table class="admin-table" role={'table'}>
-              <thead role={'rowgroup'}><tr role={'row'}><th role={'columnheader'} scope="col">{t('Node')}</th><th role={'columnheader'} scope="col">{t('Event')}</th><th role={'columnheader'} scope="col">{t('Location')}</th><th role={'columnheader'} scope="col">{t('Source')}</th><th role={'columnheader'} scope="col">{t('Result')}</th><th role={'columnheader'} scope="col">{t('Time')}</th></tr></thead>
+              <thead role={'rowgroup'}><tr role={'row'}><th role={'columnheader'} scope="col">{t('Node')}</th><th role={'columnheader'} scope="col">{t('Event')}</th><th role={'columnheader'} scope="col">{t('Source')}</th><th role={'columnheader'} scope="col">{t('Time')}</th></tr></thead>
               <tbody role={'rowgroup'}>
                 {#each recentEvents as row (row.id)}
                   <tr role={'row'}>
-                    <th role={'rowheader'} scope="row"><button type="button" class="text-button" onclick={() => openEvents(region, row.id)}>{row.worker_name}</button></th>
-                    <td role={'cell'} data-label={t('Event')}>{t(row.action === 'registered' ? 'Registered' : 'Updated')}</td>
-                    <td role={'cell'} data-label={t('Location')}>{[row.region,row.zone,row.site].filter(Boolean).join(' / ') || '—'}</td>
+                    <th role={'rowheader'} scope="row"><button type="button" class="text-button" onclick={() => openEvents(region, row.id)}>{row.worker_name}</button>
+                      <div class="muted">{[row.region,row.zone,row.site].filter(Boolean).join(' / ') || '—'}</div>
+                    </th>
+                    <td role={'cell'} data-label={t('Event')}>{t(row.action === 'registered' ? 'Registered' : 'Updated')} · {t(row.result === 'applied' ? 'Applied' : 'Unknown')}</td>
                     <td role={'cell'} data-label={t('Source')}>{t(row.source)} · {row.actor}</td>
-                    <td role={'cell'} data-label={t('Result')}>{t(row.result === 'applied' ? 'Applied' : 'Unknown')}</td>
                     <td role={'cell'} data-label={t('Time')}>{new Date(row.recorded_at).toLocaleString()}</td>
                   </tr>
                 {/each}
@@ -730,15 +730,15 @@
           </ul>
         {:else if view === 'clusters'}
           <table class="admin-table" role={'table'}>
-            <thead role={'rowgroup'}><tr role={'row'}><th role={'columnheader'} scope="col">{t('Cluster')}</th><th role={'columnheader'} scope="col">{t('Status')}</th><th role={'columnheader'} scope="col">{t('Ready nodes')}</th><th role={'columnheader'} scope="col">{t('Control plane')}</th><th role={'columnheader'} scope="col">{t('Kubernetes workers')}</th><th role={'columnheader'} scope="col">{t('Running pods')}</th><th role={'columnheader'} scope="col">{t('Last successful observation')}</th></tr></thead>
+            <thead role={'rowgroup'}><tr role={'row'}><th role={'columnheader'} scope="col">{t('Cluster')}</th><th role={'columnheader'} scope="col">{t('Status')}</th><th role={'columnheader'} scope="col">{t('Ready nodes')}</th><th role={'columnheader'} scope="col">{t('Running pods')}</th><th role={'columnheader'} scope="col">{t('Last successful observation')}</th></tr></thead>
             <tbody role={'rowgroup'}>
               {#each listing.rows as row (row.id)}
                 <tr role={'row'}>
                   <th role={'rowheader'} scope="row"><button type="button" class="text-button" data-fleet-focus={JSON.stringify(['cluster', row.id])} onclick={() => showClusterNodes(row.id)}>{row.id}</button></th>
                   <td role={'cell'} data-label={t('Status')}>{t(observationLabels[row.cluster_state])}</td>
-                  <td role={'cell'} data-label={t('Ready nodes')}>{row.counts ? number(row.counts.ready_nodes) + ' / ' + number(row.counts.nodes) : '—'}</td>
-                  <td role={'cell'} data-label={t('Control plane')}>{number(row.counts?.control_plane_nodes)}</td>
-                  <td role={'cell'} data-label={t('Kubernetes workers')}>{number(row.counts?.worker_nodes)}</td>
+                  <td role={'cell'} data-label={t('Ready nodes')}>{row.counts ? number(row.counts.ready_nodes) + ' / ' + number(row.counts.nodes) : '—'}
+                    {#if row.counts}<small>{t('Control plane')} {number(row.counts.control_plane_nodes)} · {t('Kubernetes workers')} {number(row.counts.worker_nodes)}</small>{/if}
+                  </td>
                   <td role={'cell'} data-label={t('Running pods')}>{number(row.counts?.running_pods)}</td>
                   <td role={'cell'} data-label={t('Last successful observation')}>
                     {row.observed_at ? new Date(row.observed_at * 1000).toLocaleString() : '—'}

@@ -16,8 +16,10 @@
   let placement = $state('');
   let selected = $state('');
   let history = $state(false);
+  let showCreate = $state(false);
   let creating = $state(false);
   let previousCreate;
+  let canCreate = $derived(!readOnly && options.length > 0);
   let active = $derived(clusters?.find(cluster => cluster.id === selected));
   let listedClusters = $derived(clusters?.filter(cluster => (cluster.observed_state === 'absent') === history));
   let visibleClusters = $derived(listedClusters?.filter(cluster =>
@@ -88,6 +90,7 @@
         body,
       });
       previousCreate = undefined;
+      showCreate = false;
       name = '';
       placement = '';
       history = false;
@@ -159,7 +162,13 @@
       <button type="button" class="secondary" onclick={() => openCluster('')}>{t('Back to clusters')}</button>
     {:else}
       <div class="filter-row">
-        <button type="button" class="secondary" aria-pressed={history} onclick={() => { history = !history; search = ''; }}>{t('Deletion history')}</button>
+        {#if !history}
+          <button type="button" class="primary" aria-expanded={showCreate && canCreate}
+            disabled={busy || creating || !canCreate}
+            onclick={() => { showCreate = !showCreate; }}>{t(showCreate && canCreate ? 'Cancel' : 'Create cluster')}</button>
+        {/if}
+        <button type="button" class="secondary" disabled={creating}
+          onclick={() => { history = !history; showCreate = false; search = ''; }}>{t(history ? 'Back to clusters' : 'Deletion history')}</button>
         <button type="button" class="secondary" disabled={busy || creating} onclick={() => load()}>{t('Refresh')}</button>
       </div>
     {/if}
@@ -173,9 +182,10 @@
     {/key}
   {:else if selected}
     {#if clusters && !busy && !listError}<p class="empty">{t('Cluster unavailable in this project.')}</p>{/if}
-  {:else if !readOnly && options.length && !history}
+  {:else if readOnly && !history}
+    <p class="panel-text muted">{t('Read only')}</p>
+  {:else if showCreate && canCreate && !history}
     <form class="panel-text" onsubmit={create}>
-      <h3>{t('Create managed cluster')}</h3>
       <div class="form-grid">
         <label>{t('Cluster name')} <input required maxlength="63" bind:value={name} disabled={creating} /></label>
         <label>{t('Placement and Kubernetes version')}
@@ -197,7 +207,7 @@
       <p class="panel-text muted">{t('No eligible cluster placements are available.')}</p>
     {/if}
   {/if}
-  {#if !selected && listedClusters?.length}
+  {#if !selected && (listedClusters?.length > 1 || search)}
     <div class="list-toolbar">
       <label>{t('Search clusters')} <input type="search" bind:value={search} /></label>
     </div>
@@ -205,16 +215,20 @@
   {#if !selected && visibleClusters?.length}
     <div class="table-scroll">
       <table>
-        <thead><tr><th scope="col">{t('Cluster')}</th><th scope="col">{t('Kubernetes version')}</th>
-          <th scope="col">{t('Status')}</th><th scope="col">{t('API endpoint')}</th><th scope="col">{t('Current operation')}</th></tr></thead>
+        <thead><tr><th scope="col">{t('Cluster')}</th>
+          <th scope="col">{t('Status')}</th><th scope="col">{t('API endpoint')}</th></tr></thead>
         <tbody>
           {#each visibleClusters as cluster (cluster.id)}
             <tr>
-              <td><button type="button" class="secondary" onclick={() => openCluster(cluster.id)}>{cluster.name}</button></td><td>{cluster.version}</td><td>{t(states[cluster.observed_state] ?? 'Unknown')}</td>
+              <td><button type="button" class="text-button" onclick={() => openCluster(cluster.id)}>{cluster.name}</button>
+                <div class="muted">Kubernetes {cluster.version}</div>
+              </td>
+              <td>{t(states[cluster.observed_state] ?? 'Unknown')}
+                {#if cluster.operation_phase}<div class="muted">{t('vks_phase_' + cluster.operation_phase)}</div>{/if}
+              </td>
               <td class="endpoint">{cluster.api_endpoint ?? '—'}
                 {#if cluster.web_hostname}<div class="muted">{t('Reserved web hostname')} · {cluster.web_hostname}</div>{/if}
               </td>
-              <td>{cluster.operation_phase ? t('vks_phase_' + cluster.operation_phase) : '—'}</td>
             </tr>
           {/each}
         </tbody>

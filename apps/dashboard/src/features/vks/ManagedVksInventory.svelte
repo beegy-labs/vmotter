@@ -61,9 +61,7 @@
     <div class="table-scroll">
       <table>
         <thead><tr>
-          {#each ['Cluster', 'Project', 'Placement', 'Control plane', 'Status',
-            'Active groups', 'Desired workers', 'Reserved workers', 'Provisioned workers', 'Recorded ready',
-            'Confirmed ready', 'Last node observation', 'Reclaiming', 'Failed', 'Updated at'] as label}
+          {#each ['Cluster', 'Location', 'Status', 'Ready managed workers / target'] as label}
             <th scope="col">{t(label)}</th>
           {/each}
         </tr></thead>
@@ -73,22 +71,32 @@
               <th scope="row">
                 <button type="button" class="secondary" aria-pressed={observed?.id === item.id}
                   onclick={() => { observed = observed?.id === item.id ? null : item; }}>{item.name}</button>
-                <div class="muted">{item.version}</div>
+                <div class="muted">{item.project} · Kubernetes {item.version}</div>
               </th>
-              <td>{item.project}</td>
-              <td>{[item.region, ...item.zones, item.vpc].filter(Boolean).join(' / ') || '—'}</td>
-              <td>{item.master_type ? t(item.master_type === 'internal' ? 'Internal VM' : 'Registered machine') : '—'}
-                {#if item.master_state}<div class="muted">{t('vks_host_' + item.master_state)}</div>{/if}
+              <td>
+                {[item.region, ...item.zones, item.vpc].filter(Boolean).join(' / ') || '—'}
+                <div class="muted">{item.master_type ? t(item.master_type === 'internal' ? 'Internal VM' : 'Registered machine') : '—'}
+                  {#if item.master_state} · {t('vks_host_' + item.master_state)}{/if}
+                </div>
               </td>
               <td>{t(stateLabels[item.state] ?? 'Unknown')}
                 {#if item.phase}<div class="muted">{t('vks_phase_' + item.phase)}</div>{/if}
-                {#if item.failure}<div class="muted">{t(item.failure)}</div>{/if}
+                {#if item.failure}<div class="error">{t(item.failure)}</div>{/if}
+                {#if item.failed_workers}<div class="error">{t('Failed')} · {item.failed_workers}</div>{/if}
+                {#if item.reclaiming}<div>{t('Reclaiming')} · {item.reclaiming}</div>{/if}
+                {#if item.operation_at}<small>{t('Updated')} · {new Date(item.operation_at).toLocaleString()}</small>{/if}
               </td>
-              <td>{item.active_groups}</td><td>{item.desired_workers}</td><td>{item.reserved_workers}</td>
-              <td>{item.provisioned_workers}</td><td>{item.recorded_ready}</td>
-              <td>{item.confirmed_ready ?? '—'}</td>
-              <td>{item.nodes_observed_at ? new Date(item.nodes_observed_at).toLocaleString() : '—'}</td><td>{item.reclaiming}</td><td>{item.failed_workers}</td>
-              <td>{item.operation_at ? new Date(item.operation_at).toLocaleString() : '—'}</td>
+              <td>
+                <strong>{item.confirmed_ready ?? '—'} / {item.desired_workers}</strong>
+                <details>
+                  <summary>{t('Details')}</summary>
+                  <div>{t('Active groups')} · {item.active_groups}</div>
+                  <div>{t('Reserved workers')} · {item.reserved_workers}</div>
+                  <div>{t('Provisioned workers')} · {item.provisioned_workers}</div>
+                  <div>{t('Recorded ready')} · {item.recorded_ready}</div>
+                  <div>{t('Last node observation')} · {item.nodes_observed_at ? new Date(item.nodes_observed_at).toLocaleString() : '—'}</div>
+                </details>
+              </td>
             </tr>
           {/each}
         </tbody>

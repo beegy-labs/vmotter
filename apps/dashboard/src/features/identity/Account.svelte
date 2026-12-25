@@ -50,8 +50,8 @@
   </section>
 {/if}
 {#if managed || !projectUser}
-<section class="panel account-panel">
-  <div class="panel-heading"><h2>{t("Change password")}</h2></div>
+<details class="panel account-panel setting">
+  <summary>{t("Change password")}{#if account?.username} · {account.username}{/if}</summary>
   <form class="create-form account-form" onsubmit={changePassword}>
     <label>{t("Username")}<input name="username" value={account?.username ?? (managed ? "" : "admin")} autocomplete="username" readonly /></label>
     <label>{t("Current password")}<input type="password" bind:value={currentPassword} autocomplete="current-password" maxlength={passwordMax} required /></label>
@@ -60,5 +60,5 @@
     <small>{t("Use at least {min} characters. Saving signs you out of all browser sessions.", { min: passwordMin })}</small>
     <button class="primary" type="submit" disabled={busy}>{t("Change password")}</button>
   </form>
-</section>
+</details>
 {/if}

@@ -244,3 +244,10 @@ tbody tr:hover { background: #f8fbf9; }
 }
 .workspace .launch-form { grid-template-columns: minmax(0, 1fr); }
 .dialog-actions { flex-wrap: wrap; }
+
+.setting > summary { padding: .95rem 1.2rem; cursor: pointer; font-weight: 650; }
+.setting[open] > summary { border-bottom: 1px solid var(--line); }
+.setting:not(.panel) > summary { padding-inline: 0; }
+.setting[open]:not(.panel) > summary { margin-bottom: .8rem; }
+.panel > .setting > summary { padding-inline: 1.2rem; }
+.workspace .setting :is(form, .form-grid) { min-width: 0; }

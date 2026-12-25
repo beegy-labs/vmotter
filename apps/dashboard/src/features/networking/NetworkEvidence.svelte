@@ -277,7 +277,7 @@
         <table class="admin-table" role={'table'}>
           <thead role={'rowgroup'}>
             <tr role={'row'}>
-              {#each [level === 'vpcs' ? 'VPC' : 'Subnet', 'Location', 'Verified NICs / ports', 'Reserved', 'Unverified, stale or mismatched', 'Running Pods on confirmed nodes', 'Last NIC verification'] as column (column)}
+              {#each [level === 'vpcs' ? 'VPC' : 'Subnet', 'Verified NICs / ports', 'Unverified, stale or mismatched', 'Running Pods on confirmed nodes'] as column (column)}
                 <th role={'columnheader'} scope="col">{t(column)}</th>
               {/each}
             </tr>
@@ -291,13 +291,15 @@
                     {row.subnet ?? row.vpc}
                   </button>
                   {#if row.prefix}<small class="muted">{row.prefix}{#if row.external_dhcp} · {t('External DHCP')}{/if}</small>{/if}
+                  <small class="muted">{[row.region, row.zone].filter(Boolean).join(' / ')}</small>
                 </td>
-                <td role={'cell'} data-label={t('Location')}>{[row.region, row.zone].filter(Boolean).join(' / ')}</td>
-                <td role={'cell'} data-label={t('Verified NICs / ports')}>{row.connected_ports} / {row.port_count}</td>
-                <td role={'cell'} data-label={t('Reserved')}>{row.reserved_ports}</td>
+                <td role={'cell'} data-label={t('Verified NICs / ports')}>
+                  {row.connected_ports} / {row.port_count}
+                  {#if row.reserved_ports}<small>{t('Reserved')} · {row.reserved_ports}</small>{/if}
+                  <small class="muted">{t('Last NIC verification')} · {when(row.last_confirmed_at)}</small>
+                </td>
                 <td role={'cell'} data-label={t('Unverified, stale or mismatched')}>{row.unverified_ports}</td>
                 <td role={'cell'} data-label={t('Running Pods on confirmed nodes')}>{row.running_pods ?? '—'}</td>
-                <td role={'cell'} data-label={t('Last NIC verification')}>{when(row.last_confirmed_at)}</td>
               </tr>
             {/each}
           </tbody>

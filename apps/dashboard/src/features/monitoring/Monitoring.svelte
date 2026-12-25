@@ -94,12 +94,15 @@
           <span class="pill" role="status">{t(overview.deployment_error ? 'Deployment failed' : 'Pending deployment')}</span>
         {/if}
       </div>
-      <form class="log-controls" onsubmit={saveLogs}>
-        <label>{t('Store incoming logs')} <input type="checkbox" role="switch" bind:checked={enabled} disabled={saving || loading} /> {t(enabled ? 'On' : 'Off')}</label>
-        <label>{t('Retention in days')} <input type="number" min="1" max="30" step="1" required bind:value={days} disabled={saving || loading} /></label>
-        <button class="primary" disabled={saving || loading || (overview.log_policy_requested && enabled === overview.logs.enabled && days === overview.logs.days)}>{t('Save')}</button>
-      </form>
-      <p class="muted">{t('After deployment, active gateways discard new logs when off. Existing logs expire in the background. Traces are unchanged.')}</p>
+      <details class="setting">
+        <summary>{t('Edit')}</summary>
+        <form class="log-controls" onsubmit={saveLogs}>
+          <label>{t('Store incoming logs')} <input type="checkbox" role="switch" bind:checked={enabled} disabled={saving || loading} /> {t(enabled ? 'On' : 'Off')}</label>
+          <label>{t('Retention in days')} <input type="number" min="1" max="30" step="1" required bind:value={days} disabled={saving || loading} /></label>
+          <button class="primary" disabled={saving || loading || (overview.log_policy_requested && enabled === overview.logs.enabled && days === overview.logs.days)}>{t('Save')}</button>
+        </form>
+        <p class="muted">{t('After deployment, active gateways discard new logs when off. Existing logs expire in the background. Traces are unchanged.')}</p>
+      </details>
     {:else}
       <p class="muted">{t('Log controls require active managed gateways and a deployment runner with manage_logs enabled.')}</p>
     {/if}
@@ -108,16 +111,19 @@
     {#if overview.deployment_configured}
       <p>{t('Applied monitoring VMs')} <strong>{overview.applied_vm_count ?? '—'}</strong></p>
     {/if}
-    <form onsubmit={save}>
-      <label>
-        {t('Managed monitoring VMs')}
-        <input type="number" min="0" max={overview.max_vms} step="1" required
-          bind:value={count} disabled={saving || loading || !overview.region || !overview.max_vms} />
-      </label>
-      <p class="muted">{t('Set the count to zero to use the existing configuration. Previously provisioned VMs are retained.')}</p>
-      <button type="submit" class="primary"
-        disabled={saving || loading || !overview.region || !overview.max_vms || count === overview.vm_count}>{t('Save')}</button>
-    </form>
+    <details class="setting" open={!overview.deployment_configured}>
+      <summary>{t('Managed monitoring VMs')} · {overview.vm_count}</summary>
+      <form onsubmit={save}>
+        <label>
+          {t('Managed monitoring VMs')}
+          <input type="number" min="0" max={overview.max_vms} step="1" required
+            bind:value={count} disabled={saving || loading || !overview.region || !overview.max_vms} />
+        </label>
+        <p class="muted">{t('Set the count to zero to use the existing configuration. Previously provisioned VMs are retained.')}</p>
+        <button type="submit" class="primary"
+          disabled={saving || loading || !overview.region || !overview.max_vms || count === overview.vm_count}>{t('Save')}</button>
+      </form>
+    </details>
   </section>
   {#if overview.machines.length}
     <section class="panel adaptive-table-panel">

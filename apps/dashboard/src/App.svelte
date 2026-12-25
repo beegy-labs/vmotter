@@ -933,8 +933,8 @@
             {/if}
           </form>
         </section>
-        <section class="panel">
-          <div class="panel-heading"><h2>{t('DNS region')}</h2></div>
+        <details class="panel setting">
+          <summary>{t('DNS region')} · {domainSettings?.default_dns_region || t('Unconfigured')}</summary>
           <form class="create-form domain-form" onsubmit={saveRegion}>
             <label>{t('Default region')}
               <input bind:value={region} placeholder="seoul" spellcheck="false" maxlength="32" required
@@ -943,7 +943,7 @@
             <p class="muted">{t('Applies to new VMs and VMs without a region.')}</p>
             <button class="primary" type="submit" disabled={busy || region === domainSettings?.default_dns_region}>{t('Save region')}</button>
           </form>
-        </section>
+        </details>
         <CloudflareDns {api} {t} defaultRegion={domainSettings?.default_dns_region} changed={async () => { domainSettings = await api('/api/settings/domains'); }} />
       {:else if page === 'network-settings' && management}
         <PageHeader><h1>{t('Network settings')}</h1></PageHeader>
@@ -966,8 +966,8 @@
         </PageHeader>
         {#if edge}
           {#if edge.ssh_ingress && edge.ssh_ports?.length}
-            <section class="panel">
-              <div class="panel-heading"><h2>SSH · {edge.ssh_ingress}</h2></div>
+            <details class="panel setting">
+              <summary>{t('Add route')} · SSH · {edge.ssh_ingress}</summary>
               <form class="create-form launch-form" onsubmit={(event) => { event.preventDefault(); addSshRoute(); }}>
                 <div class="form-grid">
                   <label>{t('Target VM')}<select required bind:value={sshVm}>
@@ -981,7 +981,7 @@
                 {/if}
                 <div><button class="primary" disabled={busy || !sshVm || edge.policy.tcp.some(rule => rule.public === edge.ssh_ingress + ':' + sshPort)}>{t('Add route')}</button></div>
               </form>
-            </section>
+            </details>
           {/if}
           {#if edge.kubernetes_edge}<p class="notice">Kubernetes API · {edge.kubernetes_edge}</p>{/if}
           <section class="panel">
