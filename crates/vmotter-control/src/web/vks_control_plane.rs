@@ -276,23 +276,53 @@ const CLUSTER_OPTIONS_SQL: &str = "SELECT DISTINCT v.id,v.name,r.id,r.name,z.id,
                AND NOT EXISTS (SELECT 1 FROM vmotter.vks_control_plane_reservations x WHERE x.host_id=h.id)
              ORDER BY r.name,z.name,v.name,h.kubernetes_version";
 
+const CLUSTER_UNAVAILABLE_REASON_SQL: &str = "SELECT CASE
+                    WHEN NOT EXISTS (
+                        SELECT 1 FROM vmotter.project_members m
+                        JOIN vmotter.users u ON u.id=m.user_id AND u.enabled
+                        WHERE m.project_id=$1 AND m.user_id=$2 AND m.role='operator'
+                    ) THEN 'operator_required'
+                    WHEN NOT EXISTS (
+                        SELECT 1 FROM vmotter.vpcs v JOIN vmotter.subnets s ON s.vpc_id=v.id
+                        WHERE v.project_id=$1 AND v.id=ANY($3)
+                    ) THEN 'no_approved_network'
+                    ELSE 'no_available_control_plane'
+                END";
+
+#[derive(Deserialize)]
+pub(super) struct ClusterOptionsQuery {
+    #[serde(default)]
+    status: bool,
+}
+
 pub(super) async fn cluster_options(
     State(app): State<App>,
     Extension(auth::ProjectScope(project)): Extension<auth::ProjectScope>,
     principal: Option<Extension<auth::Principal>>,
-) -> Result<Json<Vec<Value>>, ApiError> {
-    let Some((Extension(auth::Principal(actor)), settings)) = principal.zip(
-        app.config.managed_vks_executor.as_ref().filter(|s| s.accept_requests),
-    ) else {
-        return Ok(Json(Vec::new()));
+    Query(query): Query<ClusterOptionsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let include_status = query.status;
+    let reply = move |reason: Option<&str>, options: Vec<Value>| {
+        Json(if include_status { json!({ "reason": reason, "options": options }) } else { json!(options) })
+    };
+    let Some(Extension(auth::Principal(actor))) = principal else {
+        return Ok(reply(Some("operator_required"), Vec::new()));
+    };
+    let Some(settings) = app.config.managed_vks_executor.as_ref().filter(|s| s.accept_requests) else {
+        return Ok(reply(Some("admission_disabled"), Vec::new()));
     };
     let vpcs: Vec<_> = settings.approved_vpcs.iter().copied().collect();
     task::spawn_blocking(move || -> anyhow::Result<_> {
-        let rows = crate::storage::connect()?.query(
-            CLUSTER_OPTIONS_SQL,
-            &[&project,&actor,&vpcs],
-        )?;
-        Ok(Json(rows.into_iter().map(|r| json!({
+        let mut db = crate::storage::connect()?;
+        let rows = db.query(CLUSTER_OPTIONS_SQL, &[&project, &actor, &vpcs])?;
+        if rows.is_empty() && include_status {
+            let status = db.query_one(
+                CLUSTER_UNAVAILABLE_REASON_SQL,
+                &[&project, &actor, &vpcs],
+            )?;
+            return Ok(reply(Some(status.get::<_, &str>(0)), Vec::new()));
+        }
+        Ok(reply(None, rows.into_iter().map(|r| json!({
             "vpc_id":r.get::<_,Uuid>(0),"vpc":r.get::<_,String>(1),
             "region_id":r.get::<_,Uuid>(2),"region":r.get::<_,String>(3),
             "zone_id":r.get::<_,Uuid>(4),"zone":r.get::<_,String>(5),"version":r.get::<_,String>(6),
@@ -623,6 +653,19 @@ mod tests {
         assert!(db.query(CLUSTER_OPTIONS_SQL, &[&"alice", &other, &vec![vpc]])?.is_empty());
         assert!(db.query(CLUSTER_OPTIONS_SQL, &[&"other", &alice, &vec![vpc]])?.is_empty());
         assert!(db.query(CLUSTER_OPTIONS_SQL, &[&"alice", &alice, &Vec::<Uuid>::new()])?.is_empty());
+        let reason = |db: &mut postgres::Client, actor: Uuid, approved: Vec<Uuid>| -> anyhow::Result<String> {
+            Ok(db.query_one(CLUSTER_UNAVAILABLE_REASON_SQL, &[&"alice", &actor, &approved])?.get(0))
+        };
+        assert_eq!(reason(&mut db, other, vec![vpc])?, "operator_required");
+        assert_eq!(reason(&mut db, alice, vec![])?, "no_approved_network");
+        let mut unavailable = db.transaction()?;
+        unavailable.execute("UPDATE vmotter.vks_control_plane_hosts SET verified_at=now()-interval '25 hours'", &[])?;
+        assert!(unavailable.query(CLUSTER_OPTIONS_SQL, &[&"alice", &alice, &vec![vpc]])?.is_empty());
+        assert_eq!(
+            unavailable.query_one(CLUSTER_UNAVAILABLE_REASON_SQL, &[&"alice", &alice, &vec![vpc]])?.get::<_,String>(0),
+            "no_available_control_plane"
+        );
+        unavailable.rollback()?;
         db.execute(
             "INSERT INTO vmotter.vks_quota_policies(scope,target,maximum) VALUES ('zone',$1,0)",
             &[&a.to_string()],

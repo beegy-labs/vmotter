@@ -1,4 +1,8 @@
 {
+  "Managed VKS creation has not been enabled.": "管理员尚未启用托管 VKS 集群创建。",
+  "Creating clusters requires the project operator role.": "创建集群需要项目操作员权限。",
+  "No network has been approved for managed VKS in this project.": "该项目没有获准用于托管 VKS 的网络。",
+  "No verified control plane host is available for this network.": "此网络没有可用的已验证控制平面主机。",
   "Control plane limits per zone": "各可用区的控制平面上限",
   "Each cluster counts in its control plane zone, including during reservation and reclamation.": "只在控制平面所在可用区计数，包括预留和回收中的集群。",
   "Quota remaining": "剩余配额",

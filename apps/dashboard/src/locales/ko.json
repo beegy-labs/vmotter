@@ -1,4 +1,8 @@
 {
+  "Managed VKS creation has not been enabled.": "운영자가 관리형 VKS 생성을 아직 활성화하지 않았습니다.",
+  "Creating clusters requires the project operator role.": "클러스터를 만들려면 운영자 권한이 필요합니다.",
+  "No network has been approved for managed VKS in this project.": "관리형 VKS에 사용할 수 있도록 승인된 네트워크가 없습니다.",
+  "No verified control plane host is available for this network.": "이 네트워크에 배치할 수 있는 검증된 컨트롤 플레인 호스트가 없습니다.",
   "Control plane limits per zone": "존별 컨트롤 플레인 한도",
   "Each cluster counts in its control plane zone, including during reservation and reclamation.": "컨트롤 플레인이 있는 존에서만 차감합니다. 예약·회수 중인 클러스터도 포함합니다.",
   "Quota remaining": "한도 잔여",

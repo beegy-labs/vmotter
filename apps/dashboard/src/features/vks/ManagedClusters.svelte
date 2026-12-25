@@ -9,6 +9,13 @@
   let error = $state('');
   let listError = $state('');
   let placementError = $state('');
+  let placementReason = $state(null);
+  const placementMessages = {
+    admission_disabled: 'Managed VKS creation has not been enabled.',
+    operator_required: 'Creating clusters requires the project operator role.',
+    no_approved_network: 'No network has been approved for managed VKS in this project.',
+    no_available_control_plane: 'No verified control plane host is available for this network.',
+  };
   let search = $state('');
   let notice = $state('');
   let options = $state([]);
@@ -61,12 +68,17 @@
     try {
       const [list, placements] = await Promise.allSettled([
         api('/api/vks/clusters'),
-        !readOnly && includeOptions ? api('/api/vks/options') : Promise.resolve(options),
+        !readOnly && includeOptions ? api('/api/vks/options?status=true') : Promise.resolve(null),
       ]);
       if (list.status === 'fulfilled') clusters = list.value;
       else listError = t(list.reason.message);
-      if (placements.status === 'fulfilled') options = placements.value;
-      else {
+      if (placements.status === 'fulfilled') {
+        const result = placements.value;
+        if (result) {
+          options = Array.isArray(result) ? result : result.options;
+          placementReason = result.reason ?? null;
+        }
+      } else {
         options = [];
         placementError = t(placements.reason.message);
       }
@@ -204,7 +216,7 @@
     {#if placementError}
       <p class="panel-text error" role="alert">{placementError}</p>
     {:else if clusters}
-      <p class="panel-text muted">{t('No eligible cluster placements are available.')}</p>
+      <p class="panel-text muted" role="status">{t(placementMessages[placementReason] ?? 'No eligible cluster placements are available.')}</p>
     {/if}
   {/if}
   {#if !selected && (listedClusters?.length > 1 || search)}

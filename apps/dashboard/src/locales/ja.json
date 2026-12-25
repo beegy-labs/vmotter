@@ -1,4 +1,8 @@
 {
+  "Managed VKS creation has not been enabled.": "管理対象 VKS の作成はまだ有効化されていません。",
+  "Creating clusters requires the project operator role.": "クラスターの作成にはプロジェクト運用者の権限が必要です。",
+  "No network has been approved for managed VKS in this project.": "管理対象 VKS 用に承認されたネットワークがありません。",
+  "No verified control plane host is available for this network.": "このネットワークで利用できる検証済みコントロールプレーンホストがありません。",
   "Control plane limits per zone": "ゾーン別コントロールプレーン上限",
   "Each cluster counts in its control plane zone, including during reservation and reclamation.": "コントロールプレーンのゾーンで計上します。予約中・回収中も含みます。",
   "Quota remaining": "残りの割り当て",
