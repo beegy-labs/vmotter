@@ -344,17 +344,17 @@ fn publish(request: Request, ttl: u32) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn observe_gateways(settings: crate::vks::managed_execution::Settings) {
+pub(super) async fn observe_gateways(settings: crate::vks::managed_execution::Settings, leases: PathBuf) {
     let mut interval = crate::clock::delayed_interval(Duration::from_secs(4));
     loop {
         interval.tick().await;
-        if let Err(error) = refresh_gateway(&settings).await {
+        if let Err(error) = refresh_gateway(&settings, leases.clone()).await {
             eprintln!("VMOtter VKS alias Gateway observation: {error:#}");
         }
     }
 }
 
-async fn refresh_gateway(settings: &crate::vks::managed_execution::Settings) -> Result<()> {
+async fn refresh_gateway(settings: &crate::vks::managed_execution::Settings, leases: PathBuf) -> Result<()> {
     let item = task::spawn_blocking(|| -> Result<Option<(Value, String, String)>> {
         Ok(crate::storage::connect()?.query_opt(
             "WITH candidates AS (
@@ -457,6 +457,31 @@ async fn refresh_gateway(settings: &crate::vks::managed_execution::Settings) -> 
             &[&hostname,&cluster,&generation,&route_uid,&route_generation,&machine,&work["host_revision"].as_i64(),&ca,&checked_at],
         )?;
         if matches.is_none() { return Ok(()) }
+        // The control plane probes the kubelet's management address. Edge must
+        // forward only to the separately reserved and observed workload address.
+        let mut verified_workers = Vec::new();
+        for row in tx.query(
+            "SELECT i.node_uid,i.vm_id,i.subnet_id,host(i.address),
+                    host(n.address),j.result->>'management_mac'
+             FROM vmotter.vks_web_inventory i
+             JOIN vmotter.jobs j ON j.network_port_id=i.port_id
+                 AND j.result->>'id'=i.vm_id::text AND j.worker_node_uid=i.node_uid::text
+                 AND j.status='succeeded' AND j.deletion_state IS NULL
+             JOIN jsonb_to_recordset($3::jsonb) AS n(uid uuid,vm_id uuid,subnet_id uuid,address inet)
+                ON (n.uid,n.vm_id,n.subnet_id)=(i.node_uid,i.vm_id,i.subnet_id)
+             WHERE i.cluster_id=$1 AND i.generation=$2 AND n.address IS NOT NULL",
+            &[&cluster,&generation,&proof["workers"]],
+        )? {
+            let vm_id: Uuid = row.get(1);
+            let management_address: Ipv4Addr = row.get::<_, String>(4).parse()?;
+            let Some(mac) = row.get::<_, Option<String>>(5) else { continue };
+            if crate::dns::reserved_address(&leases, vm_id, &mac)? == Some(management_address) {
+                verified_workers.push(serde_json::json!({
+                    "uid": row.get::<_, Uuid>(0), "vm_id": vm_id,
+                    "subnet_id": row.get::<_, Uuid>(2), "address": row.get::<_, String>(3),
+                }));
+            }
+        }
         tx.execute("UPDATE vmotter.vks_web_alias_targets SET observed_until=0 WHERE hostname=$1", &[&hostname])?;
         tx.execute(
             "INSERT INTO vmotter.vks_web_alias_targets
@@ -477,7 +502,7 @@ async fn refresh_gateway(settings: &crate::vks::managed_execution::Settings) -> 
                    =(excluded.cluster_id,excluded.cluster_generation,excluded.route_uid,excluded.route_generation,
                      excluded.vm_id,excluded.node_uid,excluded.address,excluded.node_port)
                    THEN vks_web_alias_targets.bridge_until ELSE 0 END",
-            &[&hostname,&cluster,&generation,&route_uid,&route_generation,&node_port,&proof["workers"],&subnets,&certificate_until],
+            &[&hostname,&cluster,&generation,&route_uid,&route_generation,&node_port,&Value::Array(verified_workers),&subnets,&certificate_until],
         )?;
         tx.commit()?;
         Ok(())
@@ -584,7 +609,7 @@ mod tests {
             .enable_all()
             .build()?;
         let settings = serde_json::from_value(serde_json::json!({"helper":"/unused"}))?;
-        runtime.block_on(refresh_gateway(&settings))?;
+        runtime.block_on(refresh_gateway(&settings, PathBuf::from("/unused")))?;
         runtime.block_on(refresh(&BTreeSet::new()))?;
         let mut db = crate::storage::connect()?;
         db.batch_execute(

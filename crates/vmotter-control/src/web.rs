@@ -452,7 +452,9 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                         let addresses = settings.web_alias_edge_addresses.clone();
                         task::spawn(async move { vks_web_dns::observe(addresses).await });
                         let alias_settings = settings.clone();
-                        task::spawn(async move { vks_web_dns::observe_gateways(alias_settings).await });
+                        if let Some(leases) = app.config.vks_management_leases.clone() {
+                            task::spawn(async move { vks_web_dns::observe_gateways(alias_settings, leases).await });
+                        }
                     }
                 }
                 let patch_settings = settings.clone();
