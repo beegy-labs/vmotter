@@ -35,6 +35,14 @@ struct Dhcp {
     gateway: Ipv4Addr,
     prefix: u8,
     mac: String,
+    server: Option<DhcpServer>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct DhcpServer {
+    address: Ipv4Addr,
+    mac: String,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +170,13 @@ impl BridgePolicy {
                 gateway == network + 1,
                 "DHCP gateway must be the first usable address"
             );
+            if let Some(server) = &dhcp.server {
+                let address = u32::from(server.address);
+                ensure!(self.gateway_via_overlay && address > gateway && address < broadcast
+                    && !addresses.contains(&server.address) && safe_mac(&server.mac)
+                    && macs.insert(server.mac.to_ascii_lowercase()),
+                    "invalid or duplicate dedicated DHCP server");
+            }
             for port in &self.ports {
                 let address = u32::from(port.address);
                 ensure!(
@@ -408,14 +423,23 @@ impl BridgePolicy {
             );
             let gateway = dhcp.gateway;
             let gateway_mac = &dhcp.mac;
+            let (server_ip, server_mac) = dhcp.server.as_ref()
+                .map_or((gateway, gateway_mac), |server| (server.address, &server.mac));
+            let server_response = format!(
+                "meta ibrname \"{bridge}\" meta obrname \"{bridge}\" iifname \"{service}\" oifname \"{interface}\" ether saddr {server_mac}"
+            );
             writeln!(
                 rules,
-                "{request} ether daddr {{ {gateway_mac}, ff:ff:ff:ff:ff:ff }} ip saddr {{ 0.0.0.0, {address} }} ip daddr {{ {gateway}, 255.255.255.255 }} udp sport 68 udp dport 67 accept"
+                "{request} ether daddr {{ {server_mac}, ff:ff:ff:ff:ff:ff }} ip saddr {{ 0.0.0.0, {address} }} ip daddr {{ {server_ip}, 255.255.255.255 }} udp sport 68 udp dport 67 accept"
             )?;
             writeln!(
                 rules,
-                "{response} ether daddr {{ {mac}, ff:ff:ff:ff:ff:ff }} ip saddr {gateway} ip daddr {{ {address}, 255.255.255.255 }} udp sport 67 udp dport 68 accept"
+                "{server_response} ether daddr {{ {mac}, ff:ff:ff:ff:ff:ff }} ip saddr {server_ip} ip daddr {{ {address}, 255.255.255.255 }} udp sport 67 udp dport 68 accept"
             )?;
+            if dhcp.server.is_some() {
+                writeln!(rules, "{request} ether daddr {{ {server_mac}, ff:ff:ff:ff:ff:ff }} arp saddr ether {mac} arp saddr ip {address} arp daddr ip {server_ip} accept")?;
+                writeln!(rules, "{server_response} ether daddr {{ {mac}, ff:ff:ff:ff:ff:ff }} arp saddr ether {server_mac} arp saddr ip {server_ip} arp daddr ip {address} accept")?;
+            }
             writeln!(
                 rules,
                 "{request} ether daddr {{ {gateway_mac}, ff:ff:ff:ff:ff:ff }} arp saddr ether {mac} arp saddr ip {address} arp daddr ip {gateway} accept"
@@ -827,7 +851,7 @@ mod tests {
 
     #[test]
     fn overlay_flows_pin_endpoint_identities_and_nodeport_is_reachable_only_from_edge() {
-        let policy: BridgePolicy = serde_json::from_value(serde_json::json!({
+        let mut policy: BridgePolicy = serde_json::from_value(serde_json::json!({
             "bridge":"vmo_demo", "overlay":"vmx_demo", "overlay_vni":4096, "gateway_via_overlay":true,
             "dhcp":{"gateway":"172.30.1.1","prefix":24,"mac":"02:00:00:00:00:01"},
             "ports":[
@@ -869,6 +893,17 @@ mod tests {
         link["linkinfo"]["info_data"]["id"] = 4097.into();
         assert!(policy.verify_overlay_link(&link).is_err());
         assert!(policy.dnsmasq().is_err());
+        policy.dhcp.as_mut().unwrap().server = Some(DhcpServer {
+            address: "172.30.1.4".parse().unwrap(),
+            mac: "02:00:00:00:00:04".into(),
+        });
+        let isolated = policy.render().unwrap();
+        assert!(isolated.lines().any(|line| line.contains("ether saddr 02:00:00:00:00:04")
+            && line.contains("ip saddr 172.30.1.4") && line.contains("udp sport 67 udp dport 68")));
+        assert!(isolated.contains("arp saddr ip 172.30.1.4 arp daddr ip 172.30.1.2 accept"));
+        assert!(isolated.contains("ip daddr 172.30.1.1 udp dport 53"));
+        policy.dhcp.as_mut().unwrap().server.as_mut().unwrap().address = "172.30.1.2".parse().unwrap();
+        assert!(policy.render().is_err());
     }
 
     #[test]

@@ -47,6 +47,14 @@ pub(super) struct Subnet {
     pub(super) bridge: String,
     gateway_mac: String,
     pub(super) overlay_interface: Option<String>,
+    dhcp_server: Option<DhcpServer>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct DhcpServer {
+    address: std::net::Ipv4Addr,
+    mac: String,
 }
 
 pub(super) fn validate(config: &Config) -> Result<()> {
@@ -75,6 +83,8 @@ pub(super) fn validate(config: &Config) -> Result<()> {
                 && (5..16).contains(&overlay.len()) && overlay.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
                 "VXLAN placement requires an approved Edge DHCP subnet and Worker interface");
         }
+        ensure!(subnet.dhcp_server.is_none() || subnet.overlay_interface.is_some(),
+            "a separate DHCP server requires an Edge-owned overlay");
         ensure!(
             config.workers.contains_key(&subnet.worker)
                 && subnet.bridge.starts_with("vmo_")
@@ -285,7 +295,7 @@ pub(super) fn policy(
             (id, name.unwrap_or_else(|| tap(id)))
         })
         .collect();
-    let value = internal_network::compile_bridge_policy(
+    let mut value = internal_network::compile_bridge_policy(
         db,
         internal_network::BridgePolicyRequest {
             overlay: attachment.config.overlay_interface.as_ref().map(|interface| internal_network::OverlayWorker {
@@ -299,6 +309,9 @@ pub(super) fn policy(
         },
     )
     .map_err(|(_, message)| anyhow::anyhow!(message))?;
+    if let Some(server) = &attachment.config.dhcp_server {
+        value["dhcp"]["server"] = serde_json::to_value(server)?;
+    }
     Ok(serde_json::to_vec(&value)?)
 }
 
