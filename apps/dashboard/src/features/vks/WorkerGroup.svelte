@@ -17,6 +17,10 @@
   let metricsTrigger;
   let workerPageSize = $state(10);
   let groups = $state([]);
+  const activeGroups = $derived(groups.filter(entry => !entry.retiring));
+  const retiringGroups = $derived(groups.length - activeGroups.length);
+  const cleanupLabels = { failed: 'Worker cleanup failed', running: 'Worker cleanup in progress', waiting: 'Waiting for retirement' };
+  const failedDeletion = $derived(state?.nodes.find(node => node.deletion_state === 'failed'));
   let groupName = $state('default');
   let newName = $state('');
   let selectedGroup = $derived(groups.find((entry) => entry.name === groupName));
@@ -76,6 +80,7 @@
     if (node.deletion_state === 'failed') return 'Deletion failed';
     if (node.deletion_state) return 'Deleting';
     if (node.status === 'succeeded') {
+      if (group?.retiring) return 'Waiting for retirement';
       if (cluster?.reachable === false) return 'Kubernetes API unavailable';
       if (node.worker_node_uid) return node.worker_node_ready ? 'Ready' : 'Not ready';
       if (node.worker_node_error) return 'Kubernetes join blocked';
@@ -317,8 +322,9 @@
       <div><dt>NodePool</dt><dd>{cluster?.node_pool ?? '—'}</dd></div>
       <div><dt>{t('Control plane version')}</dt><dd>{cluster?.reachable ? cluster.version : t('Kubernetes API unavailable')}</dd></div>
     {/if}
-    <div><dt>{t('Worker groups')}</dt><dd>{groups.length}</dd></div>
-    <div><dt>{t('Workers ready')}</dt><dd>{cluster?.reachable ? (groups.length ? sumMeasurements(groups, 'ready') ?? '—' : 0) : '—'} / {groups.length ? sumMeasurements(groups, 'desired') ?? '—' : 0}</dd></div>
+    <div><dt>{t('Active worker groups')}</dt><dd>{activeGroups.length}</dd></div>
+    <div><dt>{t('Worker groups being retired')}</dt><dd>{retiringGroups}</dd></div>
+    <div><dt>{t('Workers ready')}</dt><dd>{cluster?.reachable ? (activeGroups.length ? sumMeasurements(activeGroups, 'ready') ?? '—' : 0) : '—'} / {activeGroups.length ? sumMeasurements(activeGroups, 'desired') ?? '—' : 0}</dd></div>
   </MetricStrip>
   <section class="panel">
     <div class="panel-heading"><h2>{t('Worker groups')}</h2><button class="secondary" disabled={refreshing} onclick={refresh}>{t('Refresh')}</button></div>
@@ -330,9 +336,10 @@
         <span>Kubernetes {releases[entry.release_id]?.kubernetes ?? entry.release_id}</span>
         <span>{entry.vcpus ?? '—'} vCPU · {entry.memory_mib ? entry.memory_mib / 1024 : '—'} GiB</span>
         <span class="pill status-pill" class:green={complete && !entry.retiring}
+          class:failed={entry.cleanup_state === 'failed'}
           class:below={!entry.retiring && observed && entry.ready < entry.desired}>
           {#if entry.retiring}
-            {t('Worker cleanup in progress')}
+            {t(cleanupLabels[entry.cleanup_state] ?? 'Waiting for retirement')}
           {:else if !Number.isInteger(entry.desired)}
             {t('Unverified')} {observed ? entry.ready : '—'} / —
           {:else if entry.desired === 0}
@@ -464,7 +471,7 @@
     <h2>{groupLabel}</h2>
     {#if group}
       <button type="button" class="secondary" onclick={() => deleteWorkers()}
-        disabled={busy || refreshing || !!activeUpdate || (group.retiring && !group.retirement_error && !state.nodes.some(node => node.deletion_state === 'failed'))}>
+        disabled={busy || refreshing || !!activeUpdate || (group.retiring && !group.retirement_error && !failedDeletion)}>
         {t(group.retiring ? 'Retry worker cleanup' : 'Delete worker group')}
       </button>
     {/if}
@@ -472,7 +479,11 @@
   {#if activeUpdate}
     <p class="muted">{t('Finish the worker update before deleting.')}</p>
   {:else if group?.retiring}
-    <p role="status">{t(group.retirement_error ?? 'Worker cleanup in progress')}</p>
+    {#if group.retirement_error || failedDeletion}
+      <p class="error" role="status">{t('Worker cleanup failed')}{#if group.retirement_error || failedDeletion?.deletion_error} · {t(group.retirement_error ?? failedDeletion.deletion_error)}{/if}</p>
+    {:else}
+      <p role="status">{t(cleanupLabels[selectedGroup?.cleanup_state] ?? 'Waiting for retirement')}</p>
+    {/if}
   {/if}
   {#if cluster?.configured}
     <MetricStrip>

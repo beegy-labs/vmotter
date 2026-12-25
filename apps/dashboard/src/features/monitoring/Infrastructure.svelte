@@ -125,7 +125,7 @@
       <small>{t('VPCs and network ports')} →</small>
     </button>
     <button type="button" onclick={() => open('vks')}>
-      <span>VKS · {t('Ready VKS masters / total')}</span>
+      <span>{t('Shared VKS control plane')}</span>
       <strong>{number(summary.vks_global?.masters?.ready)} / {number(summary.vks_global?.masters?.total)}</strong>
       <small>{t(pageTitles['vks'])} →</small>
     </button>
@@ -183,17 +183,16 @@
   {#if summary.managed_vks}
     {@const service = summary.vks_global}
     <MetricStrip>
-      {@render stat('Ready VKS masters / total', number(service?.masters?.ready) + ' / ' + number(service?.masters?.total))}
+      {@render stat('Shared VKS control plane ready / total', number(service?.masters?.ready) + ' / ' + number(service?.masters?.total))}
       {@render stat('Active worker groups', number(service?.active_groups))}
-      {@render stat('Ready managed workers / target', number(service?.managed_workers?.ready) + ' / ' + number(service?.managed_workers?.desired))}
-      <div><dt>{t('Running project pods')}</dt><dd>{number(service?.running_pods?.project)}</dd>
-        <small class="muted">{t('Running pods in cluster')} · {number(service?.running_pods?.total)}</small>
-      </div>
+      {@render stat('Shared workers ready / target', number(service?.managed_workers?.ready) + ' / ' + number(service?.managed_workers?.desired))}
+      {@render stat('Running pods in shared project namespaces', number(service?.running_pods?.project))}
+      {@render stat('Running pods across all shared namespaces', number(service?.running_pods?.total))}
     </MetricStrip>
-    <StoredHistory bind:this={chart} {api} {t} kind="vks" clusters={summary.clusters ?? []} />
+    <StoredHistory bind:this={chart} {api} {t} kind="vks" clusters={['default']} />
 
       <section class="panel">
-        <div class="panel-heading"><h2>{t('VKS worker groups')}</h2>
+        <div class="panel-heading"><h2>{t('Shared worker groups')}</h2>
           <small>{t('All regions')}</small>
         </div>
         {#if groups.length}

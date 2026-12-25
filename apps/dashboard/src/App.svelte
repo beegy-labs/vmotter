@@ -31,6 +31,11 @@
   import { pageTitles } from './app/admin-navigation.js';
   import AdminFleet from './features/monitoring/AdminFleet.svelte';
   import FleetRegistry from './features/monitoring/FleetRegistry.svelte';
+  import DedicatedComputeHosts from './features/vks/DedicatedComputeHosts.svelte';
+  import ClusterQuotas from './features/vks/ClusterQuotas.svelte';
+  import CleanupReport from './features/vks/CleanupReport.svelte';
+  import ManagedClusters from './features/vks/ManagedClusters.svelte';
+  import ManagedVksInventory from './features/vks/ManagedVksInventory.svelte';
   import WorkerGroup from './features/vks/WorkerGroup.svelte';
   import LogStorageStatus from './features/monitoring/LogStorageStatus.svelte';
   import BackupStatus from './features/monitoring/BackupStatus.svelte';
@@ -413,10 +418,11 @@
 
   function consolePageFromUrl() {
     const params = new URLSearchParams(window.location.search);
-    const view = params.get('view');
+    const requested = params.get('view');
+    const view = requested === 'worker-group' && (projectUser || ui?.surface === 'console') ? 'vks-access' : requested;
     if (view === 'profile' && !managedAccount) return null;
     if (projectUser) {
-      const allowed = readOnly ? ['instance-metrics', 'balancer-traffic', 'profile']
+      const allowed = readOnly ? ['instance-metrics', 'balancer-traffic', 'profile', ...(managedAccount ? ['vks-access'] : [])]
         : ['instances', 'instance-detail', 'instance-metrics', 'ssh-keys', 'load-balancers', 'balancer-traffic', 'vks-access', 'profile'];
       if (!allowed.includes(view)) return null;
     }
@@ -806,8 +812,20 @@
         <LaunchInstance managedOnly={projectUser} {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} subnets={launch.subnets} bind:subnetId={launch.subnetId} {dnsNamespace} back={() => navigate('instances')} canSubmit={launch.canSubmit} resetRequest={launch.resetRequest} bind:method={launch.method} bind:keyId={launch.keyId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
       {:else if page === 'worker-group'}
         <WorkerGroup monitorCapabilities={ui?.monitor_capabilities} {api} {t} historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
+      {:else if management && ['vks-admin', 'vks-hosts', 'vks-quotas', 'vks-cleanup'].includes(page)}
+        <PageHeader><h1>{t('Managed VKS administration')}</h1></PageHeader>
+        {#if page === 'vks-admin'}
+          <ManagedVksInventory {api} {t} />
+        {:else if page === 'vks-hosts'}
+          <DedicatedComputeHosts {api} {t} />
+        {:else if page === 'vks-quotas'}
+          <ClusterQuotas {api} {t} />
+        {:else}
+          <CleanupReport {api} {t} />
+        {/if}
       {:else if page === 'vks-access'}
-        <WorkerGroup monitorCapabilities={ui?.monitor_capabilities} {api} {t} scoped historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
+        <PageHeader><h1>{t(pageTitles[page])}</h1></PageHeader>
+        <ManagedClusters {api} {t} {readOnly} />
       {:else if page === 'log-storage-status' && observing}
         <PageHeader><h1>{t(pageTitles[page])}</h1></PageHeader>
         <LogStorageStatus {api} {t} />

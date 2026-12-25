@@ -59,12 +59,18 @@ test('project account navigation exposes scoped VM, VKS, SSH and load balancer p
   const menu = workspaceMenus('console', false, true);
   assert.deepEqual(menu.manage.map(group => group[1]), ['instances', 'vks-access', 'ssh-keys', 'load-balancers']);
   assert.deepEqual(menu.monitor.map(group => group[1]), ['instance-metrics', 'balancer-traffic']);
+  const viewer = workspaceMenus('console', true, true, true);
+  assert.deepEqual(viewer.manage.map(group => group[1]), ['vks-access', 'profile']);
+  assert.equal(consoleArea('vks-access'), 'manage');
 });
 
 test('resource labels can repeat across modes without sharing routes', () => {
   const admin = workspaceMenus('admin', false);
   const client = workspaceMenus('console', false);
-  assert.equal(admin.manage.length + admin.monitor.length, 14);
+  assert.equal(admin.manage.length + admin.monitor.length, 15);
+  assert.deepEqual(admin.manage.find(([, destination]) => destination === 'vks-admin'), ['Managed VKS administration', 'vks-admin', 'vks-hosts', 'vks-quotas', 'vks-cleanup', 'worker-group']);
+  assert.deepEqual(client.manage.find(([label]) => label === 'VKS'), ['VKS', 'vks-access']);
+  assert.equal(consoleArea('worker-group'), undefined);
   assert.equal(client.manage.length + client.monitor.length, 7);
   assert.deepEqual(client.monitor.map(([label]) => label), ['Instances', 'Load balancers']);
   assert.equal(consoleArea('connectivity'), 'manage');

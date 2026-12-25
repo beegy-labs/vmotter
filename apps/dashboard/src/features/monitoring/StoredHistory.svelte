@@ -8,7 +8,7 @@
   import { formatByteRate, formatMetricNumber } from '../../shared/format/format-metrics.js';
   import { combinedPoints, storedSeries } from './stored-series.js';
 
-  let { api, t, kind, host = '', clusters = [], servers = [], hours: hoursProp = 1, embedded = false, heading = true } = $props();
+  let { api, t, kind, host = '', clusters = [], servers = [], hours: hoursProp = 1, embedded = false, heading = true, measurements = null } = $props();
   const read = untrack(() => createInstallationReader(api, ['metrics:read']));
   const periods = [1, 6, 24];
   const titles = { physical: 'Physical host history', vks: 'VKS node history', edge: 'Edge traffic' };
@@ -21,7 +21,7 @@
   let history = $state(null);
   let error = $state('');
   let reload;
-  const metrics = $derived(kind === 'edge' ? ['rx', 'tx'] : ['cpu', 'memory', 'rx', 'tx']);
+  const metrics = $derived(measurements ?? (kind === 'edge' ? ['rx', 'tx'] : ['cpu', 'memory', 'rx', 'tx']));
   const series = $derived(history ? storedSeries(history.rows, kind, history.step_ms) : []);
   const eligible = $derived(series.filter(source => !role || source.role === role));
   const visible = $derived(selected && eligible.some(source => source.id === selected)

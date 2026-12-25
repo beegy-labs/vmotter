@@ -15,7 +15,7 @@ export const pageTitles = {
   'communication-paths': 'Communication paths',
   'service-observations': 'Service logs and audit',
   metal: 'Physical servers',
-  vks: 'VKS operations',
+  vks: 'Shared VKS monitoring',
   'fleet-hosts': 'Nodes',
   'fleet-events': 'Host changes',
   'fleet-networks': 'VPCs and network ports',
@@ -32,8 +32,12 @@ export const pageTitles = {
   'patch-notes': 'Release notes',
   account: 'Account',
   profile: 'My account',
-  'worker-group': 'VKS worker groups',
-  'vks-access': 'Project deployment access',
+  'worker-group': 'Shared VKS',
+  'vks-admin': 'Managed VKS inventory',
+  'vks-hosts': 'Dedicated compute hosts',
+  'vks-quotas': 'VKS cluster quotas',
+  'vks-cleanup': 'VKS cleanup report',
+  'vks-access': 'Managed VKS clusters',
   connectivity: 'Network connectivity'
 };
 
@@ -41,6 +45,7 @@ const admin = {
   manage: [
     ['Compute hosts', 'fleet-registration', 'nodes'],
     [pageTitles.templates, 'templates'],
+    ['Managed VKS administration', 'vks-admin', 'vks-hosts', 'vks-quotas', 'vks-cleanup', 'worker-group'],
     ['Virtual networks', 'network-settings', 'port-verification'],
     ['Domains and access rules', 'domains', 'access', 'connectivity'],
     ['Log management', 'monitoring'],
@@ -61,7 +66,7 @@ const admin = {
 const client = {
   manage: [
     [pageTitles.instances, 'instances'],
-    ['VKS', 'worker-group', 'vks-access'],
+    ['VKS', 'vks-access'],
     [pageTitles['ssh-keys'], 'ssh-keys'],
     [pageTitles['load-balancers'], 'load-balancers'],
     [pageTitles.connectivity, 'connectivity']
@@ -81,8 +86,7 @@ export function workspaceMenus(surface, readOnly, projectUser = false, managedAc
   const profile = managedAccount ? [[pageTitles.profile, 'profile']] : [];
   if (projectUser) return {
     manage: [
-      ...(readOnly ? [] : client.manage.filter(([, page]) => page !== 'connectivity')
-        .map(group => group[1] === 'worker-group' ? [group[0], 'vks-access'] : group)),
+      ...(readOnly ? (managedAccount ? [['VKS', 'vks-access']] : []) : client.manage.filter(([, page]) => page !== 'connectivity')),
       ...profile
     ],
     monitor: client.monitor
