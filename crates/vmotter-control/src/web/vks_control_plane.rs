@@ -1016,6 +1016,20 @@ mod worker_tests {
                     r.get::<_, Uuid>(4),
                 )
             })?;
+        if failed_vm {
+            db.batch_execute(
+                "WITH host AS (
+                    INSERT INTO vmotter.vks_control_plane_hosts
+                        (machine_id,management_address,host_key_fingerprint,region_id,zone_id,kubernetes_version,registered_by)
+                    SELECT gen_random_uuid(),'10.200.0.1','SHA256:' || repeat('a',43),
+                           z.region_id,z.id,c.kubernetes_version,c.owner_user_id
+                    FROM vmotter.network_zones z CROSS JOIN vmotter.vks_clusters c
+                    WHERE z.name='b' AND c.kind='managed' RETURNING id
+                ) INSERT INTO vmotter.vks_control_plane_reservations(cluster_id,host_id)
+                  SELECT c.id,h.id FROM vmotter.vks_clusters c CROSS JOIN host h WHERE c.kind='managed';
+                  SELECT vmotter.reserve_vks_control_plane_quota(id) FROM vmotter.vks_clusters WHERE kind='managed';",
+            )?;
+        }
         let request = |db: &mut postgres::Client, desired: i32, revision: Option<i64>| {
             db.query_one(
             "SELECT * FROM vmotter.reserve_vks_worker_group($1,'alice',$2,'worker',$3,'standard',$4,1,$5,$6)",
@@ -1027,11 +1041,6 @@ mod worker_tests {
             "INSERT INTO vmotter.vks_quota_policies(scope,target,maximum) VALUES ('zone',$1,0)",
             &[&zone.to_string()],
         )?;
-        assert_eq!(db_code(request(&mut db, 2, None).unwrap_err()), "P7401");
-        db.execute(
-            "DELETE FROM vmotter.vks_quota_policies WHERE scope='zone' AND target=$1",
-            &[&zone.to_string()],
-        )?;
         assert_eq!(db_code(request(&mut db, 3, None).unwrap_err()), "P7401");
         assert_eq!(
             db.query_one("SELECT count(*) FROM vmotter.network_ports", &[])?
@@ -1040,6 +1049,10 @@ mod worker_tests {
         );
 
         let row = request(&mut db, 1, None)?;
+        assert_eq!(db.query_one("SELECT count(*) FROM vmotter.vks_quota_claims WHERE scope='zone' AND target=$1", &[&zone.to_string()])?
+            .get::<_, i64>(0), 0);
+        assert_eq!(db.query_one("SELECT zone_id FROM vmotter.vks_cluster_placements WHERE cluster_id=$1 AND zone_id=$2", &[&cluster,&zone])?
+            .get::<_, Uuid>(0), zone);
         let group: Uuid = row.get(0);
         assert_eq!(row.get::<_, i64>(1), 1);
         let row = request(&mut db, 2, Some(1))?;
@@ -1573,7 +1586,8 @@ mod worker_tests {
             assert_eq!(db_code(finalize(&mut db,2_i64,old_machine,&new_key).unwrap_err()),"P7402");
             assert_eq!(db_code(finalize(&mut db,2_i64,new_machine,&old_key).unwrap_err()),"P7402");
             db.execute("INSERT INTO vmotter.vks_quota_claims(cluster_id,scope,target,state)
-                VALUES ($1,'global','','reclaiming') ON CONFLICT DO NOTHING",&[&cluster])?;
+                VALUES ($1,'global','','reclaiming'), ($1,'zone',$2,'reclaiming')
+                ON CONFLICT DO NOTHING",&[&cluster,&zone.to_string()])?;
             assert_eq!(finalize(&mut db,2_i64,new_machine,&new_key)?.get::<_,i64>(0),3);
             let returned = db.query_one(
                 "SELECT h.state,h.machine_id,h.host_key_fingerprint,a.previous_machine_id,a.previous_host_key_fingerprint

@@ -33,6 +33,7 @@ WITH usage AS (
     SELECT * FROM vmotter.vks_quota_changes ORDER BY revision DESC LIMIT 50
 )
 SELECT jsonb_build_object(
+    'zone_accounting', 'control_plane',
     'revision', g.revision, 'checked_at', now(),
     'policies', (SELECT jsonb_agg(to_jsonb(l) || jsonb_build_object(
         'remaining', CASE WHEN l.maximum IS NOT NULL AND l.reserved IS NOT NULL

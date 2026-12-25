@@ -180,13 +180,35 @@ fn unavailable(error: impl std::fmt::Display) -> ApiError {
 mod tests {
     use super::*;
 
+    fn reserve(
+        tx: &mut Transaction<'_>,
+        cluster: Uuid,
+        zone: Uuid,
+    ) -> Result<(), postgres::Error> {
+        tx.execute(
+            "WITH host AS (
+                INSERT INTO vmotter.vks_control_plane_hosts
+                    (machine_id,management_address,host_key_fingerprint,region_id,zone_id,kubernetes_version,registered_by)
+                SELECT gen_random_uuid(), '10.200.0.1'::inet + nextval('quota_test_ip'),
+                    'SHA256:' || repeat('a',43), z.region_id,z.id,c.kubernetes_version,c.owner_user_id
+                FROM vmotter.network_zones z CROSS JOIN vmotter.vks_clusters c
+                WHERE c.id=$1 AND z.id=$2 RETURNING id
+             ) INSERT INTO vmotter.vks_control_plane_reservations(cluster_id,host_id)
+               SELECT $1,id FROM host",
+            &[&cluster, &zone],
+        )?;
+        tx.query_one("SELECT vmotter.reserve_vks_control_plane_quota($1)", &[&cluster])?;
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
     fn quota_reservations_are_atomic_and_administration_is_revisioned() -> anyhow::Result<()> {
         crate::storage::initialize()?;
         let mut db = crate::storage::connect()?;
         db.batch_execute(
-            "INSERT INTO vmotter.projects(id,owner) VALUES ('alice','alice');
+            "CREATE SEQUENCE quota_test_ip;
+             INSERT INTO vmotter.projects(id,owner) VALUES ('alice','alice');
              INSERT INTO vmotter.users(username,password_hash) VALUES ('alice','test');
              INSERT INTO vmotter.network_regions(name) VALUES ('lab');
              INSERT INTO vmotter.network_zones(region_id,name)
@@ -256,9 +278,7 @@ mod tests {
             };
             assert_eq!(change_quota(&mut tx, &change, "", Some(user)), Ok(5));
             let id: Uuid = tx.query_one(INSERT, &[])?.get(0);
-            let err = tx
-                .query_one("SELECT vmotter.reserve_vks_quota($1,$2)", &[&id, &vec![a]])
-                .unwrap_err();
+            let err = reserve(&mut tx, id, a).unwrap_err();
             assert_eq!(err.code().unwrap().code(), "P7401");
             assert!(err.as_db_error().unwrap().message().ends_with(scope.name()));
             tx.rollback()?;
@@ -277,33 +297,22 @@ mod tests {
                 Ok(5)
             );
             let id: Uuid = tx.query_one(INSERT, &[])?.get(0);
-            tx.query_one(
-                "SELECT vmotter.reserve_vks_quota($1,$2)",
-                &[&id, &vec![a, b]],
-            )?;
-            tx.query_one(
-                "SELECT vmotter.reserve_vks_quota($1,$2)",
-                &[&id, &vec![a, b]],
-            )?;
+            reserve(&mut tx, id, a)?;
+            tx.query_one("SELECT vmotter.reserve_vks_control_plane_quota($1)", &[&id])?;
             assert_eq!(
                 tx.query_one(
                     "SELECT count(*) FROM vmotter.vks_quota_claims WHERE cluster_id=$1",
                     &[&id]
                 )?
                 .get::<_, i64>(0),
-                7
+                6
             );
             tx.rollback()?;
         }
         for (denied, sqlstate) in [(b, "P7401"), (outside, "22023")] {
             let mut tx = db.transaction()?;
             let id: Uuid = tx.query_one(INSERT, &[])?.get(0);
-            let error = tx
-                .query_one(
-                    "SELECT vmotter.reserve_vks_quota($1,$2)",
-                    &[&id, &vec![a, denied]],
-                )
-                .unwrap_err();
+            let error = reserve(&mut tx, id, denied).unwrap_err();
             assert_eq!(error.code().unwrap().code(), sqlstate);
             tx.rollback()?;
         }
@@ -322,10 +331,7 @@ mod tests {
                     let mut tx = db.transaction()?;
                     let id: Uuid = tx.query_one(INSERT, &[])?.get(0);
                     start.wait();
-                    match tx.query_one(
-                        "SELECT vmotter.reserve_vks_quota($1,$2)",
-                        &[&id, &vec![a, a]],
-                    ) {
+                    match reserve(&mut tx, id, a) {
                         Ok(_) => {
                             tx.commit()?;
                             Ok(Some(id))
@@ -353,8 +359,8 @@ mod tests {
             6
         );
         db.query_one(
-            "SELECT vmotter.reserve_vks_quota($1,$2)",
-            &[&winner, &vec![a]],
+            "SELECT vmotter.reserve_vks_control_plane_quota($1)",
+            &[&winner],
         )?;
         assert_eq!(
             db.query_one("SELECT count(*) FROM vmotter.vks_cluster_placements", &[])?
@@ -372,8 +378,24 @@ mod tests {
         };
         assert_eq!(change_quota(&mut tx, &lower, "", Some(user)), Ok(5));
         tx.commit()?;
+        let mut invalid = db.transaction()?;
+        invalid.execute("DELETE FROM vmotter.vks_quota_claims WHERE cluster_id=$1 AND scope='zone'", &[&winner])?;
+        assert_eq!(invalid.commit().unwrap_err().code(), Some(&postgres::error::SqlState::CHECK_VIOLATION));
+
+        // Reproduce a legacy worker-zone claim and verify initialization preserves its placement.
+        db.batch_execute("DROP INDEX vmotter.vks_one_control_plane_zone;")?;
+        db.execute("INSERT INTO vmotter.vks_cluster_placements VALUES ($1,$2)", &[&winner,&b])?;
+        db.execute("INSERT INTO vmotter.vks_quota_claims(cluster_id,scope,target) VALUES ($1,'zone',$2)",
+            &[&winner,&b.to_string()])?;
         crate::storage::initialize()?;
+        assert_eq!(
+            db.query_one("SELECT target FROM vmotter.vks_quota_claims WHERE cluster_id=$1 AND scope='zone'", &[&winner])?
+                .get::<_, String>(0), a.to_string()
+        );
+        assert_eq!(db.query_one("SELECT count(*) FROM vmotter.vks_cluster_placements WHERE cluster_id=$1", &[&winner])?
+            .get::<_, i64>(0), 2);
         let view: Value = db.query_one(include_str!("vks_quotas.sql"), &[])?.get(0);
+        assert_eq!(view["zone_accounting"], "control_plane");
         let global = &view["policies"][0];
         assert_eq!(global["scope"], "global");
         assert_eq!(global["maximum"], 0);
@@ -388,8 +410,8 @@ mod tests {
         crate::storage::initialize()?;
         let err = db
             .query_one(
-                "SELECT vmotter.reserve_vks_quota($1,$2)",
-                &[&winner, &vec![a]],
+                "SELECT vmotter.reserve_vks_control_plane_quota($1)",
+                &[&winner],
             )
             .unwrap_err();
         assert_eq!(err.code().unwrap().code(), "55000");

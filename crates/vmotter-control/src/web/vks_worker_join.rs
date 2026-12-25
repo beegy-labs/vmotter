@@ -60,7 +60,6 @@ struct Candidate {
     target: ssh::Target,
     subnet: Uuid,
     port: Uuid,
-    zone: Uuid,
     data_ip: Ipv4Addr,
     ca: String,
     previous_token: Option<String>,
@@ -138,7 +137,7 @@ fn candidate(
     subnets: &[Uuid],
 ) -> Result<Option<Candidate>> {
     let Some(row) = db.query_opt(
-        "SELECT r.id,j.name,j.result,p.subnet_id,p.id,host(p.address),s.zone_id,c.control_plane_ca_fingerprint,
+        "SELECT r.id,j.name,j.result,p.subnet_id,p.id,host(p.address),c.control_plane_ca_fingerprint,
                 r.join_token_id,r.join_retry_after<=now(),
                 o.id,c.id,c.project_id,c.generation,c.vpc_id,h.id,h.machine_id,host(h.management_address),
                 h.host_key_fingerprint,c.kubernetes_version,h.revision,o.attempts
@@ -192,24 +191,23 @@ fn candidate(
         subnet: row.get(3),
         port: row.get(4),
         data_ip: row.get::<_, String>(5).parse()?,
-        zone: row.get(6),
-        ca: row.get(7),
-        previous_token: row.get(8),
-        retry_due: row.get(9),
+        ca: row.get(6),
+        previous_token: row.get(7),
+        retry_due: row.get(8),
         master: Master {
-            operation_id: row.get(10),
-            cluster_id: row.get(11),
-            project_id: row.get(12),
-            generation: row.get(13),
-            vpc_id: row.get(14),
-            host_id: row.get(15),
-            machine_id: row.get(16),
-            management_address: row.get(17),
-            host_key_fingerprint: row.get(18),
-            kubernetes_version: row.get(19),
-            host_revision: row.get(20),
+            operation_id: row.get(9),
+            cluster_id: row.get(10),
+            project_id: row.get(11),
+            generation: row.get(12),
+            vpc_id: row.get(13),
+            host_id: row.get(14),
+            machine_id: row.get(15),
+            management_address: row.get(16),
+            host_key_fingerprint: row.get(17),
+            kubernetes_version: row.get(18),
+            host_revision: row.get(19),
             phase: "verify",
-            attempt: row.get(21),
+            attempt: row.get(20),
         },
     }))
 }
@@ -347,10 +345,6 @@ fn record_node(db: &mut postgres::Client, work: &Candidate, uid: Uuid, ready: bo
         "UPDATE vmotter.jobs SET worker_node_uid=$2,worker_node_ready=$3 WHERE id=$1",
         &[&work.id, &uid.to_string(), &ready],
     )?;
-    if ready {
-        tx.execute("UPDATE vmotter.vks_quota_claims SET state='in_use' WHERE cluster_id=$1 AND scope='zone'
-              AND target=$2 AND state='reserved'", &[&work.master.cluster_id,&work.zone.to_string()])?;
-    }
     tx.commit()?;
     Ok(())
 }
