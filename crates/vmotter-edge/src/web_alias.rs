@@ -123,9 +123,10 @@ async fn run(config: Config) -> Result<()> {
                 let Ok(permit) = capacity.clone().try_acquire_owned() else { continue };
                 let current = routes.subscribe();
                 let sessions = sessions.clone();
+                let fallback = config.external_https_fallback;
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = forward(client, current, sessions).await;
+                    let _ = forward(client, current, sessions, fallback).await;
                 });
             }
         }
@@ -208,9 +209,17 @@ async fn forward(
     client: TcpStream,
     mut routes: watch::Receiver<Routes>,
     sessions: Sessions,
+    fallback: Option<std::net::SocketAddrV4>,
 ) -> Result<()> {
     let mut client = BufReader::new(client);
     let (host, hello) = timeout(HANDSHAKE, read_hello(&mut client)).await??;
+    let known = routes.borrow().contains_key(&host);
+    if !known && let Some(target) = fallback {
+        let mut upstream = timeout(HANDSHAKE, TcpStream::connect(target)).await??;
+        upstream.write_all(&hello).await?;
+        copy_bidirectional(&mut client, &mut upstream).await?;
+        return Ok(());
+    }
     let mut attempted = Vec::new();
     let deadline = tokio::time::Instant::now() + HANDSHAKE;
     let (session, mut upstream) = loop {
@@ -327,7 +336,7 @@ mod tests {
             .await
             .unwrap();
         let (peer, _) = listener.accept().await.unwrap();
-        let task = tokio::spawn(forward(peer, table.subscribe(), Default::default()));
+        let task = tokio::spawn(forward(peer, table.subscribe(), Default::default(), None));
         let tls = hello(host);
         client
             .write_all(b"PROXY TCP4 192.0.2.1 192.0.2.2 10000 443\r\n")

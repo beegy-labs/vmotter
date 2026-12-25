@@ -560,7 +560,8 @@ fn managed_api_drains(
     let rows = crate::storage::connect()?.query(
         "SELECT operation_id,host(management_address) FROM vmotter.vks_api_drain_targets
          WHERE split_part(api_hostname,'.',1) LIKE 'vks-%'
-           AND ends_with(api_hostname,'.'||$1::text) AND host(management_address)=ANY($2)
+           AND right(api_hostname,length($1::text)+1)='.'||$1::text
+           AND host(management_address)=ANY($2)
          ORDER BY created_at,operation_id LIMIT $3",
         &[&suffix, &upstreams, &(vmotter_edge::MAX_ROUTES as i64)],
     )?;

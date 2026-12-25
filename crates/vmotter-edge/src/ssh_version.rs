@@ -27,10 +27,17 @@ pub(super) fn publish(config: &Config, policy: &Policy) -> Result<()> {
     let Some(listen) = config.ssh_version_listen else {
         return Ok(());
     };
+    let ssh_policy = Policy {
+        ssh_tls: policy.ssh_tls.clone(),
+        target_subnets: policy.ssh_tls.iter().filter_map(|route| {
+            policy.target_subnets.get(&route.target).map(|subnet| (route.target, *subnet))
+        }).collect(),
+        ..Policy::default()
+    };
     let mut socket = UnixStream::connect(CONTROL)?;
     socket.set_write_timeout(Some(HANDSHAKE))?;
     socket.set_read_timeout(Some(HANDSHAKE))?;
-    socket.write_all(&serde_json::to_vec(&(listen, policy))?)?;
+    socket.write_all(&serde_json::to_vec(&(listen, ssh_policy))?)?;
     socket.shutdown(Shutdown::Write)?;
     let mut ack = [0; 2];
     socket.read_exact(&mut ack)?;

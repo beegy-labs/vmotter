@@ -369,7 +369,12 @@ impl Policy {
                         proxy.upstream
                     ));
                 }
-                result.push_str("  map \"$ssl_preread_server_name:$msec\" $vmotter_tls_target { default \"\";\n");
+                let fallback = if config.external_https_fallback.is_some() && shared_kubernetes.is_some() {
+                    "vmotter_legacy_kube"
+                } else {
+                    "\"\""
+                };
+                result.push_str(&format!("  map \"$ssl_preread_server_name:$msec\" $vmotter_tls_target {{ default {fallback};\n"));
                 if let Some(proxy) = shared_kubernetes {
                     let host = proxy.server_name.as_deref().unwrap_or_default().replace('.', "[.]");
                     result.push_str(&format!(
@@ -386,6 +391,10 @@ impl Policy {
                         "    ~*^{host}:({seconds})[.][0-9][0-9][0-9]$ {};\n",
                         route.target
                     ));
+                }
+                if fallback == "vmotter_legacy_kube" && let Some(api) = &config.kubernetes_tls {
+                    let suffix = api.suffix.replace('.', "[.]");
+                    result.push_str(&format!("    ~*^(?:[^:]+[.])?{suffix}: \"\";\n"));
                 }
                 let listen = shared_kubernetes.map_or(
                     SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, KUBERNETES_API_PORT),

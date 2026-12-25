@@ -91,7 +91,7 @@ pub struct KubernetesTlsRoute {
     pub validity: RouteValidity,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SshTlsRoute {
     pub hostname: String,
@@ -116,7 +116,7 @@ pub struct HttpLoadBalancer {
 
 pub const GATEWAY_ROUTE_MAX_VALIDITY_SECONDS: u64 = 65;
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteValidity {
     pub from: u64,
@@ -174,6 +174,9 @@ pub struct Config {
     https: Option<TlsListener>,
     #[serde(default)]
     web_aliases: bool,
+    external_https_fallback: Option<SocketAddrV4>,
+    #[serde(default)]
+    web_alias_public_addresses: BTreeSet<Ipv4Addr>,
     guest_subnet: Ipv4Addr,
     guest_prefix: u8,
     #[serde(default)]
@@ -359,7 +362,7 @@ impl Config {
             );
         }
         if self.web_aliases {
-            ensure!(self.https.as_ref().is_some_and(|tls| tls.listen.port()==443)
+            ensure!(self.has_public_https()
                 && [web_alias::PROXY_PORT,web_alias::LEGACY_PORT].iter().all(|port| {
                     self.listen.port() != *port
                         && self.private_listener.as_ref().is_none_or(|listener| listener.listen.port() != *port)
@@ -369,6 +372,18 @@ impl Config {
                         && self.ssh_ports.is_none_or(|[start,end]| !(*port>=start && *port<=end))
                 }), "web aliases require a dedicated HTTPS listener and free loopback ports");
         }
+        if let Some(fallback) = self.external_https_fallback {
+            ensure!(self.web_aliases && self.https.is_none()
+                && (fallback.ip().is_private() || fallback.ip().is_loopback())
+                && ![0, 443, web_alias::PROXY_PORT].contains(&fallback.port()),
+                "external HTTPS aliases require a separate private fallback listener");
+        }
+        ensure!(self.web_alias_public_addresses.is_empty()
+            || (self.web_aliases && self.web_alias_public_addresses.iter().all(|ip| {
+                !ip.is_private() && !ip.is_loopback() && !ip.is_link_local()
+                    && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_documentation()
+                    && !ip.is_broadcast()
+            })), "use public IPv4 addresses for alias DNS verification");
         if let Some(https) = &self.https {
             let port = https.listen.port();
             ensure!(
@@ -385,7 +400,7 @@ impl Config {
         if let Some(api) = &self.kubernetes_tls {
             let port = KUBERNETES_API_PORT;
             ensure!(
-                self.https.as_ref().is_some_and(|tls| tls.listen.port()==443)
+                self.has_public_https()
                     && valid_hostname(&api.suffix) && api.suffix==api.suffix.to_ascii_lowercase()
                     && api.suffix.ends_with(&format!(".{}",self.hostname_suffix))
                     && !api.upstreams.is_empty() && api.upstreams.len()<=MAX_ROUTES
@@ -462,6 +477,11 @@ impl Config {
             && ip & mask == u32::from(self.guest_subnet) & mask
             && !matches!(ip & !mask, 0)
             && ip & !mask != !mask
+    }
+
+    fn has_public_https(&self) -> bool {
+        self.external_https_fallback.is_some()
+            || self.https.as_ref().is_some_and(|tls| tls.listen.port() == 443)
     }
 
     fn validate_managed_subnets(&self) -> Result<()> {
@@ -676,10 +696,15 @@ fn controller_request(
     }
     if config.web_aliases {
         input.push_str("header = \"X-VMOtter-Web-Aliases: 1\"\n");
-        let addresses = config.public_addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+        let addresses = if config.web_alias_public_addresses.is_empty() {
+            &config.public_addresses
+        } else {
+            &config.web_alias_public_addresses
+        };
+        let addresses = addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
         input.push_str(&format!("header = \"X-VMOtter-Web-Alias-Addresses: {addresses}\"\n"));
     }
-    if config.https.is_some() {
+    if config.https.is_some() || config.external_https_fallback.is_some() {
         input.push_str("header = \"X-VMOtter-Direct-HTTPS: 1\"\n");
     }
     if !config.managed_subnets.is_empty() {
@@ -746,8 +771,8 @@ pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
     // Applying the next table resets its counters.
     let edge_bytes = traffic::read_meter();
     let outcome = apply(&config, &policy)
-        .and_then(|()| web_alias::publish(&config, &policy))
-        .and_then(|()| ssh_version::publish(&config, &policy));
+        .and_then(|()| web_alias::publish(&config, &policy).context("publish web alias policy"))
+        .and_then(|()| ssh_version::publish(&config, &policy).context("publish SSH policy"));
     let status = Status {
         gateway_offer: snapshot.gateway_offer,
         drained_gateway_ports: if outcome.is_ok() {
@@ -827,6 +852,8 @@ mod tests {
             private_listener: None,
             https: None,
             web_aliases: false,
+            external_https_fallback: None,
+            web_alias_public_addresses: BTreeSet::new(),
             kubernetes: None,
             kubernetes_tls: None,
             ssh_ports: None,
@@ -885,6 +912,15 @@ mod tests {
         assert_eq!(shared.matches("listen 192.0.2.21:6443").count(),1);
         assert!(shared.contains("~*^legacy[.]api-other[.]example[.]net: vmotter_legacy_kube;"));
         assert!(shared.contains("server legacy.internal.example.net:6443;"));
+        config.https = None;
+        config.web_aliases = true;
+        config.external_https_fallback = Some("10.33.4.9:444".parse().unwrap());
+        config.web_alias_public_addresses.insert("1.1.1.1".parse().unwrap());
+        config.validate().unwrap();
+        let external = policy.nginx(&config);
+        assert!(!external.contains("listen 0.0.0.0:443"));
+        assert!(external.contains("$vmotter_tls_target { default vmotter_legacy_kube;"));
+        assert!(external.contains("~*^(?:[^:]+[.])?api[.]example[.]net: \"\";"));
         config.kubernetes = None;
         let operation = Uuid::new_v4();
         policy.kubernetes_drains.insert(operation, policy.kubernetes_tls[0].target);
