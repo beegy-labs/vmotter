@@ -311,11 +311,12 @@ impl Access {
         api_host: &str,
         peers: &std::collections::BTreeSet<Ipv4Addr>,
     ) -> Result<()> {
-        let input = std::iter::once(api_host.to_owned())
+        let mut input = std::iter::once(api_host.to_owned())
             .chain(std::iter::once(target.ip.to_string()))
             .chain(peers.iter().map(ToString::to_string))
             .collect::<Vec<_>>()
             .join("\n");
+        input.push('\n');
         self.worker_bootstrap(
             target,
             r#"set -eu
