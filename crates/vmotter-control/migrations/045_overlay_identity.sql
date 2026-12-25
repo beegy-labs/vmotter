@@ -1,5 +1,0 @@
-CREATE SEQUENCE IF NOT EXISTS vmotter.managed_vni START WITH 4096 MAXVALUE 16777215;
-ALTER TABLE vmotter.subnets ADD COLUMN IF NOT EXISTS vni integer
-    CHECK (vni BETWEEN 4096 AND 16777215);
-CREATE UNIQUE INDEX IF NOT EXISTS managed_subnet_vni_unique ON vmotter.subnets(vni)
-    WHERE vni IS NOT NULL;

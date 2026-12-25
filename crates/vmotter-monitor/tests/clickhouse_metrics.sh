@@ -5,14 +5,17 @@ endpoint=${VMOTTER_TEST_CLICKHOUSE:?set the disposable loopback ClickHouse HTTP 
 case "$endpoint" in http://127.0.0.1:[0-9]*) ;; *) exit 2 ;; esac
 case "${endpoint#http://127.0.0.1:}" in *[!0-9]*) exit 2 ;; esac
 
-sql_directory=$(CDPATH= cd -- "$(dirname -- "$0")/../sql" && pwd)
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+extract() {
+    "$repo/scripts/extract-sql.sh" "clickhouse/$1"
+}
 database="observation_test_$$"
 query() {
     curl --silent --show-error --fail-with-body --max-time 10 "$@"
 }
 query "$endpoint" --data "CREATE DATABASE $database"
 trap 'query "$endpoint" --data "DROP DATABASE $database" >/dev/null' EXIT
-query "$endpoint/?database=$database" --data-binary "@$sql_directory/metrics_v1.sql"
+query "$endpoint/?database=$database" --data-binary "$(extract metrics_v1.sql)"
 query "$endpoint/?database=$database" --data 'SYSTEM STOP MERGES observation_metrics_v1'
 installation=00000000-0000-4000-8000-000000000001
 project=00000000-0000-4000-8000-000000000002
@@ -31,7 +34,7 @@ insert "$project" "$sampled" "$((sampled + 1))" 18446744073709551615
 insert "$other_project" "$sampled" "$sampled" 1
 insert "$project" "$next" "$next" 2
 read_range() {
-    query "$endpoint/?database=$database&param_installation_id=$installation&param_project_id=$project&param_resource_id=$resource&param_generations=%5B1%5D&param_kind=instance_metrics&param_from_ms=$sampled&param_to_ms=$next"     --data-binary "@$sql_directory/metrics_range_v1.sql"
+    query "$endpoint/?database=$database&param_installation_id=$installation&param_project_id=$project&param_resource_id=$resource&param_generations=%5B1%5D&param_kind=instance_metrics&param_from_ms=$sampled&param_to_ms=$next"     --data-binary "$(extract metrics_range_v1.sql)"
 }
 result=$(read_range)
 printf '%s\n' "$result" | python3 -c '
@@ -71,12 +74,12 @@ if [ "${1:-}" = "--rust" ]; then
     query "$endpoint" --data "CREATE USER $writer IDENTIFIED WITH no_password HOST LOCAL"
     query "$endpoint" --data "GRANT SELECT ON $database.observation_metrics_v1 TO $reader"
     query "$endpoint" --data "GRANT INSERT ON $database.observation_metrics_v1 TO $writer"
-    awk '{ sub(/, '\''installation_metric'\''/, ""); print } /;$/ { exit }' "$sql_directory/journal_v1.sql" |
+    extract journal_v1.sql | awk '{ sub(/, '\''installation_metric'\''/, ""); print } /;$/ { exit }' |
         query "$endpoint/?database=$database" --data-binary @-
     while IFS= read -r statement; do
         query "$endpoint/?database=$database" --data "$statement"
     done <<SQL
-$(tr '\n' ' ' < "$sql_directory/journal_installation_metrics.sql" | tr ';' '\n' | sed '/^[[:space:]]*$/d')
+$(extract journal_installation_metrics.sql | tr '\n' ' ' | tr ';' '\n' | sed '/^[[:space:]]*$/d')
 SQL
     query "$endpoint" --data "GRANT SELECT ON $database.observation_journal_v1 TO $reader"
     query "$endpoint" --data "GRANT INSERT ON $database.observation_journal_v1 TO $writer"

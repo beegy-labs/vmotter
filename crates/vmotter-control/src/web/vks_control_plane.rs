@@ -254,7 +254,7 @@ pub(super) async fn admin_inventory(
     let search = search.map(str::to_owned);
     task::spawn_blocking(move || -> anyhow::Result<_> {
         let rows = crate::storage::connect()?.query(
-            include_str!("vks_inventory.sql"), &[&input.history,&search,&input.after],
+            include_str!(concat!(env!("OUT_DIR"), "/vks_inventory.sql")), &[&input.history,&search,&input.after],
         )?;
         let has_more = rows.len()>50;
         let items: Vec<Value> = rows.into_iter().take(50).map(|row| row.get(0)).collect();

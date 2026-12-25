@@ -6,6 +6,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+
+from sql_catalog import clickhouse_sql
 import ssl
 import subprocess
 import tempfile
@@ -56,12 +58,12 @@ def main():
 
         ch(f"CREATE DATABASE {database}")
         stack.callback(ch, f"DROP DATABASE IF EXISTS {database} SYNC")
-        ch(Path(__file__).resolve().parents[1].joinpath("sql/metrics_v1.sql").read_text(), True)
-        journal_schema = Path(__file__).resolve().parents[1].joinpath("sql/journal_v1.sql").read_text()
+        ch(clickhouse_sql("metrics_v1.sql"), True)
+        journal_schema = clickhouse_sql("journal_v1.sql")
         for statement in journal_schema.split(";"):
             if statement.strip():
                 ch(statement, True)
-        ch(Path(__file__).resolve().parents[1].joinpath("sql/logs_v1.sql").read_text(), True)
+        ch(clickhouse_sql("logs_v1.sql"), True)
         for user, privilege in [(reader, "SELECT"), (writer, "INSERT")]:
             ch(f"CREATE USER {user} IDENTIFIED WITH no_password")
             stack.callback(ch, f"DROP USER IF EXISTS {user}")
@@ -71,7 +73,7 @@ def main():
             ch(f"GRANT {privilege} ON {database}.observation_traffic_fragments_v1 TO {user}")
             ch(f"GRANT {privilege} ON {database}.observation_serial_logs_v1 TO {user}")
 
-        legacy_schema = Path(__file__).resolve().parents[3].joinpath("examples/clickhouse/instance_samples.sql").read_text()
+        legacy_schema = clickhouse_sql("instance_samples.sql")
         legacy_table = legacy_schema.split("CREATE TABLE IF NOT EXISTS vmotter.instance_samples", 1)[1].split(";", 1)[0]
         ch("CREATE TABLE IF NOT EXISTS instance_samples" + legacy_table, True)
         ch(f"CREATE USER {legacy_reader} IDENTIFIED WITH no_password")

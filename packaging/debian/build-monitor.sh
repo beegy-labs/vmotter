@@ -50,10 +50,10 @@ if [ "$role" = monitor ]; then
     install -m 0644 "$packaging/../systemd/vmotter-clickhouse-backup.service" \
         "$packaging/../systemd/vmotter-clickhouse-backup.timer" "$root/lib/systemd/system/"
     install -d "$root/usr/share/vmotter-monitor/sql"
-    install -m 0644 "$packaging/../../crates/vmotter-monitor/sql/metrics_v1.sql" \
-        "$packaging/../../crates/vmotter-monitor/sql/journal_v1.sql" \
-        "$packaging/../../crates/vmotter-monitor/sql/journal_installation_metrics.sql" \
-        "$packaging/../../crates/vmotter-monitor/sql/logs_v1.sql" "$root/usr/share/vmotter-monitor/sql/"
+    for schema in metrics_v1.sql journal_v1.sql journal_installation_metrics.sql logs_v1.sql; do
+        "$packaging/../../scripts/extract-sql.sh" "clickhouse/$schema" > "$root/usr/share/vmotter-monitor/sql/$schema"
+        chmod 0644 "$root/usr/share/vmotter-monitor/sql/$schema"
+    done
 else
     install -d "$root/usr/lib/vmotter"
     install -m 0755 "$packaging/../../scripts/collect-node-metrics.py" \

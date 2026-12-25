@@ -103,7 +103,7 @@ fn inventory(db: &mut postgres::Client) -> anyhow::Result<(Uuid, Vec<Value>)> {
         .get(0);
     let query = format!(
         "SELECT to_jsonb(machine) FROM ({}) machine",
-        include_str!("installation_inventory.sql")
+        include_str!(concat!(env!("OUT_DIR"), "/installation_inventory.sql"))
     );
     let servers = tx
         .query(&query, &[])?

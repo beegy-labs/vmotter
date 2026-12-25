@@ -9,6 +9,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+
+from sql_catalog import clickhouse_sql
 import socket
 import ssl
 import subprocess
@@ -139,7 +141,7 @@ def main():
 
     sql(f"CREATE DATABASE {database}")
     try:
-        sql(Path(__file__).resolve().parents[1].joinpath("sql/metrics_v1.sql").read_text(), database)
+        sql(clickhouse_sql("metrics_v1.sql"), database)
         for name, permission in [(reader, "SELECT"), (writer, "INSERT")]:
             sql(f"CREATE USER {name} IDENTIFIED WITH no_password")
             sql(f"GRANT {permission} ON {database}.observation_metrics_v1 TO {name}")

@@ -262,9 +262,9 @@ fn stage_bindings(
 
 pub(super) fn inventory(config: &Config, region: Option<String>) -> Result<Value> {
     let mut db = crate::storage::connect()?;
-    let query = include_str!("site_inventory.sql").replace(
+    let query = include_str!(concat!(env!("OUT_DIR"), "/site_inventory.sql")).replace(
         "__INSTALLATION_INVENTORY__",
-        include_str!("installation_inventory.sql"),
+        include_str!(concat!(env!("OUT_DIR"), "/installation_inventory.sql")),
     );
     let mut data: Value = db
         .query_one(&query, &[&region])?

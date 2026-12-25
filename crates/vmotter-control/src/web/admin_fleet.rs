@@ -908,7 +908,7 @@ async fn region_registry(region: Option<&str>) -> Result<Registry, ApiError> {
 
 fn managed_supply(report: Option<&Value>) -> Result<Value> {
     let nodes = report.map(|report| &report["nodes"]);
-    let rows = crate::storage::connect()?.query(include_str!("vks_supply.sql"), &[&nodes])?;
+    let rows = crate::storage::connect()?.query(include_str!(concat!(env!("OUT_DIR"), "/vks_supply.sql")), &[&nodes])?;
     let groups: Vec<_> = rows
         .iter()
         .map(|row| {

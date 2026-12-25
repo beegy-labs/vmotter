@@ -1,6 +1,6 @@
 # Instance usage history
 
-Run the schema in [instance_samples.sql](instance_samples.sql) as a ClickHouse administrator. Give the controller account SELECT and INSERT on vmotter.instance_samples.
+Run `scripts/extract-sql.sh clickhouse/instance_samples.sql | clickhouse-client --multiquery` from the repository root as a ClickHouse administrator. Give the controller account SELECT and INSERT on vmotter.instance_samples.
 
 Add the following top-level settings to the controller JSON.
 
@@ -22,6 +22,6 @@ Open Usage history in the instance or worker detail to see the sample count and 
 
 ## Load balancer traffic
 
-Run [load_balancer_samples.sql](load_balancer_samples.sql) and grant the controller account SELECT and INSERT on vmotter.load_balancer_samples. Set `"load_balancers": true` in instance_history. The controller and the ingress Edge agent must support traffic windows. The instances array can be omitted when collecting only load balancer history.
+Run `scripts/extract-sql.sh clickhouse/load_balancer_samples.sql | clickhouse-client --multiquery` and grant the controller account SELECT and INSERT on vmotter.load_balancer_samples. Set `"load_balancers": true` in instance_history. The controller and the ingress Edge agent must support traffic windows. The instances array can be omitted when collecting only load balancer history.
 
 The history shows the most recent 12 fully observed minute buckets in the selected period. Minute buckets without observed traffic and truncated buckets are omitted. Live counters continue to show the latest rolling minute. PostgreSQL keeps unacknowledged and recently acknowledged windows for up to one hour. ClickHouse retains archived buckets for two days.

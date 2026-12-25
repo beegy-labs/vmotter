@@ -79,7 +79,7 @@ pub(super) async fn get_quotas() -> Result<Json<Value>, ApiError> {
     task::spawn_blocking(|| -> anyhow::Result<_> {
         let mut db = crate::storage::connect()?;
         Ok(Json(
-            db.query_one(include_str!("vks_quotas.sql"), &[])?.get(0),
+            db.query_one(include_str!(concat!(env!("OUT_DIR"), "/vks_quotas.sql")), &[])?.get(0),
         ))
     })
     .await
@@ -394,7 +394,7 @@ mod tests {
         );
         assert_eq!(db.query_one("SELECT count(*) FROM vmotter.vks_cluster_placements WHERE cluster_id=$1", &[&winner])?
             .get::<_, i64>(0), 2);
-        let view: Value = db.query_one(include_str!("vks_quotas.sql"), &[])?.get(0);
+        let view: Value = db.query_one(include_str!(concat!(env!("OUT_DIR"), "/vks_quotas.sql")), &[])?.get(0);
         assert_eq!(view["zone_accounting"], "control_plane");
         let global = &view["policies"][0];
         assert_eq!(global["scope"], "global");

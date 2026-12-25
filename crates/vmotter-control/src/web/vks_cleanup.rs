@@ -75,7 +75,7 @@ fn report(
     let after_group = cursor.map(|(group, _)| group);
     let after_job = cursor.map(|(_, job)| job);
     let mut rows = db.query(
-        include_str!("vks_cleanup.sql"),
+        include_str!(concat!(env!("OUT_DIR"), "/vks_cleanup.sql")),
         &[
             &query.project,
             &query.group,

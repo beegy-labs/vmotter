@@ -13,7 +13,7 @@ use vmotter_observation::{
 };
 
 const INSERT: &str = "INSERT INTO observation_metrics_v1 FORMAT JSONEachRow\n";
-const RANGE: &str = include_str!("../sql/metrics_range_v1.sql");
+const RANGE: &str = include_str!(concat!(env!("OUT_DIR"), "/metrics_range_v1.sql"));
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const METRICS_FLUSH_INTERVAL_MS: u64 = 400;
 const WRITE_CONNECTIONS: usize = 12;
