@@ -305,11 +305,11 @@ pub(super) async fn cluster_options(
     let reply = move |reason: Option<&str>, options: Vec<Value>| {
         Json(if include_status { json!({ "reason": reason, "options": options }) } else { json!(options) })
     };
-    let Some(Extension(auth::Principal(actor))) = principal else {
-        return Ok(reply(Some("operator_required"), Vec::new()));
-    };
     let Some(settings) = app.config.managed_vks_executor.as_ref().filter(|s| s.accept_requests) else {
         return Ok(reply(Some("admission_disabled"), Vec::new()));
+    };
+    let Some(Extension(auth::Principal(actor))) = principal else {
+        return Ok(reply(Some("operator_required"), Vec::new()));
     };
     let vpcs: Vec<_> = settings.approved_vpcs.iter().copied().collect();
     task::spawn_blocking(move || -> anyhow::Result<_> {
