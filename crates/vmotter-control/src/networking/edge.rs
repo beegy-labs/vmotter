@@ -244,6 +244,7 @@ impl Desired {
             ssh_tls: Vec::new(),
             kubernetes_tls: Vec::new(),
             kubernetes_drains: Default::default(),
+            web_aliases: Vec::new(),
             http: self
                 .http
                 .iter()

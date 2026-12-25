@@ -3381,6 +3381,70 @@ END;
 $$;
 
 DROP FUNCTION vmotter.reserve_vks_quota(uuid, uuid[]);
+-- vmotter-query: postgresql/108_vks_web_alias_requests.sql
+CREATE TABLE IF NOT EXISTS vmotter.vks_web_alias_requests (
+    cluster_id uuid NOT NULL REFERENCES vmotter.vks_clusters(id) ON DELETE CASCADE,
+    hostname text NOT NULL CHECK (length(hostname) BETWEEN 3 AND 253),
+    cluster_generation bigint NOT NULL CHECK (cluster_generation > 0),
+    route_uid uuid NOT NULL,
+    route_name text NOT NULL CHECK (length(route_name) BETWEEN 1 AND 57),
+    route_generation bigint NOT NULL CHECK (route_generation > 0),
+    observed_until timestamptz NOT NULL,
+    ownership_challenge uuid NOT NULL DEFAULT gen_random_uuid(),
+    PRIMARY KEY (cluster_id, hostname, route_uid)
+);
+
+-- vmotter-query: postgresql/109_vks_web_alias_dns.sql
+ALTER TABLE vmotter.vks_web_alias_requests
+    ADD COLUMN IF NOT EXISTS dns_checked_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS vmotter.vks_web_alias_owners (
+    hostname text PRIMARY KEY,
+    cluster_id uuid NOT NULL,
+    route_uid uuid NOT NULL,
+    cluster_generation bigint NOT NULL,
+    route_generation bigint NOT NULL,
+    verified_until timestamptz NOT NULL
+);
+
+-- vmotter-query: postgresql/110_vks_web_alias_targets.sql
+ALTER TABLE vmotter.vks_web_alias_owners ADD COLUMN IF NOT EXISTS gateway_checked_at timestamptz;
+
+CREATE TABLE IF NOT EXISTS vmotter.vks_web_alias_targets (
+    hostname text NOT NULL REFERENCES vmotter.vks_web_alias_owners(hostname),
+    port_id uuid NOT NULL REFERENCES vmotter.network_ports(id),
+    cluster_id uuid NOT NULL REFERENCES vmotter.vks_clusters(id),
+    cluster_generation bigint NOT NULL,
+    route_uid uuid NOT NULL,
+    route_generation bigint NOT NULL,
+    vm_id uuid NOT NULL,
+    node_uid uuid NOT NULL,
+    address inet NOT NULL,
+    node_port integer NOT NULL CHECK (node_port BETWEEN 30000 AND 32767),
+    observed_until bigint NOT NULL,
+    bridge_until bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (hostname, port_id)
+);
+
+CREATE OR REPLACE VIEW vmotter.vks_web_live_alias_targets AS
+SELECT t.*, i.subnet_id, least(t.observed_until,i.expires_at,
+    floor(extract(epoch FROM least(a.observed_until,o.verified_until)))::bigint) AS valid_until
+FROM vmotter.vks_web_alias_targets t
+JOIN vmotter.vks_web_alias_owners o ON
+    (o.hostname,o.cluster_id,o.cluster_generation,o.route_uid,o.route_generation)=
+    (t.hostname,t.cluster_id,t.cluster_generation,t.route_uid,t.route_generation)
+JOIN vmotter.vks_web_alias_requests a ON
+    (a.hostname,a.cluster_id,a.cluster_generation,a.route_uid,a.route_generation)=
+    (o.hostname,o.cluster_id,o.cluster_generation,o.route_uid,o.route_generation)
+JOIN vmotter.vks_web_inventory i ON
+    (i.port_id,i.cluster_id,i.generation,i.vm_id,i.node_uid,i.address)=
+    (t.port_id,t.cluster_id,t.cluster_generation,t.vm_id,t.node_uid,t.address)
+WHERE NOT EXISTS (
+    SELECT 1 FROM vmotter.vks_web_alias_requests b
+    WHERE (b.cluster_id,b.hostname,b.cluster_generation)=(a.cluster_id,a.hostname,a.cluster_generation)
+        AND b.route_uid<>a.route_uid AND b.observed_until>clock_timestamp()
+);
+
 -- vmotter-query: postgresql/schema_after_dns_backfill.sql
 -- 012 cloudflare dns
 CREATE TABLE IF NOT EXISTS vmotter.cloudflare_dns (

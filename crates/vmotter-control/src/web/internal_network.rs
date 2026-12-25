@@ -614,6 +614,11 @@ pub(super) fn compile_bridge_policy(
                         LEFT JOIN vmotter.vks_web_inventory i ON i.port_id=t.port_id
                           AND i.cluster_id=t.cluster_id AND i.generation=t.generation
                         WHERE $7 AND NOT p.remote AND p.vks
+                        UNION ALL
+                        SELECT p.interface,t.node_port,t.valid_until
+                        FROM selected p JOIN vmotter.vks_web_live_alias_targets t ON t.port_id=p.id
+                          AND t.vm_id=p.vm_id AND t.node_uid=p.node_uid
+                        WHERE $7 AND NOT p.remote AND p.vks AND t.valid_until>floor(extract(epoch FROM statement_timestamp()))
                         ) entry),
                     'flows', (SELECT COALESCE(jsonb_agg(flows ORDER BY source, destination, protocol, port), '[]')
                               FROM flows)

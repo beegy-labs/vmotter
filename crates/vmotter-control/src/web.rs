@@ -38,6 +38,7 @@ mod vks_patch;
 mod vks_workers;
 mod vks_worker_join;
 mod vks_web;
+mod vks_web_dns;
 mod vks_quotas;
 mod vks_retirement;
 mod vks_network;
@@ -447,6 +448,12 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 if settings.web_suffix.is_some() {
                     let web_settings = settings.clone();
                     task::spawn(async move { vks_web::observe(web_settings).await });
+                    if !settings.web_alias_edge_addresses.is_empty() {
+                        let addresses = settings.web_alias_edge_addresses.clone();
+                        task::spawn(async move { vks_web_dns::observe(addresses).await });
+                        let alias_settings = settings.clone();
+                        task::spawn(async move { vks_web_dns::observe_gateways(alias_settings).await });
+                    }
                 }
                 let patch_settings = settings.clone();
                 let patch_app = app.clone();

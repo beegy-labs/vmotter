@@ -346,7 +346,27 @@ pub(super) async fn list_clusters(
                 'operation_phase',op.phase,'operation_failure',op.failure_code,
                 'operation_attempts',op.attempts,
                 'api_endpoint',CASE WHEN c.api_tls_generation=c.generation THEN 'https://'||c.api_hostname||':'||$3::int END,
-                'web_hostname',CASE WHEN c.desired_state='present' THEN c.web_hostname END)
+                'web_hostname',CASE WHEN c.desired_state='present' THEN c.web_hostname END,
+                'web_alias_requests',CASE WHEN c.desired_state='present' THEN COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object('hostname',a.hostname,'route',a.route_name,
+                        'status',CASE WHEN a.request_count>1 THEN 'duplicate'
+                            WHEN a.owner_active AND NOT a.owner_matches THEN 'conflict'
+                            WHEN a.owner_active AND a.owner_matches THEN 'dns_verified' ELSE 'pending' END,
+                        'txt_name',CASE WHEN m.role='operator' THEN '_vmotter.'||a.hostname END,
+                        'txt_value',CASE WHEN m.role='operator' THEN 'vmotter-vks='||a.ownership_challenge::text END)
+                        ORDER BY a.hostname,a.route_name)
+                    FROM (
+                        SELECT r.hostname,r.route_name,r.ownership_challenge,
+                           count(*) OVER (PARTITION BY r.hostname) AS request_count,
+                           COALESCE(o.verified_until>clock_timestamp(),false) AS owner_active,
+                           (o.cluster_id,o.route_uid,o.cluster_generation,o.route_generation)
+                             =(r.cluster_id,r.route_uid,r.cluster_generation,r.route_generation) AS owner_matches
+                        FROM vmotter.vks_web_alias_requests r
+                        LEFT JOIN vmotter.vks_web_alias_owners o ON o.hostname=r.hostname
+                        WHERE r.cluster_id=c.id AND r.cluster_generation=c.generation
+                            AND r.observed_until>clock_timestamp()
+                    ) a
+                ),'[]'::jsonb) ELSE '[]'::jsonb END)
              FROM vmotter.vks_clusters c
              JOIN vmotter.project_members m ON m.project_id=c.project_id AND m.user_id=$2
              JOIN vmotter.users u ON u.id=m.user_id AND u.enabled

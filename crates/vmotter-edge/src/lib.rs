@@ -4,6 +4,8 @@ mod kubernetes_drain;
 mod policy;
 mod traffic;
 mod ssh_version;
+mod web_alias;
+pub use web_alias::serve_web_alias;
 pub use ssh_version::serve_ssh;
 
 pub use gateway::{
@@ -63,6 +65,22 @@ pub struct Policy {
     pub kubernetes_tls: Vec<KubernetesTlsRoute>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub kubernetes_drains: BTreeMap<Uuid, SocketAddrV4>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_aliases: Vec<WebAliasRoute>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebAliasRoute {
+    pub hostname: String,
+    pub target: SocketAddrV4,
+    pub route_uid: Uuid,
+    pub cluster_generation: i64,
+    pub route_generation: i64,
+    pub port_id: Uuid,
+    pub vm_id: Uuid,
+    pub node_uid: Uuid,
+    pub validity: RouteValidity,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -154,6 +172,8 @@ pub struct Config {
     private_listener: Option<PrivateListener>,
     #[serde(default)]
     https: Option<TlsListener>,
+    #[serde(default)]
+    web_aliases: bool,
     guest_subnet: Ipv4Addr,
     guest_prefix: u8,
     #[serde(default)]
@@ -337,6 +357,17 @@ impl Config {
                 proxy.listen.port() > 1023 && valid_hostname(&proxy.upstream),
                 "invalid Kubernetes proxy"
             );
+        }
+        if self.web_aliases {
+            ensure!(self.https.as_ref().is_some_and(|tls| tls.listen.port()==443)
+                && [web_alias::PROXY_PORT,web_alias::LEGACY_PORT].iter().all(|port| {
+                    self.listen.port() != *port
+                        && self.private_listener.as_ref().is_none_or(|listener| listener.listen.port() != *port)
+                        && self.kubernetes.as_ref().is_none_or(|listener| listener.listen.port() != *port)
+                        && self.ssh_tls.as_ref().is_none_or(|listener| listener.listen.port() != *port)
+                        && self.ssh_version_listen.is_none_or(|listener| listener.port() != *port)
+                        && self.ssh_ports.is_none_or(|[start,end]| !(*port>=start && *port<=end))
+                }), "web aliases require a dedicated HTTPS listener and free loopback ports");
         }
         if let Some(https) = &self.https {
             let port = https.listen.port();
@@ -643,6 +674,11 @@ fn controller_request(
         let upstreams = api.upstreams.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
         input.push_str(&format!("header = \"X-VMOtter-Kubernetes-Upstreams: {upstreams}\"\n"));
     }
+    if config.web_aliases {
+        input.push_str("header = \"X-VMOtter-Web-Aliases: 1\"\n");
+        let addresses = config.public_addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+        input.push_str(&format!("header = \"X-VMOtter-Web-Alias-Addresses: {addresses}\"\n"));
+    }
     if config.https.is_some() {
         input.push_str("header = \"X-VMOtter-Direct-HTTPS: 1\"\n");
     }
@@ -709,7 +745,9 @@ pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
     let policy = snapshot.policy;
     // Applying the next table resets its counters.
     let edge_bytes = traffic::read_meter();
-    let outcome = apply(&config, &policy).and_then(|()| ssh_version::publish(&config, &policy));
+    let outcome = apply(&config, &policy)
+        .and_then(|()| web_alias::publish(&config, &policy))
+        .and_then(|()| ssh_version::publish(&config, &policy));
     let status = Status {
         gateway_offer: snapshot.gateway_offer,
         drained_gateway_ports: if outcome.is_ok() {
@@ -788,6 +826,7 @@ mod tests {
             listen: "127.0.0.1:8087".parse().unwrap(),
             private_listener: None,
             https: None,
+            web_aliases: false,
             kubernetes: None,
             kubernetes_tls: None,
             ssh_ports: None,
@@ -870,6 +909,40 @@ mod tests {
         policy.kubernetes_drains.clear();
         policy.http[0].hostname = "web.api.example.net".into();
         assert!(policy.validate(&config).is_err());
+    }
+
+    #[test]
+    fn alias_https_preserves_the_legacy_listener_and_requires_a_managed_target() {
+        let mut config = config();
+        config.web_aliases = true;
+        config.https = Some(TlsListener {
+            listen: "0.0.0.0:443".parse().unwrap(),
+            certificate: "/etc/vmotter/https/fullchain.pem".into(),
+            key: "/etc/vmotter/https/privkey.pem".into(),
+        });
+        let subnet = Uuid::new_v4();
+        config.managed_subnets.insert(subnet,ManagedSubnet {
+            vpc: Uuid::new_v4(),network:"172.29.54.0".parse().unwrap(),prefix:24,interface:"vks0".into(),internet:false,resolvers:Vec::new(),
+        });
+        config.validate().unwrap();
+        let target = "172.29.54.12:31000".parse().unwrap();
+        let mut policy = Policy {
+            web_aliases: vec![WebAliasRoute {
+                hostname: "customer.example.org".into(),target,route_uid:Uuid::new_v4(),port_id:Uuid::new_v4(),
+                vm_id:Uuid::new_v4(),node_uid:Uuid::new_v4(),cluster_generation:1,route_generation:1,
+                validity:RouteValidity { from:100,until:130 },
+            }],
+            ..Default::default()
+        };
+        assert!(policy.validate(&config).is_err());
+        policy.target_subnets.insert(target,subnet);
+        policy.validate(&config).unwrap();
+        let nginx = policy.nginx(&config);
+        assert!(nginx.contains("listen 0.0.0.0:443; ssl_preread on;"));
+        assert!(nginx.contains("customer.example.org 127.0.0.1:18443;"));
+        assert!(nginx.contains("listen 127.0.0.1:18444 ssl proxy_protocol"));
+        assert!(nginx.contains("real_ip_header proxy_protocol"));
+        assert!(!policy.public_http_hosts().any(|name| name=="customer.example.org"));
     }
 
     #[test]

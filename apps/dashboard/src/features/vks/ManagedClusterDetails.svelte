@@ -18,6 +18,12 @@
   let loading = $state(false);
   let section = $state('operations');
   let sectionErrors = $state({});
+  const aliasStatus = {
+    pending: 'Awaiting domain verification.',
+    duplicate: 'Remove duplicate HTTPRoutes for this hostname.',
+    conflict: 'This hostname is bound to another route.',
+    dns_verified: 'DNS verified. Check the Gateway TLS certificate.',
+  };
   const sections = { operations: 'Operation history', access: 'Cluster access', workers: 'VKS worker groups' };
   let working = $state(false);
   let message = $state('');
@@ -43,6 +49,12 @@
   $effect(() => {
     if (!activePatch && !groups?.some(group => rolloutActive(group))) return;
     const timer = setInterval(() => { void load(); void refresh(false); }, 15_000);
+    return () => clearInterval(timer);
+  });
+
+  $effect(() => {
+    if (section !== 'access' || !cluster.web_hostname || cluster.observed_state !== 'ready') return;
+    const timer = setInterval(() => { void refresh(false); }, 30_000);
     return () => clearInterval(timer);
   });
 
@@ -291,6 +303,25 @@
     <h4>{t('Cluster access')}</h4>
     {#if cluster.api_endpoint}<p><code>{cluster.api_endpoint}</code></p>{/if}
     {#if cluster.web_hostname}<p>{t('Reserved web hostname')} · <code>{cluster.web_hostname}</code></p>{/if}
+    {#if cluster.web_alias_requests?.length}
+      <h5>{t('Custom domain requests')}</h5>
+      <ul>
+        {#each cluster.web_alias_requests as request (request.hostname + '/' + request.route)}
+          <li>
+            <code>{request.hostname}</code> · <code>{request.route}</code> ·
+            {t(aliasStatus[request.status] ?? aliasStatus.pending)}
+            {#if request.status === 'dns_verified'}
+              <p>{t('Gateway TLS Secret')} · <code>alias-{request.route}</code></p>
+            {:else if request.status === 'pending'}
+              <p>CNAME · <code>{request.hostname}</code> → <code>{cluster.web_hostname}</code></p>
+              {#if request.txt_name}
+                <p>{t('TXT ownership challenge')} · <code>{request.txt_name}</code> → <code>{request.txt_value}</code></p>
+              {/if}
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
     {#if present}
       {#if !cluster.api_endpoint || cluster.observed_state !== 'ready'}
         <p class="muted">{t('Kubernetes API access is pending.')}</p>

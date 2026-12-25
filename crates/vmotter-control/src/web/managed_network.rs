@@ -413,7 +413,9 @@ pub(super) async fn gateway_port(app: &App, subnet: Uuid) -> Option<u16> {
 }
 
 pub(super) async fn reconcile(app: App) {
-    let mut tick = crate::clock::delayed_interval(Duration::from_secs(30));
+    let aliases = app.config.managed_vks_executor.as_ref()
+        .is_some_and(|settings| !settings.web_alias_edge_addresses.is_empty());
+    let mut tick = crate::clock::delayed_interval(Duration::from_secs(if aliases { 10 } else { 30 }));
     loop {
         tick.tick().await;
         for &subnet in app.config.managed_subnets.keys() {
@@ -444,6 +446,16 @@ pub(super) async fn reconcile(app: App) {
                      JOIN jsonb_to_recordset($2::jsonb) AS applied(destination text,port integer,until bigint)
                        ON applied.destination=b.tap
                      WHERE t.port_id=p.id AND p.subnet_id=$1 AND b.host_id=$3 AND t.vm_id=b.vm_id AND t.node_uid=b.node_uid
+                       AND t.node_port=applied.port AND t.observed_until>=applied.until",
+                    &[&subnet,&applied["gateway_ports"],&attached.host],
+                )?;
+                db.execute(
+                    "UPDATE vmotter.vks_web_alias_targets t SET bridge_until=least(t.observed_until,applied.until)
+                     FROM vmotter.network_port_bindings b JOIN vmotter.network_ports p ON p.id=b.port_id
+                     JOIN jsonb_to_recordset($2::jsonb) AS applied(destination text,port integer,until bigint)
+                       ON applied.destination=b.tap
+                     WHERE t.port_id=p.id AND p.subnet_id=$1 AND b.host_id=$3
+                       AND (t.vm_id,t.node_uid,t.address)=(b.vm_id,b.node_uid,p.address)
                        AND t.node_port=applied.port AND t.observed_until>=applied.until",
                     &[&subnet,&applied["gateway_ports"],&attached.host],
                 )?;

@@ -20,6 +20,8 @@ pub(crate) struct Settings {
     pub(crate) control_plane_patches: std::collections::BTreeSet<String>,
     pub(crate) api_suffix: Option<String>,
     pub(crate) web_suffix: Option<String>,
+    #[serde(default)]
+    pub(crate) web_alias_edge_addresses: std::collections::BTreeSet<std::net::IpAddr>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -93,6 +95,18 @@ impl Settings {
                     })
             }),
             "managed VKS web routing requires a distinct DNS suffix and a configured API suffix"
+        );
+        ensure!(
+            self.web_alias_edge_addresses.is_empty()
+                || (self.web_suffix.is_some() && !self.worker_subnets.is_empty()
+                    && PathBuf::from("/usr/bin/dig").is_file()
+                    && self.web_alias_edge_addresses.iter().all(|addr| match addr {
+                        std::net::IpAddr::V4(ip) => !ip.is_private() && !ip.is_loopback()
+                            && !ip.is_link_local() && !ip.is_unspecified() && !ip.is_multicast()
+                            && !ip.is_broadcast() && !ip.is_documentation(),
+                        std::net::IpAddr::V6(_) => false,
+                    })),
+            "VKS web aliases require dig, approved worker subnets and public IPv4 Edge addresses",
         );
         let metadata = self
             .helper
@@ -446,6 +460,7 @@ mod tests {
             worker_subnets: Default::default(),
             api_suffix: None,
             web_suffix: None,
+            web_alias_edge_addresses: Default::default(),
         };
         let work = Work {
             operation_id: Uuid::new_v4(),

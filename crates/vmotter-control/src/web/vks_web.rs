@@ -5,6 +5,30 @@ use vmotter_edge::{HttpLoadBalancer, MAX_BALANCER_TARGETS, RouteValidity};
 type Settings = crate::vks::managed_execution::Settings;
 type Routes = (Vec<HttpLoadBalancer>, BTreeMap<SocketAddrV4, Uuid>);
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AliasRequest {
+    uid: Uuid,
+    name: String,
+    hostname: String,
+    generation: i64,
+}
+
+impl AliasRequest {
+    fn valid(&self, api_suffix: &str, web_suffix: &str) -> bool {
+        self.generation > 0
+            && !self.uid.is_nil()
+            && self.name.len() <= 57
+            && !self.name.contains('.')
+            && vmotter_edge::valid_hostname(&self.name)
+            && self.hostname.contains('.')
+            && vmotter_edge::valid_hostname(&self.hostname)
+            && self.hostname.rsplit('.').next().is_some_and(|label| label.bytes().any(|c| c.is_ascii_alphabetic()))
+            && ![api_suffix, web_suffix, "localhost", "local", "internal"].iter()
+                .any(|suffix| self.hostname == *suffix || self.hostname.strip_suffix(suffix).is_some_and(|p| p.ends_with('.')))
+    }
+}
+
 pub(super) async fn observe(settings: Settings) {
     let mut interval = crate::clock::delayed_interval(Duration::from_secs(5));
     loop {
@@ -17,7 +41,8 @@ pub(super) async fn observe(settings: Settings) {
 
 async fn refresh(settings: &Settings) -> Result<()> {
     let Some(suffix) = settings.web_suffix.clone() else { return Ok(()) };
-    let work = task::spawn_blocking(move || -> Result<Option<(Uuid, Value, String)>> {
+    let requested_suffix = suffix.clone();
+    let work = task::spawn_blocking(move || -> Result<Option<(Uuid, Value, String, String)>> {
         Ok(crate::storage::connect()?.query_opt(
             "WITH eligible AS (
                  SELECT c.id,c.control_plane_ca_fingerprint,jsonb_build_object(
@@ -37,13 +62,31 @@ async fn refresh(settings: &Settings) -> Result<()> {
                  ORDER BY c.web_checked_at NULLS FIRST,c.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED
              )
              UPDATE vmotter.vks_clusters c SET web_checked_at=clock_timestamp()
-             FROM eligible e WHERE e.id=c.id RETURNING c.id,e.work,e.control_plane_ca_fingerprint",
-            &[&suffix],
-        )?.map(|row| (row.get(0),row.get(1),row.get(2))))
+             FROM eligible e WHERE e.id=c.id RETURNING c.id,e.work,e.control_plane_ca_fingerprint,c.web_checked_at::text",
+            &[&requested_suffix],
+        )?.map(|row| (row.get(0),row.get(1),row.get(2),row.get(3))))
     }).await??;
-    let Some((cluster, work, ca)) = work else { return Ok(()) };
-    let proof: Value = timeout(Duration::from_secs(10),crate::vks::managed_execution::exchange(settings,&work)).await??;
-    if proof["outcome"] != "complete" {
+    let Some((cluster, mut work, ca, checked_at)) = work else { return Ok(()) };
+    if !settings.web_alias_edge_addresses.is_empty() {
+        let retired = task::spawn_blocking(move || -> Result<Vec<Uuid>> {
+            Ok(crate::storage::connect()?.query(
+                "SELECT o.route_uid FROM vmotter.vks_web_alias_owners o
+                 WHERE o.cluster_id=$1 AND o.verified_until+interval '65 seconds'<clock_timestamp()
+                   AND NOT EXISTS (SELECT 1 FROM vmotter.vks_web_alias_requests a
+                       WHERE a.cluster_id=o.cluster_id AND a.route_uid=o.route_uid
+                         AND a.observed_until>clock_timestamp())
+                 ORDER BY o.verified_until DESC LIMIT 24",
+                &[&cluster],
+            )?.into_iter().map(|row| row.get(0)).collect())
+        }).await??;
+        if !retired.is_empty() {
+            work["mode"] = "apply".into();
+            work["gateway_alias_cleanup"] = serde_json::to_value(retired)?;
+        }
+    }
+    let proof: Value = timeout(Duration::from_secs(14),crate::vks::managed_execution::exchange(settings,&work)).await??;
+    let gateway_ready = proof["outcome"] == "complete";
+    if !gateway_ready && (proof["outcome"] != "pending" || proof["aliases"].is_null()) {
         return Ok(());
     }
     ensure!(
@@ -52,11 +95,22 @@ async fn refresh(settings: &Settings) -> Result<()> {
                 .iter().all(|key| proof[*key] == work[*key]),
         "managed Gateway proof does not match its cluster"
     );
-    let node_port = proof["node_port"].as_i64().filter(|port| (30000..=32767).contains(port))
-        .context("invalid managed Gateway NodePort")? as i32;
-    let workers = proof["workers"].as_array().filter(|items| items.len()<=32)
-        .context("invalid managed Gateway worker evidence")?;
-    let workers = Value::Array(workers.clone());
+    let aliases = proof.get("aliases").map(|aliases| {
+        let aliases: Vec<AliasRequest> = serde_json::from_value(aliases.clone())?;
+        ensure!(aliases.len() <= 24, "too many managed Gateway aliases");
+        Ok::<_, anyhow::Error>(aliases.into_iter().filter(|alias| {
+            alias.valid(settings.api_suffix.as_deref().unwrap_or(""), &suffix)
+        }).collect::<Vec<_>>())
+    }).transpose()?;
+    let gateway = if gateway_ready {
+        let node_port = proof["node_port"].as_i64().filter(|port| (30000..=32767).contains(port))
+            .context("invalid managed Gateway NodePort")? as i32;
+        let workers = proof["workers"].as_array().filter(|items| items.len() <= 32)
+            .context("invalid managed Gateway worker evidence")?;
+        Some((node_port, Value::Array(workers.clone())))
+    } else {
+        None
+    };
     let subnets: Vec<_> = settings.worker_subnets.iter().copied().collect();
     task::spawn_blocking(move || -> Result<()> {
         let mut db = crate::storage::connect()?;
@@ -67,11 +121,19 @@ async fn refresh(settings: &Settings) -> Result<()> {
              JOIN vmotter.vks_control_plane_hosts h ON h.id=r.host_id
              WHERE c.id=$1 AND c.desired_state='present' AND c.observed_state='ready'
                AND c.generation=$2 AND c.web_hostname=$3 AND c.control_plane_ca_fingerprint=$4
-               AND h.state='eligible' AND h.revision=$5 AND h.machine_id=$6 FOR SHARE OF c,h",
+               AND h.state='eligible' AND h.revision=$5 AND h.machine_id=$6 AND c.web_checked_at=$7::text::timestamptz FOR UPDATE OF c FOR SHARE OF h",
             &[&cluster,&work["generation"].as_i64(),&work["web_hostname"].as_str(),&ca,
-              &work["host_revision"].as_i64(),&work["machine_id"].as_str().context("missing host machine ID")?.parse::<Uuid>()?],
+              &work["host_revision"].as_i64(),&work["machine_id"].as_str().context("missing host machine ID")?.parse::<Uuid>()?,&checked_at],
         )?;
         if identity.is_none() { return Ok(()) }
+        if let Some(aliases) = aliases {
+            let generation = work["generation"].as_i64().context("missing cluster generation")?;
+            reconcile_alias_requests(&mut tx, cluster, generation, &aliases)?;
+        }
+        let Some((node_port, workers)) = gateway else {
+            tx.commit()?;
+            return Ok(());
+        };
         tx.execute("UPDATE vmotter.vks_web_targets SET observed_until=0 WHERE cluster_id=$1",&[&cluster])?;
         tx.execute(
             "INSERT INTO vmotter.vks_web_targets(port_id,cluster_id,generation,vm_id,node_uid,node_port,observed_until)
@@ -93,6 +155,36 @@ async fn refresh(settings: &Settings) -> Result<()> {
         tx.commit()?;
         Ok(())
     }).await??;
+    Ok(())
+}
+
+fn reconcile_alias_requests(
+    tx: &mut postgres::Transaction<'_>,
+    cluster: Uuid,
+    generation: i64,
+    aliases: &[AliasRequest],
+) -> Result<()> {
+    let snapshot = serde_json::to_value(aliases)?;
+    tx.execute(
+        "DELETE FROM vmotter.vks_web_alias_requests a WHERE a.cluster_id=$1
+         AND NOT EXISTS (
+            SELECT 1 FROM jsonb_to_recordset($2::jsonb) AS r(hostname text, uid uuid)
+            WHERE r.hostname=a.hostname AND r.uid=a.route_uid
+         )",
+        &[&cluster, &snapshot],
+    )?;
+    tx.execute(
+        "INSERT INTO vmotter.vks_web_alias_requests
+            (cluster_id,hostname,cluster_generation,route_uid,route_name,route_generation,observed_until)
+         SELECT $1,hostname,$2,uid,name,generation,clock_timestamp()+interval '90 seconds'
+         FROM jsonb_to_recordset($3::jsonb) AS r(hostname text,uid uuid,name text,generation bigint)
+         ON CONFLICT (cluster_id,hostname,route_uid) DO UPDATE SET
+            cluster_generation=excluded.cluster_generation,route_name=excluded.route_name,
+            route_generation=excluded.route_generation,observed_until=excluded.observed_until,
+                ownership_challenge=CASE WHEN vks_web_alias_requests.cluster_generation=excluded.cluster_generation
+                    THEN vks_web_alias_requests.ownership_challenge ELSE gen_random_uuid() END",
+        &[&cluster, &generation, &snapshot],
+    )?;
     Ok(())
 }
 
@@ -131,4 +223,70 @@ pub(super) fn routes(settings: &Settings, observed: u64) -> Result<Routes> {
         }
     }
     Ok((pools.into_values().collect(),approvals))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alias_claims_exclude_reserved_names_and_addresses() {
+        let mut claim = AliasRequest {
+            uid: Uuid::new_v4(),
+            name: "tenant".into(),
+            hostname: "app.example.net".into(),
+            generation: 1,
+        };
+        assert!(claim.valid("api.example.org", "web.example.org"));
+        for name in ["*.example.net", "api.example.org", "test.web.example.org", "127.0.0.1",
+                     "foo.internal", "example", "foo..example.net"] {
+            claim.hostname = name.into();
+            assert!(!claim.valid("api.example.org", "web.example.org"), "{name}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn alias_snapshots_track_route_recreation_and_allow_unverified_competition() -> Result<()> {
+        crate::storage::initialize()?;
+        let mut db = crate::storage::connect()?;
+        let mut tx = db.transaction()?;
+        let mut cluster = || -> Result<Uuid> {
+            Ok(tx.query_one(
+                "INSERT INTO vmotter.vks_clusters(kind,name,desired_state)
+                 VALUES ('observe_only','alias-fixture','present') RETURNING id",
+                &[],
+            )?.get(0))
+        };
+        let first = cluster()?;
+        let second = cluster()?;
+        let mut request = AliasRequest {
+            uid: Uuid::new_v4(),
+            name: "app".into(),
+            hostname: "app.example.net".into(),
+            generation: 1,
+        };
+        let previous = request.uid;
+        reconcile_alias_requests(&mut tx, first, 1, std::slice::from_ref(&request))?;
+        let challenge = |tx: &mut postgres::Transaction<'_>, cluster| -> Result<Uuid> {
+            Ok(tx.query_one(
+                "SELECT ownership_challenge FROM vmotter.vks_web_alias_requests WHERE cluster_id=$1",
+                &[&cluster],
+            )?.get(0))
+        };
+        let issued = challenge(&mut tx, first)?;
+        reconcile_alias_requests(&mut tx, first, 1, std::slice::from_ref(&request))?;
+        assert_eq!(issued, challenge(&mut tx, first)?);
+        reconcile_alias_requests(&mut tx, first, 2, std::slice::from_ref(&request))?;
+        assert_ne!(issued, challenge(&mut tx, first)?);
+        request.uid = Uuid::new_v4();
+        reconcile_alias_requests(&mut tx, second, 1, std::slice::from_ref(&request))?;
+        reconcile_alias_requests(&mut tx, first, 2, std::slice::from_ref(&request))?;
+        assert_eq!(tx.query_one("SELECT count(*) FROM vmotter.vks_web_alias_requests", &[])?.get::<_, i64>(0), 2);
+        assert_eq!(tx.query_one("SELECT count(*) FROM vmotter.vks_web_alias_requests WHERE route_uid=$1",
+            &[&previous])?.get::<_, i64>(0), 0);
+        reconcile_alias_requests(&mut tx, first, 2, &[])?;
+        assert_eq!(tx.query_one("SELECT cluster_id FROM vmotter.vks_web_alias_requests", &[])?.get::<_, Uuid>(0), second);
+        Ok(())
+    }
 }

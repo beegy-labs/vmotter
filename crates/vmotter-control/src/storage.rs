@@ -63,6 +63,9 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/105_dedicated_compute_preflight.sql")))?;
     transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/106_dedicated_compute_api_preflight.sql")))?;
     transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/107_vks_control_plane_zone_quota.sql")))?;
+    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/108_vks_web_alias_requests.sql")))?;
+    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/109_vks_web_alias_dns.sql")))?;
+    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/110_vks_web_alias_targets.sql")))?;
 
 
 

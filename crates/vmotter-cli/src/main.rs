@@ -163,6 +163,11 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Route customer HTTPS names to verified VKS Gateways
+    EdgeWebAlias {
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Reconcile Nginx and nftables rules from the VMOtter controller
     Edge {
         #[arg(long)]
@@ -372,6 +377,7 @@ fn main() -> Result<()> {
             serde_json::json!(available_kib.saturating_mul(1024))
         }
         Command::EdgeSsh { config } => return vmotter_edge::serve_ssh(&config),
+        Command::EdgeWebAlias { config } => return vmotter_edge::serve_web_alias(&config),
         Command::Edge {
             config,
             token_file,

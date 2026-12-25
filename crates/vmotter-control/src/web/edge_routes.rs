@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 fn require_edge_token(app: &App, headers: &HeaderMap) -> Result<(), ApiError> {
     let valid = app
@@ -321,6 +322,12 @@ pub(super) async fn edge_policy(
     for pool in &mut policy.load_balancers {
         pool.resource_id = identities.get(&pool.hostname).copied();
     }
+    let supports_aliases = headers.get("x-vmotter-web-aliases").is_some_and(|value| value == "1");
+    let alias_addresses: BTreeSet<std::net::IpAddr> = headers.get("x-vmotter-web-alias-addresses")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').map(str::parse).collect::<std::result::Result<_,_>>().ok())
+        .unwrap_or_default();
+
     let mut gateway_offer = None;
     if supports_gateway {
         match project_gateway::routes(&app, &leases, observed_at, supports_managed_subnets).await {
@@ -343,6 +350,28 @@ pub(super) async fn edge_policy(
                 policy.target_subnets.extend(approvals.into_iter().filter(|(socket, _)| {
                     policy.load_balancers[manual_count..].iter().any(|pool| pool.targets.contains(socket))
                 }));
+                if supports_aliases && direct_https && supports_managed_subnets && supports_managed_dhcp
+                    && let Some(settings) = app.config.managed_vks_executor.as_ref()
+                    && !alias_addresses.is_empty()
+                    && alias_addresses == settings.web_alias_edge_addresses
+                {
+                    let subnets: BTreeSet<_> = settings.worker_subnets.iter().copied()
+                        .filter(|id| policy.managed_dhcp.contains_key(id)).collect();
+                    let limit = vmotter_edge::MAX_ROUTES.saturating_sub(
+                        policy.http.len()+policy.tcp.len()+policy.load_balancers.len());
+                    let reserved: BTreeSet<_> = policy.http.iter().map(|route| route.hostname.clone())
+                        .chain(policy.load_balancers.iter().map(|pool| pool.hostname.clone())).collect();
+                    match task::spawn_blocking(move || super::vks_web_dns::routes(&subnets, observed_at, limit)).await {
+                        Ok(Ok(aliases)) => for (route, subnet) in aliases {
+                            if !reserved.contains(&route.hostname) && !gateway_hostname(&app.config, &route.hostname) {
+                                policy.target_subnets.insert(route.target, subnet);
+                                policy.web_aliases.push(route);
+                            }
+                        },
+                        Ok(Err(error)) => eprintln!("VMOtter VKS web alias routes: {error:#}"),
+                        Err(error) => eprintln!("VMOtter VKS web alias route task: {error}"),
+                    }
+                }
                 if app.config.project_gateway.is_some()
                     || app.config.managed_vks_executor.as_ref().is_some_and(|s| !s.worker_subnets.is_empty())
                 {
@@ -384,7 +413,7 @@ pub(super) async fn edge_policy(
     };
     if matching_listener {
         let limit = vmotter_edge::MAX_ROUTES
-            .saturating_sub(policy.http.len() + policy.tcp.len() + policy.load_balancers.len());
+            .saturating_sub(policy.http.len() + policy.tcp.len() + policy.load_balancers.len() + policy.web_aliases.len());
         match task::spawn_blocking(move || super::public_ssh::routes(&leases, observed_at)).await {
             Ok(Ok(routes)) => {
                 for (vm, route) in routes.into_iter().take(limit) {
@@ -435,7 +464,7 @@ pub(super) async fn edge_policy(
                 .filter(std::net::Ipv4Addr::is_private).take(vmotter_edge::MAX_ROUTES)
                 .map(|ip| ip.to_string()).collect::<Vec<_>>()).unwrap_or_default();
         let remaining = vmotter_edge::MAX_ROUTES.saturating_sub(
-            policy.http.len()+policy.tcp.len()+policy.load_balancers.len()+policy.ssh_tls.len());
+            policy.http.len()+policy.tcp.len()+policy.load_balancers.len()+policy.ssh_tls.len()+policy.web_aliases.len());
         if remaining>0 && !upstreams.is_empty() {
             let route_suffix = suffix.clone();
             let route_upstreams = upstreams.clone();

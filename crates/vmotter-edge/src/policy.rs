@@ -26,6 +26,7 @@ impl Policy {
             .chain(self.tcp.iter().map(|route| route.target))
             .chain(self.ssh_tls.iter().map(|route| route.target))
             .chain(self.kubernetes_tls.iter().map(|route| route.target))
+            .chain(self.web_aliases.iter().map(|route| route.target))
             .chain(
                 self.load_balancers
                     .iter()
@@ -47,6 +48,7 @@ impl Policy {
                 + self.load_balancers.len()
                 + self.ssh_tls.len()
                 + self.kubernetes_tls.len()
+                + self.web_aliases.len()
                 <= MAX_ROUTES,
             "too many edge routes"
         );
@@ -122,6 +124,26 @@ impl Policy {
                 pool.hostname
             );
         }
+        let mut alias_identities = std::collections::BTreeMap::new();
+        let mut alias_targets = BTreeSet::new();
+        for route in &self.web_aliases {
+            let identity = (route.route_uid, route.cluster_generation, route.route_generation);
+            let same_owner = match alias_identities.insert(&route.hostname, identity) {
+                Some(previous) => previous == identity,
+                None => hostnames.insert(&route.hostname),
+            };
+            ensure!(config.web_aliases
+                && valid_hostname(&route.hostname) && route.hostname.contains('.')
+                && same_owner
+                && alias_targets.insert((&route.hostname, route.target))
+                && !route.route_uid.is_nil() && !route.port_id.is_nil()
+                && !route.vm_id.is_nil() && !route.node_uid.is_nil()
+                && route.cluster_generation>0 && route.route_generation>0
+                && (30000..=32767).contains(&route.target.port())
+                && self.target_subnets.contains_key(&route.target)
+                && self.allows_target(config,route.target)
+                && route.validity.valid(), "invalid or conflicting VKS web alias");
+        }
         let mut kubernetes_hosts = BTreeSet::new();
         for route in &self.kubernetes_tls {
             ensure!(
@@ -155,6 +177,8 @@ impl Policy {
                 tcp.public.port() != 0
                     && !(config.kubernetes_tls.is_some() && tcp.public.port() == KUBERNETES_API_PORT)
                     && !(config.ssh_version_listen.is_some() && tcp.public.port() == 22)
+                    && !(config.web_aliases && [super::web_alias::LEGACY_PORT,super::web_alias::PROXY_PORT]
+                        .contains(&tcp.public.port()))
                     && config.public_addresses.contains(tcp.public.ip())
                     && config.https.as_ref().is_none_or(|tls| {
                         tls.listen.port() != tcp.public.port()
@@ -195,9 +219,16 @@ impl Policy {
             config.listen
         );
         let (public_tls, require_sni) = if let Some(tls) = &config.https {
-            let web_listen = tls.listen;
+            let web_listen = if config.web_aliases {
+                format!("127.0.0.1:{} ssl proxy_protocol", super::web_alias::LEGACY_PORT)
+            } else {
+                format!("{} ssl", tls.listen)
+            };
+            if config.web_aliases {
+                result.push_str("  set_real_ip_from 127.0.0.1; real_ip_header proxy_protocol;\n");
+            }
             result.push_str(&format!(
-                "  ssl_certificate {}; ssl_certificate_key {}; ssl_protocols TLSv1.2 TLSv1.3;\n  map $https $vmotter_tls_host {{ default $host; on $vmotter_https_name; }}\n  server {{ listen {} ssl default_server; return 404; }}\n",
+                "  ssl_certificate {}; ssl_certificate_key {}; ssl_protocols TLSv1.2 TLSv1.3;\n  map $https $vmotter_tls_host {{ default $host; on $vmotter_https_name; }}\n  server {{ listen {} default_server; return 404; }}\n",
                 tls.certificate.display(), tls.key.display(), web_listen,
             ));
             result.push_str("  map $ssl_server_name $vmotter_https_name { default \"\";");
@@ -206,7 +237,7 @@ impl Policy {
             }
             result.push_str(" }\n");
             (
-                format!("listen {web_listen} ssl; "),
+                format!("listen {web_listen}; "),
                 "if ($host != $vmotter_tls_host) { return 421; } ",
             )
         } else {
@@ -303,12 +334,23 @@ impl Policy {
         if config.kubernetes.is_some()
             || config.ssh_tls.is_some()
             || config.kubernetes_tls.is_some()
+            || config.web_aliases
         {
             result.insert_str(
                 0,
                 "load_module /usr/lib/nginx/modules/ngx_stream_module.so;\n",
             );
             result.push_str("stream {\n");
+            if config.web_aliases && let Some(tls) = &config.https {
+                let legacy = super::web_alias::LEGACY_PORT;
+                let alias = super::web_alias::PROXY_PORT;
+                result.push_str(&format!("  map $ssl_preread_server_name $vmotter_web {{ default 127.0.0.1:{legacy};\n"));
+                for hostname in self.web_aliases.iter().map(|route| &route.hostname).collect::<BTreeSet<_>>() {
+                    result.push_str(&format!("    {hostname} 127.0.0.1:{alias};\n"));
+                }
+                result.push_str(&format!("  }}\n  server {{ listen {}; ssl_preread on; preread_timeout 5s; proxy_protocol on; proxy_connect_timeout 5s; proxy_pass $vmotter_web; }}\n",tls.listen));
+            }
+
             let shared_kubernetes = config.kubernetes.as_ref().filter(|proxy| {
                 config.kubernetes_tls.is_some() && proxy.listen.port() == KUBERNETES_API_PORT
             });
