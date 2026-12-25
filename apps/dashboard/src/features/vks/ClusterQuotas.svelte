@@ -8,15 +8,26 @@
   let error = $state('');
   let dialog;
   let globalQuota = $derived(report?.policies.find(row => row.scope === 'global'));
-  let scope = $state('project');
+  let policies = $derived(report?.policies ?? []);
+  let zones = $derived(policies.filter(row => row.scope === 'zone' && row.target));
+  let users = $derived(policies.filter(row => row.scope === 'user' && row.target));
+  let userDefault = $derived(policies.find(row => row.scope === 'user' && !row.target));
+  let zoneDefault = $derived(policies.find(row => row.scope === 'zone' && !row.target));
+  let legacy = $derived(policies.filter(row => isLegacy(row) && row.configured_maximum != null));
   let search = $state('');
   let editing = $state(null);
   let maximum = $state('');
   let reason = $state('');
-  let visible = $derived((report?.policies ?? []).filter(row =>
-    row.scope !== 'global' && (!scope || row.scope === scope) && (!search.trim() ||
-      [row.label, row.target, row.parent].some(value => value?.toLowerCase().includes(search.trim().toLowerCase())))
-  ));
+  let visibleUsers = $derived(users.filter(row => label(row).toLowerCase().includes(search.trim().toLowerCase())));
+
+  function isLegacy(row) {
+    return ['region', 'project', 'vpc'].includes(row.scope);
+  }
+
+  function findPolicy(change) {
+    return policies.find(row => row.scope === change.scope && row.target === change.target);
+  }
+
   let newValue = $derived(maximum === '' || maximum === undefined ? null : Number(maximum));
   let valid = $derived(editing && reason.trim() && (newValue === null
     ? editing.scope !== 'global' : Number.isSafeInteger(newValue) && newValue >= 0));
@@ -26,7 +37,10 @@
   let occupied = $derived(editing?.reserved == null ? null : editing.reserved + editing.in_use + editing.reclaiming);
 
   function label(row) {
-    return row.target ? row.label ?? row.target : t(row.scope === 'global' ? 'System-wide' : 'Scope default');
+    if (row.target) return row.label ?? row.target;
+    if (row.scope === 'zone') return t('Default per zone');
+    if (row.scope === 'user') return t('Default per user');
+    return t(row.scope === 'global' ? 'System-wide' : 'Scope default');
   }
 
   async function load() {
@@ -50,11 +64,6 @@
     error = '';
     await tick();
     dialog.showModal();
-  }
-
-  function restore(change) {
-    const current = report.policies.find(row => row.scope === change.scope && row.target === change.target);
-    if (current) edit(current, change.old_maximum);
   }
 
   async function save(event) {
@@ -82,6 +91,37 @@
   onMount(() => { void load(); });
 </script>
 
+{#snippet limitRow(row)}
+  <div class="target">
+    <div>
+      <strong>{#if isLegacy(row)}{t(scopes[row.scope])} · {/if}{label(row)}</strong>
+      {#if row.parent}<small>{row.parent}</small>{/if}
+      {#if row.target}
+        <small>{t('In use')} {row.in_use}
+          {#if row.reserved} · {t('Reserved')} {row.reserved}{/if}
+          {#if row.reclaiming} · {t('Reclaiming')} {row.reclaiming}{/if}
+        </small>
+      {/if}
+    </div>
+    <div>
+      {#if row.maximum != null}
+        {t('Maximum clusters')} <b>{row.maximum}</b>
+        {#if row.configured_maximum == null}<small>{t('Scope default')}</small>{/if}
+      {:else}
+        {t('No separate limit')}
+      {/if}
+      {#if row.remaining != null}
+        <small>{t('Quota remaining')} <b>{row.remaining}</b></small>
+      {/if}
+      {#if row.over_limit}<strong class="error">{t('Over limit')} {row.over_limit}</strong>{/if}
+    </div>
+    <button type="button" class="secondary" disabled={busy || (row.target && !row.label)}
+      onclick={() => edit(row, isLegacy(row) ? null : row.configured_maximum)}>
+      {t(isLegacy(row) ? 'Remove limit' : 'Edit')}
+    </button>
+  </div>
+{/snippet}
+
 <section class="panel" aria-busy={busy}>
   <div class="panel-heading">
     <h2>{t('VKS cluster quotas')}</h2>
@@ -89,10 +129,35 @@
   </div>
   {#if error && !editing}<p class="error report-text" role="alert">{error}</p>{/if}
   {#if globalQuota}
+    <section class="report-text">
+      <h3>{t(report.zone_accounting === 'control_plane' ? 'Control plane limits per zone' : 'Cluster limits per zone')}</h3>
+      <p class="muted">{t(report.zone_accounting === 'control_plane'
+        ? 'Each cluster counts in its control plane zone, including during reservation and reclamation.'
+        : 'Each cluster counts once in every zone it uses. Reservations and pending releases count toward usage.')}</p>
+      {#if zoneDefault}{@render limitRow(zoneDefault)}{/if}
+      {#each zones as row (row.target)}
+        {@render limitRow(row)}
+      {:else}
+        <p class="muted">{t('No zones registered.')}</p>
+      {/each}
+    </section>
+    <section class="report-text">
+      <h3>{t('Cluster limits per user')}</h3>
+      <p class="muted">{t('Each user shares available capacity. Individual limits override the user default.')}</p>
+      {#if userDefault}{@render limitRow(userDefault)}{/if}
+      {#if users.length > 5 || search}
+        <label>{t('Search targets')} <input type="search" bind:value={search} /></label>
+      {/if}
+      {#each visibleUsers as row (row.target)}
+        {@render limitRow(row)}
+      {:else}
+        <p class="muted">{t('No matching quota targets.')}</p>
+      {/each}
+    </section>
     <div class="overview">
       <div>{t('System limit')}<strong>{globalQuota.maximum}</strong></div>
       <div>{t('In use')}<strong>{globalQuota.in_use}</strong></div>
-      <div>{t('Remaining')}<strong>{globalQuota.remaining}</strong></div>
+      <div>{t('Quota remaining')}<strong>{globalQuota.remaining}</strong></div>
       <button type="button" disabled={busy} onclick={() => edit(globalQuota)}>{t('Edit limit')}</button>
     </div>
     {#if globalQuota.reserved || globalQuota.reclaiming || globalQuota.over_limit}
@@ -101,59 +166,27 @@
         {#if globalQuota.over_limit}<strong class="error">{t('Over limit')} {globalQuota.over_limit}</strong>{/if}
       </p>
     {/if}
-    <details class="report-text">
-      <summary>{t('Limits by scope')}</summary>
-      <div class="controls">
-        <label>{t('Scope')}
-          <select bind:value={scope} onchange={() => { search = ''; }}>
-            <option value="">{t('All')}</option>
-            {#each Object.entries(scopes) as [id, name] (id)}
-              {#if id !== 'global'}<option value={id}>{t(name)}</option>{/if}
-            {/each}
-          </select>
-        </label>
-        <label>{t('Search targets')} <input type="search" bind:value={search} /></label>
-      </div>
-      {#each visible as row (row.scope + ':' + row.target)}
-        <div class="target">
-          <div>
-            <strong>{#if !scope}{t(scopes[row.scope])} · {/if}{label(row)}</strong>
-            {#if row.parent}<div class="muted">{row.parent}</div>{/if}
-            {#if row.target}
-              <div class="muted">
-                {t('In use')} {row.in_use}
-                {#if row.reserved} · {t('Reserved')} {row.reserved}{/if}
-                {#if row.reclaiming} · {t('Reclaiming')} {row.reclaiming}{/if}
-                {#if row.remaining != null} · {t('Remaining')} {row.remaining}{/if}
-              </div>
-            {/if}
-          </div>
-          <div>
-            {#if row.maximum == null}{t('No separate limit')}
-            {:else}
-              {t('Maximum clusters')} {row.maximum}
-              {#if row.configured_maximum == null}<div class="muted">{t('Inherited')}</div>{/if}
-              {#if row.over_limit}<div class="error">{t('Over limit')} {row.over_limit}</div>{/if}
-            {/if}
-          </div>
-          <button type="button" class="secondary" disabled={busy || (row.target && !row.label)}
-            onclick={() => edit(row)}>{t('Edit')}</button>
-        </div>
-      {:else}
-        <p class="empty">{t('No matching quota targets.')}</p>
-      {/each}
-    </details>
+    {#if legacy.length}
+      <details class="report-text" open={legacy.some(row => row.over_limit || row.remaining === 0)}>
+        <summary>{t('Additional limits still enforced')} · {legacy.length}</summary>
+        {#each legacy as row (row.scope + ':' + row.target)}{@render limitRow(row)}{/each}
+      </details>
+    {/if}
     {#if report.changes.length}
       <details class="report-text">
         <summary>{t('Quota change history')}</summary>
         <ul>
           {#each report.changes as change (change.revision)}
+            {@const current = findPolicy(change)}
+            {@const actor = users.find(user => user.target === change.actor_id)}
             <li>
-              {new Date(change.changed_at).toLocaleString()} · {t(scopes[change.scope])}
-              {#if change.scope !== 'global'} · {change.target || t('Scope default')}{/if}
+              <strong>{t(scopes[change.scope])}{#if change.scope !== 'global'} · {current ? label(current) : change.target}{/if}</strong>
               · {change.old_maximum ?? t('Inherited')} → {change.new_maximum ?? t('Inherited')}
-              · {change.actor_id} · {change.reason}
-              <button type="button" class="secondary" disabled={busy} onclick={() => restore(change)}>{t('Restore previous value')}</button>
+              <small>{new Date(change.changed_at).toLocaleString()} · {actor?.label ?? change.actor_id} · {change.reason}</small>
+              {#if current && !isLegacy(current)}
+                <button type="button" class="secondary" disabled={busy || (current.target && !current.label)}
+                  onclick={() => edit(current, change.old_maximum)}>{t('Restore previous value')}</button>
+              {/if}
             </li>
           {/each}
         </ul>
@@ -170,15 +203,20 @@
     <form onsubmit={save}>
       <h2 id="quota-title">{t(scopes[editing.scope])}{#if editing.scope !== 'global'} · {label(editing)}{/if}</h2>
       {#if editing.updated_at}<small class="muted">{t('Updated')} · {new Date(editing.updated_at).toLocaleString()}</small>{/if}
-      <label>{t('Maximum clusters')}
-        <input type="number" min="0" step="1" required={editing.scope === 'global'} bind:value={maximum} />
-      </label>
-      {#if editing.scope !== 'global'}<small class="muted">{t('Leave blank to remove this limit. Other limits still apply.')}</small>{/if}
+      {#if editing.parent}<small>{editing.parent}</small>{/if}
+      {#if isLegacy(editing)}
+        <strong>{t('Remove limit')}</strong>
+      {:else}
+        <label>{t('Maximum clusters')}
+          <input type="number" min="0" step="1" required={editing.scope === 'global'} bind:value={maximum} />
+        </label>
+        {#if editing.scope !== 'global'}<small class="muted">{t('Leave blank to remove this limit. Other limits still apply.')}</small>{/if}
+      {/if}
       <label>{t('Reason')} <input type="text" maxlength="512" required bind:value={reason} /></label>
       <p class="muted" aria-live="polite">
         {t('Maximum clusters')} · {editing.maximum ?? t('No separate limit')} → {effective ?? t('No separate limit')}
         {#if effective != null && occupied !== null}
-          · {t('Remaining')} {Math.max(0, effective - occupied)}
+          · {t('Quota remaining')} {Math.max(0, effective - occupied)}
           {#if occupied > effective}<strong class="error">{t('Over limit')} {occupied - effective}</strong>{/if}
         {/if}
       </p>
@@ -192,14 +230,19 @@
 </dialog>
 
 <style>
-  .overview, .controls, .target { display: flex; flex-wrap: wrap; gap: .8rem; align-items: center; }
-  .overview { padding: 1.2rem 1rem; color: var(--muted); }
+  .overview, .target { display: flex; flex-wrap: wrap; gap: .8rem; align-items: center; }
+  .overview { border-top: 1px solid var(--line); padding: 1.2rem 1rem; color: var(--muted); }
   .overview div { flex: 1; }
   .overview strong { display: block; font-size: 1.5rem; color: var(--accent); }
-  .controls { padding-block: 1rem; align-items: end; }
+  h3 { margin: 0; font-size: 1rem; }
+  .report-text p { margin: .3rem 0 .85rem; }
+  section.report-text { border-top: 1px solid var(--line); }
+  small { display: block; color: var(--muted); }
+  .target b { color: var(--accent); }
+  summary { padding-block: .55rem; }
   label { display: grid; gap: .35rem; min-width: 0; }
-  input, select { width: 100%; min-width: 0; }
-  .controls label:last-child { flex: 1 1 12rem; }
+  input { width: 100%; min-width: 0; }
+  .report-text label { margin-block: .8rem; }
   .target, details { border-top: 1px solid var(--line); }
   .target { padding-block: .8rem; }
   .target > div:first-child { flex: 1 1 10rem; }
