@@ -37,6 +37,7 @@ pub struct Job {
     pub(crate) template_id: Option<Uuid>,
     pub(crate) worker_release_id: Option<String>,
     pub(crate) worker_group_id: Option<String>,
+    pub(crate) managed_vks_worker_id: Option<Uuid>,
     pub(crate) monitoring_slot: Option<i32>,
     pub(crate) network_port_id: Option<Uuid>,
     pub(crate) ssh_tls_enabled: bool,
@@ -110,6 +111,7 @@ impl From<Row> for Job {
             template_id: row.get("template_id"),
             worker_release_id: row.get("worker_release_id"),
             worker_group_id: row.get("worker_group_id"),
+            managed_vks_worker_id: row.get("managed_vks_worker_id"),
             monitoring_slot: row.get("monitoring_slot"),
             network_port_id: row.get("network_port_id"),
             ssh_tls_enabled: row.get("ssh_tls_enabled"),
@@ -304,7 +306,7 @@ pub(crate) fn queue_sized_in(
         &[&request_id],
     )?);
     ensure!(
-        job.project_id == project && job.automatic == automatic
+        job.managed_vks_worker_id.is_none() && job.project_id == project && job.automatic == automatic
             && (automatic || job.host == host)
             && job.name == name
             && job.image == image
@@ -330,7 +332,7 @@ pub(crate) fn queue_sized_in(
 pub(crate) fn get_by_request(request_id: Uuid) -> Result<Option<Job>> {
     Ok(connect()?
         .query_opt(
-            "SELECT * FROM vmotter.jobs WHERE request_id = $1",
+            "SELECT * FROM vmotter.jobs WHERE request_id = $1 AND managed_vks_worker_id IS NULL",
             &[&request_id],
         )?
         .map(Job::from))
@@ -360,7 +362,8 @@ pub(crate) struct JobClaim {
 pub(crate) fn get_in_project(id: Uuid, project: &str) -> Result<Option<Job>> {
     Ok(connect()?
         .query_opt(
-            "SELECT * FROM vmotter.jobs WHERE id=$1 AND project_id=$2",
+            "SELECT * FROM vmotter.jobs WHERE id=$1 AND project_id=$2 AND managed_vks_worker_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM vmotter.vks_internal_master_vms vm WHERE vm.job_id=jobs.id)",
             &[&id, &project],
         )?
         .map(Job::from))
@@ -395,7 +398,7 @@ pub(crate) fn claim_creation(id: Uuid) -> Result<Option<JobClaim>> {
 
 /// Return the oldest available job, giving eligible deletions precedence.
 /// The session used to claim the job stays alive until dispatch finishes.
-pub(crate) fn claim_next() -> Result<Option<JobClaim>> {
+pub(crate) fn claim_next(allow_managed: bool) -> Result<Option<JobClaim>> {
     let mut client = connect()?;
     let mut cursor: Option<(i32, SystemTime, Uuid)> = None;
     loop {
@@ -405,15 +408,21 @@ pub(crate) fn claim_next() -> Result<Option<JobClaim>> {
         };
         let pending = client.query(
             "SELECT priority,created_at,id FROM (
-                 SELECT 0 AS priority,created_at,id FROM vmotter.ready_deletions
+                 SELECT 0 AS priority,ready.created_at,ready.id FROM vmotter.ready_deletions ready
+                 JOIN vmotter.jobs j ON j.id=ready.id WHERE j.managed_vks_worker_id IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM vmotter.vks_internal_master_vms vm WHERE vm.job_id=j.id)
+                 UNION ALL
+                 SELECT 0 AS priority,created_at,id FROM vmotter.ready_vks_internal_master_deletions
+                 UNION ALL
+                 SELECT 0 AS priority,created_at,id FROM vmotter.ready_vks_worker_deletions WHERE $4
                  UNION ALL
                  SELECT 1 AS priority,j.created_at,j.id FROM vmotter.jobs j
-                 WHERE j.status IN ('queued','running')
+                 WHERE j.status IN ('queued','running') AND ($4 OR j.managed_vks_worker_id IS NULL)
                    AND (j.monitoring_slot IS NULL OR EXISTS (
                         SELECT 1 FROM vmotter.monitoring m WHERE m.region=j.dns_region AND m.vm_count>=j.monitoring_slot))
              ) work WHERE $1::integer IS NULL OR (priority,created_at,id)>($1,$2,$3)
              ORDER BY priority,created_at,id LIMIT 32",
-            &[&priority, &created, &id],
+            &[&priority, &created, &id, &allow_managed],
         )?;
         if pending.is_empty() {
             return Ok(None);
@@ -443,6 +452,10 @@ pub(crate) fn dispatch(
         mut client,
     } = claim;
     ensure!(!deletion, "wrong operation for the provisioning queue");
+    client.query_one(
+        "SELECT set_config('vmotter.vks_vm_dispatch',$1,false)",
+        &[&id.to_string()],
+    )?;
     let Some(mut job) = client
         .query_opt(
             "UPDATE vmotter.jobs SET status='running',error=NULL,creation_attempts=creation_attempts+1,
@@ -480,6 +493,13 @@ pub(crate) fn dispatch(
         "UPDATE vmotter.jobs SET status=$2,result=$3,error=$4,last_finished_at=clock_timestamp() WHERE id=$1",
         &[&id, &status, &result, &failure],
     )?;
+    if let Some(reservation) = job.managed_vks_worker_id {
+        let next = if result.is_some() { "joining" } else { "failed" };
+        transaction.execute(
+            "UPDATE vmotter.vks_worker_reservations SET state=$2 WHERE id=$1 AND state='provisioning'",
+            &[&reservation, &next],
+        )?;
+    }
     transaction.commit()?;
     Ok(())
 }
@@ -504,7 +524,7 @@ pub(crate) fn retry(id: Uuid) -> Result<Option<Job>> {
         .get(0);
     if locked {
         transaction.execute(
-            "UPDATE vmotter.jobs SET status = 'queued' WHERE id = $1 AND status <> 'succeeded'",
+            "UPDATE vmotter.jobs SET status = 'queued' WHERE id = $1 AND status <> 'succeeded' AND managed_vks_worker_id IS NULL",
             &[&id],
         )?;
     }
@@ -515,7 +535,7 @@ pub(crate) fn retry(id: Uuid) -> Result<Option<Job>> {
 pub(crate) fn set_dns_alias(id: Uuid, project: &str, alias: Option<String>) -> Result<bool> {
     let updated = connect()?.execute(
         "UPDATE vmotter.jobs SET dns_alias = $2 WHERE id = $1 AND status = 'succeeded' AND deletion_state IS NULL AND result ? 'private_mac' AND monitoring_slot IS NULL AND project_id=$3
-         AND worker_release_id IS NULL AND worker_group_id IS NULL",
+         AND managed_vks_worker_id IS NULL AND worker_release_id IS NULL AND worker_group_id IS NULL",
         &[&id, &alias, &project],
     )?;
     Ok(updated == 1)
@@ -524,7 +544,7 @@ pub(crate) fn set_dns_alias(id: Uuid, project: &str, alias: Option<String>) -> R
 pub(crate) fn list_instances() -> Result<Vec<Job>> {
     Ok(connect()?
         .query(
-            "SELECT * FROM vmotter.jobs WHERE monitoring_slot IS NULL AND status = 'succeeded' AND result ? 'id'
+            "SELECT * FROM vmotter.jobs WHERE monitoring_slot IS NULL AND managed_vks_worker_id IS NULL AND status = 'succeeded' AND result ? 'id'
          AND deletion_state IS DISTINCT FROM 'deleted' ORDER BY created_at DESC, id DESC",
             &[],
         )?
@@ -537,7 +557,8 @@ pub(crate) fn list_project_instances(project: &str, include_launches: bool) -> R
     Ok(connect()?
         .query(
             "SELECT * FROM vmotter.jobs
-             WHERE project_id=$1 AND monitoring_slot IS NULL AND worker_release_id IS NULL AND worker_group_id IS NULL
+             WHERE project_id=$1 AND monitoring_slot IS NULL AND managed_vks_worker_id IS NULL AND worker_release_id IS NULL AND worker_group_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM vmotter.vks_internal_master_vms vm WHERE vm.job_id=jobs.id)
                 AND ((status = 'succeeded' AND result ? 'id' AND deletion_state IS DISTINCT FROM 'deleted')
                 OR ($2 AND template_id IS NOT NULL AND status IN ('queued', 'running')
                     AND created_at >= now() - interval '1 day'))
@@ -560,7 +581,8 @@ pub(crate) fn request_deletion(id: Uuid, project: &str) -> Result<bool> {
     let Some(row) = tx.query_opt(
         "SELECT result->>'id', deletion_state, ssh_tls_enabled FROM vmotter.jobs
          WHERE id = $1 AND project_id=$2 AND status = 'succeeded' AND result ? 'id'
-           AND worker_release_id IS NULL AND worker_group_id IS NULL AND monitoring_slot IS NULL FOR UPDATE",
+           AND managed_vks_worker_id IS NULL AND worker_release_id IS NULL AND worker_group_id IS NULL AND monitoring_slot IS NULL
+           AND NOT EXISTS (SELECT 1 FROM vmotter.vks_internal_master_vms vm WHERE vm.job_id=jobs.id) FOR UPDATE",
         &[&id, &project],
     )?
     else {
@@ -595,7 +617,13 @@ impl std::error::Error for DeletionDeferred {}
 
 pub(crate) fn verify_ready_deletion(id: Uuid) -> Result<()> {
     let ready: bool = connect()?.query_one(
-        "SELECT EXISTS (SELECT 1 FROM vmotter.ready_deletions WHERE id=$1)", &[&id],
+        "SELECT EXISTS (
+            SELECT 1 FROM vmotter.ready_deletions ready JOIN vmotter.jobs j ON j.id=ready.id
+            WHERE ready.id=$1 AND j.managed_vks_worker_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM vmotter.vks_internal_master_vms vm WHERE vm.job_id=j.id)
+            UNION ALL SELECT 1 FROM vmotter.ready_vks_internal_master_deletions WHERE id=$1
+            UNION ALL SELECT 1 FROM vmotter.ready_vks_worker_deletions WHERE id=$1
+        )", &[&id],
     )?.get(0);
     if !ready {
         return Err(DeletionDeferred.into());
@@ -613,17 +641,23 @@ pub(crate) fn dispatch_deletion(
         mut client,
     } = claim;
     ensure!(deletion, "wrong operation for the deletion queue");
+    client.query_one("SELECT set_config('vmotter.vks_vm_dispatch',$1,false)", &[&id.to_string()])?;
     let Some(row) = client.query_opt(
         "UPDATE vmotter.jobs j SET deletion_state='running',deletion_attempts=deletion_attempts+1,
            last_started_at=clock_timestamp(),last_finished_at=NULL WHERE id=$1
-         AND EXISTS (SELECT 1 FROM vmotter.ready_deletions ready WHERE ready.id=j.id)
-         RETURNING j.*",
+         AND EXISTS (
+             SELECT 1 FROM vmotter.ready_deletions ready WHERE ready.id=j.id AND j.managed_vks_worker_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM vmotter.vks_internal_master_vms vm WHERE vm.job_id=j.id)
+             UNION ALL SELECT 1 FROM vmotter.ready_vks_internal_master_deletions WHERE ready_vks_internal_master_deletions.id=j.id
+             UNION ALL SELECT 1 FROM vmotter.ready_vks_worker_deletions ready WHERE ready.id=j.id
+         ) RETURNING j.*",
         &[&id],
     )?
     else {
         return Ok(());
     };
-    let (state, error) = match execute(&Job::from(row)) {
+    let job = Job::from(row);
+    let (state, error) = match execute(&job) {
         Ok(()) => ("deleted", None),
         Err(error) if error.is::<DeletionDeferred>() => ("queued", None),
         Err(error) => {
@@ -634,11 +668,20 @@ pub(crate) fn dispatch_deletion(
             )
         }
     };
-    client.execute(
+    let mut transaction = client.transaction()?;
+    transaction.execute(
         "UPDATE vmotter.jobs SET deletion_state=$2,deletion_error=$3,last_finished_at=clock_timestamp(),
          dns_alias = CASE WHEN $2 = 'deleted' THEN NULL ELSE dns_alias END WHERE id = $1",
         &[&id, &state, &error],
     )?;
+    if state=="deleted" && let Some(reservation) = job.managed_vks_worker_id {
+        ensure!(transaction.execute("UPDATE vmotter.vks_worker_retirements SET phase='awaiting_port',updated_at=now()
+               WHERE reservation_id=$1 AND node_drained_at IS NOT NULL AND vm_removed_at IS NOT NULL
+                 AND node_removed_at IS NOT NULL AND phase='awaiting_drain'", &[&reservation])?==1,
+               "managed worker removal evidence is incomplete");
+        transaction.execute("UPDATE vmotter.vks_worker_reservations SET state='reclaiming' WHERE id=$1", &[&reservation])?;
+    }
+    transaction.commit()?;
     Ok(())
 }
 
@@ -689,9 +732,9 @@ mod queue_tests {
         for job in &queued[..33] {
             assert!(try_lock_job(&mut holder, job.id)?);
         }
-        let claim = claim_next()?.expect("unlocked work after the first page");
+        let claim = claim_next(false)?.expect("unlocked work after the first page");
         assert_eq!(claim.id, queued[33].id);
-        assert!(claim_next()?.is_none());
+        assert!(claim_next(false)?.is_none());
         let id = claim.id;
         dispatch(claim, |_, _| Ok(serde_json::json!({"id":Uuid::new_v4()})))?;
         holder.execute(
@@ -703,7 +746,7 @@ mod queue_tests {
                  deletion_edge_generation=(SELECT generation FROM vmotter.edge_policy) WHERE id=$1",
             &[&id],
         )?;
-        let claim = claim_next()?.expect("eligible deletion");
+        let claim = claim_next(false)?.expect("eligible deletion");
         assert!(claim.deletion);
         holder.execute("UPDATE vmotter.edge_policy SET status=NULL", &[])?;
         dispatch_deletion(claim, |_| {

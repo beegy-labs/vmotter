@@ -29,6 +29,16 @@ use instances::{
     network_targets, sample_instance,
 };
 mod vks;
+mod vks_access;
+mod vks_cleanup;
+mod vks_control_plane;
+mod vks_observation;
+mod vks_patch;
+mod vks_workers;
+mod vks_worker_join;
+mod vks_web;
+mod vks_quotas;
+mod vks_retirement;
 mod vks_network;
 mod vks_project_policy;
 mod project_accounts;
@@ -48,7 +58,7 @@ mod create;
 use create::create_job;
 mod execution;
 use execution::{
-    check_monitoring_storage, delete_instance, enqueue, ensure_worker_running, retry_job, run_claim,
+    check_worker_storage, delete_instance, enqueue, ensure_worker_running, retry_job, run_claim,
 };
 mod worker_transport;
 use worker_transport::worker_command;
@@ -159,6 +169,7 @@ struct Config {
     #[serde(default)]
     edge_dhcp_subnets: std::collections::BTreeSet<Uuid>,
     vks_management_leases: Option<PathBuf>,
+    managed_vks_executor: Option<crate::vks::managed_execution::Settings>,
     #[serde(default)]
     reserved_networks: Vec<String>,
     project_gateway: Option<project_gateway::Settings>,
@@ -308,6 +319,14 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 || config.managed_subnets.keys().any(|subnet| managed_network::vks_worker(&config, *subnet) == Some(name.as_str())))
         })
     })?;
+    if let Some(settings) = &config.managed_vks_executor {
+        settings.register_worker_releases(|image| {
+            settings.worker_subnets.iter().any(|subnet| {
+                config.managed_subnets.get(subnet).and_then(|profile| config.workers.get(&profile.worker))
+                    .is_some_and(|worker| worker.management_network.is_some() && worker.images.contains_key(image))
+            })
+        })?;
+    }
     if let Some(image) = config
         .workers
         .values()
@@ -407,7 +426,9 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                     let runtime = runtime::Handle::current();
                     match task::spawn_blocking(move || -> Result<()> {
                         let _permit = permit;
-                        if let Some(claim) = jobs::claim_next()? {
+                        let allow_managed = app.config.managed_vks_executor.as_ref()
+                            .is_some_and(|settings| !settings.worker_subnets.is_empty());
+                        if let Some(claim) = jobs::claim_next(allow_managed)? {
                             run_claim(&app, &runtime, claim)?;
                         }
                         Ok(())
@@ -418,6 +439,88 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                     }
                 }
             });
+            if let Some(settings) = app.config.managed_vks_executor.clone() {
+                let node_settings = settings.clone();
+                let journal = app.observation_master.is_some();
+                task::spawn(async move { vks_observation::collect(node_settings,journal).await });
+                if settings.web_suffix.is_some() {
+                    let web_settings = settings.clone();
+                    task::spawn(async move { vks_web::observe(web_settings).await });
+                }
+                let patch_settings = settings.clone();
+                let patch_app = app.clone();
+                task::spawn(async move { vks_patch::reconcile(patch_app,patch_settings).await });
+                let access_settings = settings.clone();
+                task::spawn(async move { vks_access::reconcile_revocations(access_settings).await });
+                let retirement_settings = settings.clone();
+                let observation_settings = settings.clone();
+                let recovery_config = app.config.clone();
+                task::spawn(async move {
+                    let mut interval = crate::clock::delayed_interval(Duration::from_secs(5));
+                    loop {
+                        interval.tick().await;
+                        if let Err(error) = vks_retirement::cluster_preflight(retirement_settings.clone()).await {
+                            eprintln!("VMOtter managed VKS retirement preflight: {error:#}");
+                        }
+                    }
+                });
+                task::spawn(async move {
+                    let mut interval = crate::clock::delayed_interval(Duration::from_secs(10));
+                    loop {
+                        interval.tick().await;
+                        if let Err(error) = vks_retirement::observe_retiring_worker(&observation_settings).await {
+                            eprintln!("VMOtter managed VKS worker retirement observation: {error:#}");
+                        }
+                        if let Err(error) = vks_retirement::inspect_failed_worker(&recovery_config).await {
+                            eprintln!("VMOtter managed VKS worker storage inspection: {error:#}");
+                        }
+                    }
+                });
+                task::spawn(async move {
+                    let mut interval = crate::clock::delayed_interval(Duration::from_secs(5));
+                    loop {
+                        interval.tick().await;
+                        let settings = settings.clone();
+                        let runtime = runtime::Handle::current();
+                        match task::spawn_blocking(move || {
+                            vks_retirement::advance_ledger()?;
+                            crate::vks::managed_execution::execution_tick(&settings, &runtime)
+                        }).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => eprintln!("VMOtter managed VKS execution failed: {error:#}"),
+                            Err(error) => eprintln!("VMOtter managed VKS task failed: {error}"),
+                        }
+                    }
+                });
+            }
+            if app.config.managed_vks_executor.as_ref().is_some_and(|settings| !settings.worker_subnets.is_empty()) {
+                let vks_app = app.clone();
+                task::spawn(async move {
+                    let mut interval = crate::clock::delayed_interval(Duration::from_secs(10));
+                    loop {
+                        interval.tick().await;
+                        if let Err(error) = vks_workers::place_next(&vks_app).await {
+                            eprintln!("VMOtter managed VKS worker placement: {error:#}");
+                        }
+                    }
+                });
+            }
+            if app.config.managed_vks_executor.as_ref().is_some_and(|settings| !settings.worker_subnets.is_empty()) {
+                let join_app = app.clone();
+                task::spawn(async move {
+                    let mut interval = crate::clock::delayed_interval(Duration::from_secs(10));
+                    loop {
+                        interval.tick().await;
+                        let app = join_app.clone();
+                        let runtime = runtime::Handle::current();
+                        match task::spawn_blocking(move || vks_worker_join::tick(&app, &runtime)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => eprintln!("VMOtter managed VKS worker joining: {error:#}"),
+                            Err(error) => eprintln!("VMOtter managed VKS join task failed: {error}"),
+                        }
+                    }
+                });
+            }
             if let Some(cluster) = app.config.worker_cluster.clone()
                 .filter(|cluster| cluster.can_join() && app.managed_ssh.is_some())
             {
@@ -493,6 +596,22 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/instances/{id}/metrics", get(instance_metrics))
                 .route("/instances/{id}/history", get(instance_history::history));
             let project_compute = Router::new()
+                .route("/vks/options", get(vks_control_plane::cluster_options))
+                .route("/vks/clusters/{id}/control-plane-patches/{operation}", axum::routing::delete(vks_patch::cancel))
+                .route("/vks/clusters/{id}/control-plane-patches", get(vks_patch::list).post(vks_patch::schedule))
+                .route("/vks/clusters/{id}/operations", get(vks_control_plane::list_operations))
+                .route("/vks/clusters/{id}/operations/{operation}/retry", post(vks_control_plane::retry_preflight))
+                .route("/vks/clusters/{id}/worker-options", get(vks_workers::group_options))
+                .route("/vks/clusters", get(vks_control_plane::list_clusters).post(vks_control_plane::create_cluster))
+                .route("/vks/clusters/{id}/worker-groups", get(vks_control_plane::list_worker_groups))
+                .route("/vks/clusters/{id}/kubeconfig", post(vks_access::issue))
+                .route("/vks/clusters/{id}/credentials", get(vks_access::credentials))
+                .route("/vks/clusters/{id}/credentials/{credential}", axum::routing::delete(vks_access::revoke))
+                .route("/vks/clusters/{id}/worker-groups/{name}", axum::routing::put(vks_workers::reserve_group))
+                .route("/vks/clusters/{id}/worker-groups/{name}/rollouts/{operation}", axum::routing::delete(vks_workers::cancel_rollout))
+                .route("/vks/clusters/{id}/worker-groups/{name}/rollouts", post(vks_workers::start_rollout))
+                .route("/vks/clusters/{id}/worker-groups/{name}/scale-in", post(vks_retirement::scale_in))
+                .route("/vks/clusters/{id}/retirement", post(vks_retirement::delete_cluster))
                 .route("/worker-cluster", get(worker_cluster_status).delete(vks::delete_project_workers))
                 .route("/worker-templates",get(list_worker_templates))
                 .route("/worker-groups", get(list_groups))
@@ -554,6 +673,12 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/observation/instances/{id}", axum::routing::put(observation_modes::update))
                 .route("/settings/project-accounts/{project}", axum::routing::put(project_accounts::save).delete(project_accounts::remove))
                 .route("/settings/project-quota/{project}", get(managed_network::project_quota).put(managed_network::update_project_quota))
+                .route("/settings/vks/clusters", get(vks_control_plane::admin_inventory))
+                .route("/settings/vks/control-plane-hosts", get(vks_control_plane::list_hosts).post(vks_control_plane::register_host))
+                .route("/settings/vks/control-plane-hosts/{id}", axum::routing::put(vks_control_plane::review_host))
+                .route("/settings/vks/control-plane-hosts/{id}/return", post(vks_control_plane::return_host))
+                .route("/settings/vks/quotas", get(vks_quotas::get_quotas).put(vks_quotas::put_quota))
+                .route("/settings/vks/cleanup-report", get(vks_cleanup::get_report))
                 .route("/settings/vks-network/{subnet}", get(vks_network::manifest))
                 .route("/settings/vks-network/{subnet}/bundle", get(vks_network::bundle))
                 .route("/settings/vks-vpcs/{vpc}/bundle", get(vks_project_policy::bundle))

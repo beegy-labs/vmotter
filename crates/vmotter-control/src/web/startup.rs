@@ -25,6 +25,9 @@ pub(super) fn load_startup(config: &FilePath, dashboard: &FilePath) -> Result<St
     let config_path = std::path::absolute(config)?;
     let config: Config = serde_json::from_slice(&fs::read(&config_path)?)
         .context("read the worker configuration")?;
+    if let Some(executor) = &config.managed_vks_executor {
+        executor.validate()?;
+    }
     if let Some(settings) = &config.monitoring {
         settings.validate(&config)?;
     }
@@ -124,6 +127,15 @@ pub(super) fn load_startup(config: &FilePath, dashboard: &FilePath) -> Result<St
         dns.validate()?;
     }
     managed_network::validate(&config)?;
+    if let Some(settings) = &config.managed_vks_executor {
+        ensure!(settings.worker_subnets.iter().all(|subnet| config.managed_subnets.get(subnet)
+            .filter(|_| config.edge_dhcp_subnets.contains(subnet))
+            .and_then(|profile| config.workers.get(&profile.worker))
+            .is_some_and(|worker| worker.management_network.is_some())),
+            "managed VKS worker placement requires Edge DHCP and a dedicated management NIC");
+        ensure!(settings.web_suffix.is_none() || (edge_token.is_some() && !settings.worker_subnets.is_empty()),
+            "managed VKS web routing requires an Edge credential and approved worker subnets");
+    }
     ensure!(
         !config.ssh_version_addendum || (config.ssh_tls_port.is_none() && !config.ssh_ports.contains(&22)),
         "reserve TCP 22 exclusively for VersionAddendum and disable the SSH TLS listener"
@@ -165,6 +177,10 @@ pub(super) fn load_startup(config: &FilePath, dashboard: &FilePath) -> Result<St
         managed_ssh.is_none() || config.dns.is_some(),
         "managed SSH requires private DHCP"
     );
+    if config.managed_vks_executor.as_ref().is_some_and(|s| !s.worker_subnets.is_empty()) {
+        ensure!(managed_ssh.is_some() && config.vks_management_leases.as_ref().is_some_and(|p| p.is_absolute()),
+            "managed VKS worker joining needs managed SSH and the leased management addresses");
+    }
     if let Some(cluster) = &config.worker_cluster {
         cluster.validate()?;
         if let Some(host) = &cluster.preferred_host {

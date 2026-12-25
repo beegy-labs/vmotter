@@ -313,6 +313,12 @@ pub(super) async fn release_port(
         if tx.query_opt("SELECT id FROM vmotter.jobs WHERE network_port_id=$1", &[&id]).map_err(internal)?.is_some() {
             return Err((StatusCode::CONFLICT, "Delete the managed VM to release this port."));
         }
+        if tx.query_opt(
+            "SELECT id FROM vmotter.vks_worker_reservations WHERE port_id=$1 AND state<>'released'",
+            &[&id],
+        ).map_err(internal)?.is_some() {
+            return Err((StatusCode::CONFLICT, "A VKS worker reservation still holds this port."));
+        }
         if let Some(row) = tx.query_opt(
             "SELECT coalesce(e.state='missing' AND e.last_confirmed_at IS NOT NULL AND e.observed_at > now() - INTERVAL '90 seconds', false)
              FROM vmotter.network_port_bindings b LEFT JOIN vmotter.network_port_evidence e ON e.binding_id=b.id
@@ -524,7 +530,8 @@ pub(super) fn compile_bridge_policy(
                 )))
             ), selected AS (
                 SELECT p.id, p.address, p.mac, input.value AS interface, b.vm_id, b.node_uid,
-                       COALESCE(b.host_id <> $5::uuid,false) AS remote, j.worker_release_id IS NOT NULL AS vks
+                       COALESCE(b.host_id <> $5::uuid,false) AS remote,
+                       (j.worker_release_id IS NOT NULL OR j.managed_vks_worker_id IS NOT NULL) AS vks
                 FROM jsonb_each_text($2) input
                 JOIN vmotter.network_ports p ON p.id = input.key::uuid
                 JOIN subnet s ON s.id = p.subnet_id
@@ -572,7 +579,7 @@ pub(super) fn compile_bridge_policy(
                 JOIN subnet s ON true JOIN vmotter.vpcs v ON v.id=s.vpc_id AND v.project_id=j.project_id
                 WHERE $7 AND j.ssh_tls_enabled AND NOT p.remote AND NOT p.vks
                     AND j.status='succeeded' AND j.deletion_state IS NULL AND j.monitoring_slot IS NULL
-                    AND j.worker_group_id IS NULL AND j.worker_release_id IS NULL
+                    AND j.managed_vks_worker_id IS NULL AND j.worker_group_id IS NULL AND j.worker_release_id IS NULL
                     AND p.vm_id::text=j.result->>'id' AND j.result->>'ssh_host_key' <> ''
             )
             SELECT (SELECT count(*) FROM selected), (SELECT count(*) FROM flows),
@@ -588,16 +595,26 @@ pub(super) fn compile_bridge_policy(
                         'interface', interface, 'address', host(address), 'mac', mac,
                         'dns_label', 'p-' || replace(id::text, '-', ''), 'remote', remote, 'vks', vks
                     ) ORDER BY interface), '[]') FROM selected),
-                    'gateway_ports', (SELECT COALESCE(jsonb_agg(jsonb_build_object('destination', p.interface, 'port', $8::int,
-                        'until', CASE WHEN j.deletion_state IS NULL
-                            THEN floor(extract(epoch from statement_timestamp()))::bigint + 60 ELSE 0 END)), '[]')
+                    'gateway_ports', (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                        'destination', entry.interface, 'port', entry.port, 'until', entry.until)), '[]')
+                        FROM (
+                        SELECT p.interface,$8::int AS port,CASE WHEN j.deletion_state IS NULL
+                            THEN floor(extract(epoch from statement_timestamp()))::bigint + 60 ELSE 0 END AS until
                         FROM selected p JOIN vmotter.jobs j ON j.result->>'id'=p.vm_id::text
                         JOIN subnet s ON true JOIN vmotter.vpcs v ON v.id=s.vpc_id AND v.project_id=j.project_id
                         JOIN vmotter.worker_group g ON g.id=j.worker_group_id AND g.project_id=j.project_id
                           AND g.subnet_id=s.id AND g.subnet_worker=j.host
                         WHERE $8::int IS NOT NULL AND NOT p.remote AND j.status='succeeded'
                           AND ((j.deletion_state IS NULL AND j.worker_node_ready) OR j.deletion_state IN ('queued','running','failed'))
-                          AND j.network_port_id=p.id AND j.worker_node_uid=p.node_uid::text),
+                          AND j.network_port_id=p.id AND j.worker_node_uid=p.node_uid::text
+                        UNION ALL
+                        SELECT p.interface,t.node_port,CASE WHEN i.port_id IS NULL THEN 0 ELSE t.observed_until END
+                        FROM selected p JOIN vmotter.vks_web_targets t ON t.port_id=p.id
+                          AND t.vm_id=p.vm_id AND t.node_uid=p.node_uid
+                        LEFT JOIN vmotter.vks_web_inventory i ON i.port_id=t.port_id
+                          AND i.cluster_id=t.cluster_id AND i.generation=t.generation
+                        WHERE $7 AND NOT p.remote AND p.vks
+                        ) entry),
                     'flows', (SELECT COALESCE(jsonb_agg(flows ORDER BY source, destination, protocol, port), '[]')
                               FROM flows)
                 ) || CASE WHEN $6::text IS NOT NULL THEN jsonb_build_object('overlay_vni', subnet.vni)

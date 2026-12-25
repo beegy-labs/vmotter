@@ -9,6 +9,9 @@ pub(super) async fn retry_job(
         .map_err(internal)?
         .map_err(internal)?
         .ok_or((StatusCode::NOT_FOUND, "Job not found."))?;
+    if job.managed_vks_worker_id.is_some() {
+        return Err((StatusCode::CONFLICT, "Manage this VM through its VKS worker group."));
+    }
     enqueue(app, &job);
     Ok(Json(job))
 }
@@ -118,7 +121,7 @@ async fn delete_on_worker(app: &App, job: &Job) -> Result<()> {
 }
 
 pub(super) fn enqueue(app: App, job: &Job) {
-    if job.status == "succeeded" {
+    if job.status == "succeeded" || job.managed_vks_worker_id.is_some() {
         return;
     }
     let id = job.id;
@@ -157,7 +160,18 @@ pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobCl
             }
             let attachment = managed_network::attachment(&mut db, &app.config, job)?
                 .context("missing managed port for deletion")?;
-            runtime.block_on(delete_on_worker(app, job))?;
+            if job.managed_vks_worker_id.is_some() {
+                if !vks_retirement::vm_removed(&mut db,job)? {
+                    vks_retirement::worker_phase(app,&mut db,runtime,job,"drain")?;
+                    jobs::verify_ready_deletion(job.id)?;
+                    runtime.block_on(delete_on_worker(app,job))?;
+                    vks_retirement::record_vm_removed(&mut db,job)?;
+                }
+                vks_retirement::worker_phase(app,&mut db,runtime,job,"remove_node")?;
+            } else {
+                jobs::verify_ready_deletion(job.id)?;
+                runtime.block_on(delete_on_worker(app,job))?;
+            }
             let node_port = runtime.block_on(managed_network::gateway_port(app, attachment.subnet_id));
             let policy = managed_network::policy(&mut db, &attachment, true, node_port)?;
             let worker = app
@@ -205,12 +219,27 @@ pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobCl
             jobs::assign_worker(client, job, worker)?;
         }
         let percent = crate::compute::allocation::worker_cpu_allocation(client, &job.host)?;
-        let sync_legacy_keys = job.initial_guest_login.is_none()
+        let sync_legacy_keys = job.managed_vks_worker_id.is_none() && job.initial_guest_login.is_none()
             && (job.network_port_id.is_none() || job.worker_release_id.is_some());
         let keys = (app.managed_ssh.is_some() && job.project_id == jobs::DEFAULT_PROJECT && sync_legacy_keys)
             .then(device_keys::snapshot)
             .transpose()?;
         let attachment = managed_network::attachment(client, &app.config, job)?;
+        let managed_digest = job.managed_vks_worker_id.map(|worker| client.query_one(
+            "SELECT l.image_sha256 FROM vmotter.vks_worker_reservations r
+             JOIN vmotter.vks_worker_groups g ON g.id=r.group_id AND g.project_id=r.project_id
+             JOIN vmotter.vks_worker_releases l ON l.id=coalesce(r.rollout_release_id,g.release_id)
+             JOIN vmotter.vks_clusters c ON c.id=g.cluster_id AND c.project_id=g.project_id
+             JOIN vmotter.fleet_hosts host ON host.id=r.fleet_host_id
+             WHERE r.id=$1 AND r.state='provisioning' AND c.desired_state='present'
+               AND l.enabled AND host.worker_name=$2 AND l.image=$3",
+            &[&worker,&job.host,&job.image],
+        ).map(|row| row.get::<_,String>(0))).transpose()?;
+        if managed_digest.is_some() {
+            ensure!(attachment.as_ref().is_some_and(|a| app.config.managed_vks_executor.as_ref()
+                .is_some_and(|settings| settings.worker_subnets.contains(&a.subnet_id))),
+                "managed VKS worker subnet is no longer approved");
+        }
         if let Some(attachment) = &attachment {
             let worker = app
                 .config
@@ -232,6 +261,7 @@ pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobCl
             percent,
             keys.as_ref(),
             attachment.as_ref(),
+            managed_digest.as_deref(),
         ))?;
         if let Some(attachment) = &attachment {
             managed_network::bind(client, attachment, &result)?;
@@ -251,7 +281,7 @@ pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobCl
     })
 }
 
-pub(super) async fn check_monitoring_storage(
+pub(super) async fn check_worker_storage(
     config: &Config,
     worker: &Worker,
     size: VmSize,
@@ -278,6 +308,7 @@ async fn execute(
     cpu_allocation_override: Option<u16>,
     device_keys: Option<&device_keys::Snapshot>,
     attachment: Option<&managed_network::Attachment<'_>>,
+    managed_digest: Option<&str>,
 ) -> Result<Value> {
     let config = &app.config;
     let worker = config
@@ -328,6 +359,10 @@ async fn execute(
         );
         args.extend(["--image-sha256", &release.image_sha256]);
     }
+    if let Some(digest) = managed_digest {
+        ensure!(attachment.is_some() && worker.management_network.is_some(), "managed VKS worker network is missing");
+        args.extend(["--image-sha256", digest]);
+    }
     let generation = device_keys.map(|keys| keys.generation.to_string());
     let internal_gateway = if job.internal_only && attachment.is_none() {
         Some(
@@ -346,7 +381,7 @@ async fn execute(
     let policy_path = attachment.map(managed_network::Attachment::policy_path);
     if let (Some(attachment), Some(path)) = (attachment, &policy_path) {
         args.extend(["--bridge-policy", path, "--bridge-port", &attachment.tap]);
-        if job.worker_release_id.is_some() {
+        if job.worker_release_id.is_some() || managed_digest.is_some() {
             let management = worker.management_network.as_deref().context("the VKS host has no dedicated management network")?;
             args.extend(["--management-network", management]);
             for route in &management_routes {
@@ -404,7 +439,7 @@ async fn execute(
         .as_str()
         .and_then(|id| Uuid::parse_str(id).ok())
         .context("worker did not return a VM UUID")?;
-    if job.worker_release_id.is_some() {
+    if job.worker_release_id.is_some() || managed_digest.is_some() {
         ensure_worker_running(config, worker, &job.name, vm).await?;
     }
     Ok(result)

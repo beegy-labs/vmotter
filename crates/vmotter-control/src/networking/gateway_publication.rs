@@ -36,7 +36,9 @@ pub(crate) fn drains(generation: i64) -> Result<Vec<GatewayDrain>> {
     crate::storage::connect()?.query(
         "SELECT p.id, p.subnet_id, host(p.address)
          FROM vmotter.jobs j JOIN vmotter.network_ports p ON p.id=j.network_port_id
-         WHERE j.worker_release_id IS NOT NULL AND j.deletion_state IN ('queued','running','failed')
+         WHERE (j.worker_release_id IS NOT NULL OR j.managed_vks_worker_id IS NOT NULL OR EXISTS (
+             SELECT 1 FROM vmotter.vks_internal_master_vms vm WHERE vm.job_id=j.id AND vm.retired_at IS NULL))
+           AND j.deletion_state IN ('queued','running','failed')
            AND coalesce(j.deletion_edge_generation, 0) <= $1
            AND p.withdrawn_at IS NULL AND p.released_at IS NULL
          ORDER BY j.created_at, j.id LIMIT $2",

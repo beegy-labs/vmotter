@@ -538,7 +538,7 @@ mod tests {
         assert!(jobs::list_instances()?.is_empty());
         assert!(jobs::dns_targets()?.is_empty());
         assert!(save(&config, 0)?);
-        assert!(jobs::claim_next()?.is_none());
+        assert!(jobs::claim_next(false)?.is_none());
         assert!(
             status(&config)?
                 .machines
@@ -546,7 +546,7 @@ mod tests {
                 .all(|machine| !machine.selected)
         );
         assert!(save(&config, 2)?);
-        let pending = jobs::claim_next()?.unwrap();
+        let pending = jobs::claim_next(false)?.unwrap();
         assert_eq!(jobs::get(pending.id)?.unwrap().monitoring_slot, Some(2));
         assert_eq!(status(&config)?.machines.len(), 3);
         Ok(())

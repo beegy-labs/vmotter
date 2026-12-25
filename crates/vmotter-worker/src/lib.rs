@@ -21,7 +21,7 @@ pub use inventory::{Instance, instances};
 pub use metrics::{InstanceMetrics, instance_metrics};
 pub use provision::{
     MAX_VM_NAME_LENGTH, PowerAction, create, create_on_bridge, create_with_guest_login, create_with_cpu_allocation, create_with_network_policy,
-    create_with_size, create_with_ssh, create_with_ssh_keys, delete, ensure_worker_running, power, valid_vm_name,
+    create_with_size, create_with_ssh, create_with_ssh_keys, delete, ensure_worker_running, inspect_failed_vks_worker, power, valid_vm_name,
 };
 
 pub use port_inventory::{LinkState, PORT_PROBE_BATCH, PortCheck, PortEvidence, port_inventory};

@@ -397,7 +397,15 @@ pub(crate) async fn authenticate(
         if !matches!(*request.method(), Method::GET | Method::HEAD) {
             // Token issuance narrows a live read-only session and still requires same-origin.
             let read_request = request.method() == Method::POST
-                && matches!(request.uri().path(), "/monitor-token" | "/account/project")
+                && (matches!(request.uri().path(), "/monitor-token" | "/account/project")
+                    || request.uri().path().strip_prefix("/vks/clusters/")
+                        .and_then(|path| path.strip_suffix("/kubeconfig"))
+                        .is_some_and(|id| id.parse::<Uuid>().is_ok()))
+                || request.method() == Method::DELETE
+                    && request.uri().path().strip_prefix("/vks/clusters/")
+                        .and_then(|path| path.split_once("/credentials/"))
+                        .is_some_and(|(cluster,credential)| cluster.parse::<Uuid>().is_ok()
+                            && credential.parse::<Uuid>().is_ok())
                 || request.method() == Method::PUT && request.uri().path() == "/account/password";
             if (role == Role::Viewer || read_only) && !read_request {
                 return (StatusCode::FORBIDDEN, "This account has read-only access.").into_response();

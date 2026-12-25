@@ -1,5 +1,6 @@
 mod gateway;
 mod https;
+mod kubernetes_drain;
 mod policy;
 mod traffic;
 mod ssh_version;
@@ -23,6 +24,7 @@ use std::{
 use uuid::Uuid;
 
 pub const MAX_ROUTES: usize = 256;
+pub const KUBERNETES_API_PORT: u16 = 6443;
 pub const MAX_BALANCER_TARGETS: usize = 16;
 pub const MAX_EGRESS_EXCLUSIONS: usize = 128;
 pub const NON_INTERNET_IPV4: &[&str] = &[
@@ -57,6 +59,18 @@ pub struct Policy {
     pub gateway_drains: Vec<GatewayDrain>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_tls: Vec<SshTlsRoute>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kubernetes_tls: Vec<KubernetesTlsRoute>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kubernetes_drains: BTreeMap<Uuid, SocketAddrV4>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesTlsRoute {
+    pub hostname: String,
+    pub target: SocketAddrV4,
+    pub validity: RouteValidity,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -150,6 +164,7 @@ pub struct Config {
     guest_interface: String,
     public_addresses: BTreeSet<Ipv4Addr>,
     kubernetes: Option<KubernetesProxy>,
+    kubernetes_tls: Option<KubernetesTls>,
     ssh_ports: Option<[u16; 2]>,
     ssh_tls: Option<TlsListener>,
     ssh_version_listen: Option<SocketAddrV4>,
@@ -191,6 +206,23 @@ impl ManagedSubnet {
 struct KubernetesProxy {
     listen: SocketAddrV4,
     upstream: String,
+    server_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KubernetesTls {
+    suffix: String,
+    #[serde(rename = "web_backend_port")]
+    _legacy_web_backend_port: Option<u16>,
+    upstreams: BTreeSet<Ipv4Addr>,
+}
+
+impl KubernetesTls {
+    fn reserves(&self, hostname: &str) -> bool {
+        let hostname = hostname.to_ascii_lowercase();
+        hostname == self.suffix || hostname.ends_with(&format!(".{}",self.suffix))
+    }
 }
 
 #[derive(Deserialize)]
@@ -242,6 +274,8 @@ pub struct Status {
     pub withdrawn: Vec<Withdrawal>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub drained_gateway_ports: BTreeSet<Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drained_kubernetes: BTreeMap<Uuid, SocketAddrV4>,
     pub generation: i64,
     pub applied: bool,
     pub http_routes: usize,
@@ -315,6 +349,24 @@ impl Config {
                     && self.ssh_ports.is_none_or(|[start, end]| !(start..=end).contains(&port))
                     && https.valid_files(),
                 "HTTPS requires a separate port and absolute certificate and key paths"
+            );
+        }
+        if let Some(api) = &self.kubernetes_tls {
+            let port = KUBERNETES_API_PORT;
+            ensure!(
+                self.https.as_ref().is_some_and(|tls| tls.listen.port()==443)
+                    && valid_hostname(&api.suffix) && api.suffix==api.suffix.to_ascii_lowercase()
+                    && api.suffix.ends_with(&format!(".{}",self.hostname_suffix))
+                    && !api.upstreams.is_empty() && api.upstreams.len()<=MAX_ROUTES
+                    && api.upstreams.iter().all(Ipv4Addr::is_private)
+                    && self.listen.port()!=port
+                    && self.private_listener.as_ref().is_none_or(|listener| listener.listen.port()!=port)
+                    && self.kubernetes.as_ref().is_none_or(|legacy| legacy.listen.port()!=port
+                        || legacy.server_name.as_ref().is_some_and(|host|
+                            valid_hostname(host) && host == &host.to_ascii_lowercase() && !api.reserves(host)))
+                    && self.ssh_tls.as_ref().is_none_or(|ssh| ssh.listen.port()!=port)
+                    && self.ssh_ports.is_none_or(|[first,last]| !(first..=last).contains(&port)),
+                "managed Kubernetes TLS requires an exclusive listener on 6443 and approved private upstreams"
             );
         }
         if let Some(addr) = self.ssh_version_listen {
@@ -584,6 +636,13 @@ fn controller_request(
     input.push_str("header = \"X-VMOtter-Gateway-Validity: 1\"\n");
     input.push_str("header = \"X-VMOtter-Gateway-Drain: 1\"\n");
     input.push_str("header = \"X-VMOtter-Route-Evidence: 1\"\n");
+    if let Some(api) = &config.kubernetes_tls {
+        input.push_str(&format!("header = \"X-VMOtter-Kubernetes-Port: {KUBERNETES_API_PORT}\"\n"));
+        input.push_str("header = \"X-VMOtter-Kubernetes-Drain: 1\"\n");
+        input.push_str(&format!("header = \"X-VMOtter-Kubernetes-TLS: {}\"\n",api.suffix));
+        let upstreams = api.upstreams.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+        input.push_str(&format!("header = \"X-VMOtter-Kubernetes-Upstreams: {upstreams}\"\n"));
+    }
     if config.https.is_some() {
         input.push_str("header = \"X-VMOtter-Direct-HTTPS: 1\"\n");
     }
@@ -659,6 +718,11 @@ pub fn reconcile(path: &Path, token_file: &Path) -> Result<()> {
             BTreeSet::new()
         },
         route_offer: snapshot.route_offer,
+        drained_kubernetes: if outcome.is_ok() {
+            kubernetes_drain::confirmed(&policy)
+        } else {
+            BTreeMap::new()
+        },
         managed_leases: if outcome.is_ok() && config.managed_dnsmasq && !policy.managed_dhcp.is_empty() {
             match gateway::leases(&policy) {
                 Ok(leases) => Some(leases),
@@ -725,6 +789,7 @@ mod tests {
             private_listener: None,
             https: None,
             kubernetes: None,
+            kubernetes_tls: None,
             ssh_ports: None,
             ssh_tls: None,
             ssh_version_listen: None,
@@ -738,6 +803,73 @@ mod tests {
             hostname_suffix: "example.net".into(),
             nginx_config: "/etc/vmotter/nginx.conf".into(),
         }
+    }
+
+    #[test]
+    fn managed_kubernetes_uses_6443_without_changing_web_https() {
+        let mut config = config();
+        config.https = Some(TlsListener {
+            listen: "0.0.0.0:443".parse().unwrap(),
+            certificate: "/etc/vmotter/fullchain.pem".into(),
+            key: "/etc/vmotter/privkey.pem".into(),
+        });
+        config.kubernetes_tls = Some(KubernetesTls {
+            suffix: "api.example.net".into(), _legacy_web_backend_port: None,
+            upstreams: ["10.33.4.5".parse().unwrap()].into(),
+        });
+        config.validate().unwrap();
+        let mut policy = Policy {
+            http: vec![HttpRoute { hostname: "web.example.net".into(), target: "10.72.0.4:80".parse().unwrap() }],
+            kubernetes_tls: vec![KubernetesTlsRoute {
+                hostname: "vks-00000000000000000000000000000001.api.example.net".into(),
+                target: "10.33.4.5:6443".parse().unwrap(),
+                validity: RouteValidity { from: 2010, until: 2013 },
+            }],
+            ..Default::default()
+        };
+        policy.validate(&config).unwrap();
+        let rendered = policy.nginx(&config);
+        assert!(rendered.contains("listen 0.0.0.0:6443; ssl_preread on;"));
+        assert!(rendered.contains("listen 0.0.0.0:443 ssl; server_name web.example.net"));
+        assert!(!rendered.contains("listen 127.0.0.1:9443"));
+        assert!(rendered.contains("$vmotter_tls_target { default \"\";"));
+        assert!(rendered.contains("api[.]example[.]net:(2010|2011|2012)[.][0-9][0-9][0-9]$ 10.33.4.5:6443"));
+        config.kubernetes = Some(KubernetesProxy {
+            listen: "192.0.2.21:6443".parse().unwrap(),
+            upstream: "legacy.internal.example.net".into(),
+            server_name: None,
+        });
+        assert!(config.validate().is_err());
+        config.kubernetes.as_mut().unwrap().server_name = Some("legacy.api-other.example.net".into());
+        config.validate().unwrap();
+        let shared = policy.nginx(&config);
+        assert_eq!(shared.matches("listen 192.0.2.21:6443").count(),1);
+        assert!(shared.contains("~*^legacy[.]api-other[.]example[.]net: vmotter_legacy_kube;"));
+        assert!(shared.contains("server legacy.internal.example.net:6443;"));
+        config.kubernetes = None;
+        let operation = Uuid::new_v4();
+        policy.kubernetes_drains.insert(operation, policy.kubernetes_tls[0].target);
+        assert!(policy.validate(&config).is_err());
+        policy.kubernetes_drains.clear();
+        policy.kubernetes_tls[0].target = "10.33.4.6:6443".parse().unwrap();
+        assert!(policy.validate(&config).is_err());
+        policy.kubernetes_tls[0].target = "10.33.4.5:22".parse().unwrap();
+        assert!(policy.validate(&config).is_err());
+        policy.kubernetes_tls[0].target = "10.33.4.5:6443".parse().unwrap();
+        policy.kubernetes_tls[0].hostname = "external.example.net".into();
+        assert!(policy.validate(&config).is_err());
+        policy.kubernetes_tls.clear();
+        assert!(policy.nginx(&config).contains("$vmotter_tls_target { default \"\";"));
+        policy.kubernetes_drains.insert(operation, "10.33.4.5:6443".parse().unwrap());
+        policy.validate(&config).unwrap();
+        assert!(policy.nftables(&config, None).contains(
+            "ip daddr 10.33.4.5 tcp dport 6443 tcp flags & (fin | syn | rst | ack) == syn reject with tcp reset"
+        ));
+        policy.kubernetes_drains.insert(operation, "10.33.4.6:6443".parse().unwrap());
+        assert!(policy.validate(&config).is_err());
+        policy.kubernetes_drains.clear();
+        policy.http[0].hostname = "web.api.example.net".into();
+        assert!(policy.validate(&config).is_err());
     }
 
     #[test]
@@ -802,6 +934,7 @@ mod tests {
         config.kubernetes = Some(KubernetesProxy {
             listen: "127.0.0.1:6443".parse().unwrap(),
             upstream: "api.cluster.example.net".into(),
+            server_name: None,
         });
         let mut policy = Policy {
             ssh_tls: vec![SshTlsRoute {

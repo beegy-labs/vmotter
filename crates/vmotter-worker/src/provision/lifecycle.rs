@@ -1,4 +1,4 @@
-use super::{Reservation, domain_name, provisioned, validate_name};
+use super::{Reservation, domain_name, provisioned, validate_name, vks_placement_lock, vks_reservation_name};
 use crate::inventory::{Instance, instance_info, instances, virsh};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -166,6 +166,64 @@ pub fn delete(name: &str, storage: &Path, expected_id: Uuid) -> Result<()> {
     );
     fs::rename(&directory, &retired).context("retire the managed VM disks")?;
     remove_retired(&retired)
+}
+
+/// Reidentify a failed worker using its original port reservation, or fence a vacant name.
+pub fn inspect_failed_vks_worker(name: &str, storage: &Path, bridge: &str, tap: &str, mac: &str) -> Result<Option<Uuid>> {
+    ensure!(vks_reservation_name(name),"expected a managed VKS reservation name");
+    let storage = storage.canonicalize()?;
+    let _lock = vks_placement_lock(&storage,name)?;
+    let domains = virsh(&["list","--all","--name"])?;
+    let domain = format!("vmotter-{name}");
+    let directory = storage.join(&domain);
+    let legacy = format!("beegy-{name}");
+    let is_missing = |path: &Path| path.symlink_metadata().is_err_and(
+        |error| error.kind()==std::io::ErrorKind::NotFound);
+    let listed = |expected: &str| domains.lines().any(|line| line.trim()==expected);
+    ensure!(is_missing(&storage.join(&legacy)) && !listed(&legacy),"conflicting legacy VKS reservation");
+    let existing = if is_missing(&directory) {
+        ensure!(!listed(&domain),"VKS domain has no storage reservation");
+        None
+    } else {
+        let identity = directory.join("instance.json");
+        ensure!(directory.symlink_metadata()?.is_dir() && identity.symlink_metadata()?.is_file(),
+            "VKS worker storage has no regular identity record");
+        let reserved: Reservation = serde_json::from_slice(&fs::read(identity)?)?;
+        let attachment = reserved.bridge_attachment.context("VKS reservation has no managed port")?;
+        ensure!(attachment.bridge==bridge && attachment.interface==tap && attachment.mac.eq_ignore_ascii_case(mac)
+            && bridge.starts_with("vmo_") && tap.starts_with("vmp_")
+            && bridge.bytes().chain(tap.bytes()).all(|byte| byte.is_ascii_alphanumeric() || byte==b'_')
+            && mac.len()==17 && mac.bytes().all(|byte| byte.is_ascii_hexdigit() || byte==b':'),
+            "VKS reservation port does not match");
+        let uuid = reserved.id.to_string();
+        let has_domain = virsh(&["list","--all","--uuid"])?.split_whitespace().any(|id| id==uuid);
+        ensure!(has_domain && listed(&domain),"VKS reservation has no matching libvirt domain");
+        ensure!(instance_info(reserved.id)?.name==domain,"VKS domain name changed");
+        let nic = format!("/domain/devices/interface[@type='bridge'][source/@bridge='{bridge}'][target/@dev='{tap}'][mac/@address='{}']", attachment.mac);
+        ensure!(virsh(&["dumpxml",&uuid,"--inactive","--xpath",&nic])?.contains("<interface"),
+            "VKS libvirt NIC differs from its reservation");
+        let disks = virsh(&["domblklist",&uuid,"--inactive","--details"])?;
+        for name in ["root.qcow2","data.qcow2"] {
+            let disk = directory.join(name);
+            ensure!(disk.symlink_metadata()?.is_file() && disks.lines().any(|line| {
+                let mut columns = line.split_whitespace();
+                columns.next()==Some("file") && columns.next()==Some("disk")
+                    && columns.next().is_some()
+                    && columns.collect::<Vec<_>>().join(" ") == disk.to_string_lossy()
+            }), "VKS domain disk differs from the original storage reservation");
+        }
+        Some(reserved.id)
+    };
+    let fence_path = storage.join(format!(".vks-retired-{name}"));
+    match OpenOptions::new().write(true).create_new(true).open(&fence_path) {
+        Ok(fence) => fence.sync_all()?,
+        Err(error) if error.kind()==std::io::ErrorKind::AlreadyExists => {
+            ensure!(fence_path.symlink_metadata()?.is_file(),"invalid VKS retirement fence");
+        }
+        Err(error) => return Err(error.into()),
+    }
+    fs::File::open(storage)?.sync_all()?;
+    Ok(existing)
 }
 
 fn remove_retired(retired: &Path) -> Result<()> {

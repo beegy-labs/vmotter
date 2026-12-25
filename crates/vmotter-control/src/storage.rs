@@ -28,8 +28,54 @@ pub fn initialize() -> Result<()> {
     let mut client = connect()?;
     let mut transaction = client.transaction()?;
     transaction.query_one("SELECT pg_advisory_xact_lock(197011, 1)", &[])?;
+    initialize_legacy_schema(&mut transaction)?;
+    transaction.batch_execute(include_str!("../migrations/074_vks_cluster_ledger.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/075_vks_quota.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/076_vks_control_plane_supply.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/077_vks_operation_execution.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/078_vks_worker_reservations.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/079_vks_worker_vm_jobs.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/080_vks_worker_join.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/081_vks_api_routes.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/082_vks_api_credentials.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/083_vks_retirement.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/084_vks_worker_drain.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/085_vks_api_drain.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/086_vks_retire_credentials.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/087_vks_retirement_backup.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/088_vks_cluster_worker_reclamation.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/089_vks_master_quarantine.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/090_vks_master_replacement.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/091_vks_worker_retirement_observation.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/092_vks_web_hostname.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/093_vks_web_targets.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/094_vks_never_joined_worker.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/095_vks_vacant_failure.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/096_vks_internal_master_vm.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/097_vks_preflight_retry.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/098_vks_legacy_retirement_scheduler.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/099_vks_node_observations.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/100_vks_credential_reconciliation.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/101_vks_control_plane_patches.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/102_managed_vks_worker_rollouts.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/103_vks_minor_upgrades.sql"))?;
+
+
+
+
+
+
+
+
+
+
+    transaction.commit()?;
+    Ok(())
+}
+
+fn initialize_legacy_schema(transaction: &mut postgres::Transaction<'_>) -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/schema_before_dns_backfill.sql"))?;
-    backfill_dns_labels(&mut transaction)?;
+    backfill_dns_labels(transaction)?;
     transaction.batch_execute(include_str!("../migrations/schema_after_dns_backfill.sql"))?;
     transaction.batch_execute(include_str!("../migrations/041_patch_notes.sql"))?;
     transaction.batch_execute(include_str!("../migrations/042_installation_evidence.sql"))?;
@@ -64,7 +110,6 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/070_initial_guest_login.sql"))?;
     transaction.batch_execute(include_str!("../migrations/071_instance_worker_name.sql"))?;
     transaction.batch_execute(include_str!("../migrations/072_observation_fleet_events.sql"))?;
-    transaction.commit()?;
     Ok(())
 }
 
@@ -103,6 +148,109 @@ fn backfill_dns_labels(transaction: &mut postgres::Transaction<'_>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn vks_ledger_upgrades_shared_workers_without_adopting_ambiguous_jobs() -> Result<()> {
+        let mut db = connect()?;
+        let mut before = db.transaction()?;
+        initialize_legacy_schema(&mut before)?;
+        before.batch_execute(
+            "INSERT INTO vmotter.projects(id,owner) VALUES ('alice','alice'),('bob','bob');
+             INSERT INTO vmotter.worker_releases(id,spec) VALUES ('test','{}');
+             INSERT INTO vmotter.worker_group(id,release_id,project_id,desired_count,display_name)
+             VALUES ('a','test','alice',1,'web'),('b','test','bob',0,'web');
+             INSERT INTO vmotter.worker_rollouts(id,target_release,releases,group_id)
+             VALUES (gen_random_uuid(),'test',ARRAY['test'],'a');
+             INSERT INTO vmotter.jobs(id,request_id,host,name,image,project_id,worker_group_id,private_dns_label,public_dns_label)
+             SELECT gen_random_uuid(),gen_random_uuid(),'worker',n,'test',p,g,n,n
+             FROM (VALUES ('correct','alice','a'),('mismatch','bob','a'),('vm','bob',NULL)) AS x(n,p,g);",
+        )?;
+        let group_id: Uuid = before
+            .query_one(
+                "SELECT resource_id FROM vmotter.worker_group WHERE id='a'",
+                &[],
+            )?
+            .get(0);
+        before.commit()?;
+        initialize()?;
+        initialize()?;
+
+        let shared = db.query_one(
+            "SELECT id,project_id,owner_user_id FROM vmotter.vks_clusters WHERE kind='shared_legacy'", &[],
+        )?;
+        let shared_id: Uuid = shared.get(0);
+        assert!(shared.get::<_, Option<String>>(1).is_none());
+        assert!(shared.get::<_, Option<Uuid>>(2).is_none());
+        let group = db.query_one(
+            "SELECT resource_id,cluster_id FROM vmotter.worker_group WHERE id='a'",
+            &[],
+        )?;
+        assert_eq!(group.get::<_, Uuid>(0), group_id);
+        assert_eq!(group.get::<_, Uuid>(1), shared_id);
+        assert_eq!(
+            db.query_one(
+                "SELECT cluster_id FROM vmotter.worker_rollouts WHERE group_id='a'",
+                &[]
+            )?
+            .get::<_, Uuid>(0),
+            shared_id
+        );
+        let assignments: std::collections::BTreeMap<String, Option<Uuid>> = db
+            .query("SELECT name,vks_cluster_id FROM vmotter.jobs", &[])?
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(assignments["correct"], Some(shared_id));
+        assert_eq!(assignments["mismatch"], None);
+        assert_eq!(assignments["vm"], None);
+
+        let new_job = db.query_one(
+            "INSERT INTO vmotter.jobs(id,request_id,host,name,image,project_id,worker_group_id,private_dns_label,public_dns_label)
+             VALUES (gen_random_uuid(),gen_random_uuid(),'worker','new','test','bob','b','new','new')
+             RETURNING vks_cluster_id", &[],
+        )?;
+        assert_eq!(new_job.get::<_, Uuid>(0), shared_id);
+
+        let observed: Uuid = db
+            .query_one(
+                "INSERT INTO vmotter.vks_clusters(kind,name,desired_state)
+             VALUES ('observe_only','external','present') RETURNING id",
+                &[],
+            )?
+            .get(0);
+        let err = db
+            .execute(
+                "UPDATE vmotter.vks_clusters SET id=gen_random_uuid() WHERE id=$1",
+                &[&observed],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some(&postgres::error::SqlState::CHECK_VIOLATION)
+        );
+        let err = db
+            .execute(
+                "UPDATE vmotter.worker_group SET cluster_id=$1 WHERE id='a'",
+                &[&observed],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some(&postgres::error::SqlState::CHECK_VIOLATION)
+        );
+        let err = db
+            .execute(
+                "UPDATE vmotter.worker_rollouts SET cluster_id=$1 WHERE group_id='a'",
+                &[&observed],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some(&postgres::error::SqlState::CHECK_VIOLATION)
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]

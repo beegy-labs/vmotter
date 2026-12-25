@@ -36,8 +36,7 @@ pub(crate) fn usage(db: &mut impl GenericClient, project: &str) -> Result<Usage>
     let row = db.query_one(
         "SELECT count(*),COALESCE(sum(vcpus),0),COALESCE(sum(memory_mib),0),
                 COALESCE(sum(root_disk_gib::bigint + data_disk_gib),0)::bigint
-         FROM vmotter.jobs WHERE project_id=$1 AND monitoring_slot IS NULL
-           AND deletion_state IS DISTINCT FROM 'deleted'",
+         FROM vmotter.project_compute_allocations WHERE project_id=$1",
         &[&project],
     )?;
     Ok(Usage {

@@ -96,6 +96,11 @@ pub(crate) fn list(project: &str) -> Result<Vec<serde_json::Value>> {
     Ok(crate::storage::connect()?.query(
         "SELECT jsonb_build_object('name', coalesce(g.display_name,g.id), 'id', g.resource_id, 'project_id', g.project_id, 'release_id', g.release_id, 'desired', g.desired_count,
           'retiring', g.retirement_requested_at IS NOT NULL,
+          'cleanup_state', CASE WHEN g.retirement_requested_at IS NOT NULL THEN
+              CASE WHEN g.retirement_error IS NOT NULL OR bool_or(j.deletion_state='failed') THEN 'failed'
+                   WHEN bool_or(j.deletion_state IN ('queued','running')) THEN 'running'
+                   ELSE 'waiting' END
+              END,
           'ready', count(j.id) FILTER (WHERE j.worker_node_ready AND j.deletion_state IS NULL),
           'vcpus', g.vcpus, 'memory_mib', g.memory_mib, 'subnet_id', g.subnet_id)
          FROM vmotter.worker_group g LEFT JOIN vmotter.jobs j ON j.worker_group_id=g.id AND j.project_id=g.project_id
@@ -139,7 +144,7 @@ pub(crate) fn request_retirement(project: &str, name: Option<&str>) -> Result<Re
 
     // Keep historical jobs and rollouts linked. The name stays reserved in the project.
     tx.execute(
-        "UPDATE vmotter.worker_group SET desired_count=0, retirement_error=NULL,
+        "UPDATE vmotter.worker_group SET desired_count=0, retirement_error=NULL, retirement_checked_at=NULL,
              retirement_requested_at=coalesce(retirement_requested_at,now())
          WHERE id=ANY($1)",
         &[&ids],
@@ -184,10 +189,11 @@ pub(crate) fn advance_retirement() -> Result<()> {
            AND EXISTS (SELECT 1 FROM vmotter.jobs j WHERE j.worker_group_id=g.id
                        AND j.deletion_state IS NULL AND j.status IN ('succeeded','failed'))
            AND NOT EXISTS (SELECT 1 FROM vmotter.jobs j JOIN vmotter.worker_group other
-                           ON other.id=j.worker_group_id WHERE other.project_id=g.project_id
-                           AND other.retirement_requested_at IS NOT NULL
-                           AND j.deletion_state IN ('queued','running','failed'))
-         ORDER BY g.retirement_requested_at,g.id LIMIT 1 FOR UPDATE",
+                           ON other.id=j.worker_group_id AND other.project_id=j.project_id
+                           WHERE other.project_id=g.project_id AND other.retirement_requested_at IS NOT NULL
+                           AND (j.deletion_state IN ('queued','running')
+                              OR (other.id=g.id AND j.deletion_state='failed')))
+         ORDER BY g.retirement_checked_at NULLS FIRST,g.retirement_requested_at,g.id LIMIT 1 FOR UPDATE",
         &[],
     )? else {
         tx.commit()?;
@@ -195,6 +201,10 @@ pub(crate) fn advance_retirement() -> Result<()> {
     };
     let group: String = row.get(0);
     let project: String = row.get(1);
+    tx.execute(
+        "UPDATE vmotter.worker_group SET retirement_checked_at=clock_timestamp() WHERE id=$1",
+        &[&group],
+    )?;
     let mut step = tx.transaction()?;
     let result = (|| -> Result<()> {
         // Apply the same lock ordering as normal VM deletion.
@@ -583,6 +593,7 @@ mod tests {
         assert_eq!(retire("bob", "web")?, Retirement::Pending);
         assert_eq!(request_retirement("alice", None)?, Retirement::InUse);
         assert!(status("bob", "web")?.group.is_some_and(|group| group.retiring && group.desired_count == 0));
+        assert_eq!(list("bob")?[0]["cleanup_state"], "waiting");
         assert!(!scoped("bob", tenant_subnets["bob"].0)?);
         assert_eq!(retire("charlie", "web")?, Retirement::Missing);
         assert!(db.execute(
@@ -607,9 +618,11 @@ mod tests {
         advance_retirement()?;
         let state: String = db.query_one("SELECT deletion_state FROM vmotter.jobs WHERE id=$1", &[&worker])?.get(0);
         assert_eq!(state, "queued");
+        assert_eq!(list("bob")?[0]["cleanup_state"], "running");
         assert!(cleanup_requested("bob", Some(&group_id("bob", "web")))?);
         assert!(!cleanup_requested("alice", Some(&group_id("bob", "web")))?);
         db.execute("UPDATE vmotter.jobs SET deletion_state='failed' WHERE id=$1", &[&worker])?;
+        assert_eq!(list("bob")?[0]["cleanup_state"], "failed");
         assert_eq!(request_retirement("bob", None)?, Retirement::Pending);
         let state: String = db.query_one("SELECT deletion_state FROM vmotter.jobs WHERE id=$1", &[&worker])?.get(0);
         assert_eq!(state, "queued");

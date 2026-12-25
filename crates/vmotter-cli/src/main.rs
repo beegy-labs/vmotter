@@ -2,6 +2,8 @@
 mod monitor;
 #[cfg(feature = "ssh-client")]
 mod ssh;
+#[cfg(feature = "ssh-client")]
+mod vks;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -36,6 +38,26 @@ enum Command {
     #[cfg(feature = "ssh-client")]
     #[command(hide = true)]
     SshProxy,
+    /// Manage VKS through a project Console
+    #[cfg(feature = "ssh-client")]
+    Vks(vks::ManagedVks),
+    /// Plan or provision an independent Kubernetes cluster on dedicated inventory hosts
+    VksCreate {
+        #[arg(long)]
+        inventory: PathBuf,
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        project: Uuid,
+        #[arg(long)]
+        cluster: Uuid,
+        #[arg(long, default_value_t = 1)]
+        workers: usize,
+        #[arg(long, requires = "playbook")]
+        apply: bool,
+        #[arg(long, requires = "apply")]
+        playbook: Option<PathBuf>,
+    },
     /// Preview physical inventory and an existing guest subnet. Use --apply to register
     RegisterSite {
         #[arg(long)]
@@ -208,6 +230,17 @@ enum Command {
         #[arg(long)]
         uuid: Uuid,
     },
+    /// Inspect a failed VKS worker against the original managed port reservation
+    InspectFailedVksWorker {
+        #[command(flatten)]
+        target: InstanceTarget,
+        #[arg(long)]
+        bridge: String,
+        #[arg(long)]
+        tap: String,
+        #[arg(long)]
+        mac: String,
+    },
     /// Start a locally managed VM
     Start(InstanceTarget),
     /// Restore and enable automatic startup for an identified Kubernetes worker VM
@@ -244,6 +277,12 @@ fn main() -> Result<()> {
         Command::Ssh { instance, console } => return ssh::connect(&console, &instance),
         #[cfg(feature = "ssh-client")]
         Command::SshProxy => return ssh::proxy(),
+        #[cfg(feature = "ssh-client")]
+        Command::Vks(options) => options.run()?,
+        Command::VksCreate { inventory, state_dir, project, cluster, workers, playbook, .. } =>
+            vmotter_control::provision_cluster(
+                &inventory, &state_dir, project, cluster, workers, playbook.as_deref(),
+            )?,
         Command::RegisterSite {
             config,
             inventory,
@@ -413,6 +452,9 @@ fn main() -> Result<()> {
             vmotter_worker::delete(&target.name, &target.storage, uuid)?;
             return Ok(());
         }
+        Command::InspectFailedVksWorker { target, bridge, tap, mac } => serde_json::to_value(
+            vmotter_worker::inspect_failed_vks_worker(&target.name, &target.storage, &bridge, &tap, &mac)?,
+        )?,
         Command::Start(target) => run_power(target, PowerAction::Start)?,
         Command::EnsureWorkerRunning { target, uuid } => serde_json::to_value(
             vmotter_worker::ensure_worker_running(&target.name, &target.storage, uuid)?,

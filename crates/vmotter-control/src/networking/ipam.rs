@@ -13,29 +13,7 @@ pub(crate) fn reserve_address(tx: &mut Transaction<'_>, subnet_id: Uuid, request
     )
     ?;
 
-    // Test the first usable address after the gateway, then the address
-    // following each live reservation. This also finds holes after release.
-    tx.execute(
-            "WITH candidates AS (
-                SELECT network(prefix)::inet + 2 AS address FROM vmotter.subnets WHERE id = $1
-                UNION ALL
-                SELECT address + 1 FROM vmotter.network_ports WHERE subnet_id = $1 AND released_at IS NULL
-            ), free AS (
-                SELECT set_masklen(c.address, 32) AS address
-                FROM candidates c JOIN vmotter.subnets s ON s.id = $1
-                WHERE set_masklen(c.address, 32) < set_masklen(broadcast(s.prefix), 32)
-                  AND NOT EXISTS (
-                    SELECT 1 FROM vmotter.network_ports p
-                    WHERE p.subnet_id = s.id AND p.address = set_masklen(c.address, 32) AND p.released_at IS NULL
-                  )
-                ORDER BY c.address LIMIT 1
-            )
-            INSERT INTO vmotter.network_ports (request_id, subnet_id, address, mac)
-            SELECT $2::uuid, $1, address,
-                ('02' || substr(md5($2::uuid::text), 1, 10))::macaddr
-            FROM free ON CONFLICT (request_id) DO NOTHING",
-            &[&subnet_id, &request_id],
-        )?;
+    tx.query_one("SELECT vmotter.reserve_vm_address($1,$2)", &[&subnet_id,&request_id])?;
     Ok(())
 }
 

@@ -5,7 +5,7 @@ use uuid::Uuid;
 use super::edge::ManagedLease;
 use crate::jobs::Job;
 
-const ELIGIBLE: &str = "j.project_id=v.project_id AND j.worker_group_id IS NULL
+const ELIGIBLE: &str = "j.project_id=v.project_id AND j.managed_vks_worker_id IS NULL AND j.worker_group_id IS NULL
     AND j.worker_release_id IS NULL AND j.monitoring_slot IS NULL
     AND j.status='succeeded' AND j.deletion_state IS NULL AND j.result->>'id' IS NOT NULL
     AND p.released_at IS NULL AND p.withdrawn_at IS NULL AND NOT s.external_dhcp";

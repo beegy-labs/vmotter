@@ -39,7 +39,7 @@ pub(super) async fn change(
              LEFT JOIN vmotter.subnets s ON s.id=p.subnet_id
              LEFT JOIN vmotter.vpcs v ON v.id=s.vpc_id
              LEFT JOIN vmotter.network_regions r ON r.id=s.region_id
-             WHERE j.id=$1 AND j.project_id=$2 AND j.worker_group_id IS NULL AND j.worker_release_id IS NULL
+             WHERE j.id=$1 AND j.project_id=$2 AND j.managed_vks_worker_id IS NULL AND j.worker_group_id IS NULL AND j.worker_release_id IS NULL
                AND j.monitoring_slot IS NULL AND j.status='succeeded' AND j.deletion_state IS NULL
                AND ( (j.network_port_id IS NULL AND NOT j.internal_only AND j.result->>'private_mac' <> '')
                   OR (v.project_id=j.project_id AND j.result->>'ssh_host_key' <> '' AND
@@ -108,7 +108,7 @@ pub(super) fn managed_routes(
          JOIN vmotter.subnets s ON s.id=p.subnet_id JOIN vmotter.network_regions r ON r.id=s.region_id
          WHERE j.ssh_tls_enabled AND j.status='succeeded' AND j.deletion_state IS NULL
            AND j.result->>'ssh_host_key' <> '' AND j.result->>'id' IS NOT NULL
-           AND j.worker_group_id IS NULL AND j.worker_release_id IS NULL AND j.monitoring_slot IS NULL
+           AND j.managed_vks_worker_id IS NULL AND j.worker_group_id IS NULL AND j.worker_release_id IS NULL AND j.monitoring_slot IS NULL
          ORDER BY j.public_dns_label", &[],
     )?;
     let from = (now / 5 * 5).saturating_sub(5);
@@ -140,7 +140,7 @@ pub(super) fn routes(
     for row in crate::storage::connect()?.query(
         "SELECT public_hostname,dns_region,result->>'id' FROM vmotter.jobs
          WHERE ssh_tls_enabled AND status='succeeded' AND deletion_state IS NULL AND NOT internal_only
-           AND project_id='default' AND worker_group_id IS NULL AND worker_release_id IS NULL
+           AND project_id='default' AND managed_vks_worker_id IS NULL AND worker_group_id IS NULL AND worker_release_id IS NULL
            AND monitoring_slot IS NULL AND network_port_id IS NULL
            AND public_hostname IS NOT NULL AND dns_region IS NOT NULL AND result->>'id' IS NOT NULL
          ORDER BY public_hostname",

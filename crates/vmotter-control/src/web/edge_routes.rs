@@ -32,6 +32,11 @@ pub(super) const GATEWAY_HOSTNAME_CONFLICT: ApiError = (
 pub(super) fn gateway_hostname(config: &Config, hostname: &str) -> bool {
     config.project_gateway.as_ref()
         .is_some_and(|gateway| gateway.hostnames().any(|reserved| reserved == hostname))
+        || config.managed_vks_executor.as_ref()
+            .and_then(|settings| settings.web_suffix.as_deref())
+            .and_then(|suffix| hostname.strip_suffix(&format!(".{suffix}")))
+            .and_then(|label| label.strip_prefix("vks-"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 pub(super) async fn save_edge_policy(
@@ -319,13 +324,28 @@ pub(super) async fn edge_policy(
     let mut gateway_offer = None;
     if supports_gateway {
         match project_gateway::routes(&app, &leases, observed_at, supports_managed_subnets).await {
-            Ok((routes, approvals)) => {
+            Ok((mut routes, mut approvals)) => {
+                if direct_https && supports_managed_subnets
+                    && let Some(settings) = app.config.managed_vks_executor.clone()
+                    && settings.web_suffix.is_some()
+                {
+                    match task::spawn_blocking(move || super::vks_web::routes(&settings, observed_at)).await {
+                        Ok(Ok((web, targets))) => {
+                            routes.extend(web);
+                            approvals.extend(targets);
+                        }
+                        Ok(Err(error)) => eprintln!("VMOtter managed VKS Edge routes: {error:#}"),
+                        Err(error) => eprintln!("VMOtter managed VKS Edge route task: {error}"),
+                    }
+                }
                 let manual_count = policy.load_balancers.len();
                 desired.merge_gateway_routes(&mut policy, routes);
                 policy.target_subnets.extend(approvals.into_iter().filter(|(socket, _)| {
                     policy.load_balancers[manual_count..].iter().any(|pool| pool.targets.contains(socket))
                 }));
-                if app.config.project_gateway.is_some() {
+                if app.config.project_gateway.is_some()
+                    || app.config.managed_vks_executor.as_ref().is_some_and(|s| !s.worker_subnets.is_empty())
+                {
                     let (offer, offered_policy) = task::spawn_blocking(move || {
                         if supports_gateway_drain && supports_managed_dhcp && supports_managed_subnets {
                             let live: std::collections::BTreeSet<_> = policy.targets().map(|target| *target.ip()).collect();
@@ -405,6 +425,34 @@ pub(super) async fn edge_policy(
     } else {
         None
     };
+    if let Some(suffix) = app.config.managed_vks_executor.as_ref().and_then(|s| s.api_suffix.as_ref())
+        .filter(|suffix| headers.get("x-vmotter-kubernetes-tls").and_then(|value| value.to_str().ok()) == Some(suffix.as_str()))
+        .filter(|_| headers.get("x-vmotter-kubernetes-port").and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u16>().ok()) == Some(vmotter_edge::KUBERNETES_API_PORT))
+    {
+        let upstreams = headers.get("x-vmotter-kubernetes-upstreams").and_then(|value| value.to_str().ok())
+            .map(|value| value.split(',').filter_map(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+                .filter(std::net::Ipv4Addr::is_private).take(vmotter_edge::MAX_ROUTES)
+                .map(|ip| ip.to_string()).collect::<Vec<_>>()).unwrap_or_default();
+        let remaining = vmotter_edge::MAX_ROUTES.saturating_sub(
+            policy.http.len()+policy.tcp.len()+policy.load_balancers.len()+policy.ssh_tls.len());
+        if remaining>0 && !upstreams.is_empty() {
+            let route_suffix = suffix.clone();
+            let route_upstreams = upstreams.clone();
+            policy.kubernetes_tls = task::spawn_blocking(move || {
+                managed_api_routes(&route_suffix,&route_upstreams,observed_at,remaining as i64)
+            }).await.map_err(internal)?.map_err(internal)?;
+        }
+        if !upstreams.is_empty()
+            && headers.get("x-vmotter-kubernetes-drain").is_some_and(|value| value == "1")
+        {
+            let suffix = suffix.clone();
+            let live: std::collections::BTreeSet<_> = policy.targets().collect();
+            policy.kubernetes_drains = task::spawn_blocking(move || {
+                managed_api_drains(&suffix, &upstreams, &live)
+            }).await.map_err(internal)?.map_err(internal)?;
+        }
+    }
     if supports_managed_dhcp && supports_withdrawals && !policy.managed_dhcp.is_empty() {
         let subnets = app.config.edge_dhcp_subnets.clone();
         let withdrawn = task::spawn_blocking(move || edge::withdrawals(&subnets))
@@ -443,6 +491,7 @@ pub(super) async fn edge_report(
     let generation = status.generation;
     let route_offer = status.route_offer;
     let applied = status.applied;
+    let api_drains = status.drained_kubernetes.clone();
     let monitor = app.observation_master.is_some();
     let archive = app.observation_master.is_some()
         || app.config.instance_history.as_ref().is_some_and(|settings| settings.load_balancers);
@@ -458,6 +507,9 @@ pub(super) async fn edge_report(
                 eprintln!("VMOtter could not record the Edge route report: {error:#}");
             }
         }
+        if accepted && applied && !api_drains.is_empty() {
+            record_managed_api_drains(generation, &api_drains)?;
+        }
         Ok::<_, anyhow::Error>(accepted)
     })
     .await
@@ -467,4 +519,78 @@ pub(super) async fn edge_report(
         super::installation::record_edge(&app, generation).await;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+type ApiDrains = std::collections::BTreeMap<Uuid, std::net::SocketAddrV4>;
+
+fn managed_api_drains(
+    suffix: &str,
+    upstreams: &[String],
+    live: &std::collections::BTreeSet<std::net::SocketAddrV4>,
+) -> Result<ApiDrains> {
+    let rows = crate::storage::connect()?.query(
+        "SELECT operation_id,host(management_address) FROM vmotter.vks_api_drain_targets
+         WHERE split_part(api_hostname,'.',1) LIKE 'vks-%'
+           AND ends_with(api_hostname,'.'||$1::text) AND host(management_address)=ANY($2)
+         ORDER BY created_at,operation_id LIMIT $3",
+        &[&suffix, &upstreams, &(vmotter_edge::MAX_ROUTES as i64)],
+    )?;
+    let mut drains = ApiDrains::new();
+    for row in rows {
+        let address = row.get::<_, String>(1).parse()?;
+        let socket = std::net::SocketAddrV4::new(address, 6443);
+        if !live.contains(&socket) {
+            drains.insert(row.get(0), socket);
+        }
+    }
+    Ok(drains)
+}
+
+pub(super) fn record_managed_api_drains(generation: i64, drains: &ApiDrains) -> Result<()> {
+    let entries: Vec<_> = drains.iter().filter(|(_, target)| target.port() == 6443)
+        .map(|(op, target)| serde_json::json!({"operation": op, "address": target.ip()}))
+        .collect();
+    let mut db = crate::storage::connect()?;
+    let mut tx = db.transaction()?;
+    if tx.query_one("SELECT generation FROM vmotter.edge_policy WHERE id FOR UPDATE", &[])?
+        .get::<_, i64>(0) == generation
+    {
+        tx.execute(
+            "UPDATE vmotter.vks_cluster_operations op
+             SET api_drained_at=clock_timestamp(),api_drain_edge_generation=$1
+             FROM vmotter.vks_api_drain_targets t
+             JOIN jsonb_to_recordset($2::jsonb) AS ack(operation uuid,address inet)
+               ON ack.operation=t.operation_id AND ack.address=t.management_address
+             WHERE op.id=t.operation_id",
+            &[&generation, &serde_json::json!(entries)],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn managed_api_routes(
+    suffix: &str, upstreams: &[String], time: u64, limit: i64,
+) -> Result<Vec<vmotter_edge::KubernetesTlsRoute>> {
+    let rows = crate::storage::connect()?.query(
+        "SELECT c.api_hostname,host(h.management_address)
+         FROM vmotter.vks_clusters c
+         JOIN vmotter.vks_control_plane_reservations r ON r.cluster_id=c.id
+         JOIN vmotter.vks_control_plane_hosts h ON h.id=r.host_id AND h.state='eligible'
+         JOIN vmotter.vks_cluster_operations op ON op.cluster_id=c.id AND op.generation=c.generation
+             AND op.execution_host_revision=h.revision AND op.state='succeeded'
+         WHERE c.kind='managed' AND c.desired_state='present' AND c.observed_state='ready'
+           AND c.api_tls_generation=c.generation AND c.control_plane_ca_fingerprint IS NOT NULL
+           AND c.api_hostname=concat('vks-',replace(c.id::text,'-',''),'.',$1::text)
+           AND host(h.management_address)=ANY($2)
+         ORDER BY c.id LIMIT $3", &[&suffix,&upstreams,&limit],
+    )?;
+    rows.into_iter().map(|row| Ok(vmotter_edge::KubernetesTlsRoute {
+        hostname: row.get(0),
+        target: std::net::SocketAddrV4::new(row.get::<_,String>(1).parse()?,6443),
+        validity: vmotter_edge::RouteValidity {
+            from: time.saturating_sub(2),
+            until: time.saturating_add(60),
+        },
+    })).collect()
 }

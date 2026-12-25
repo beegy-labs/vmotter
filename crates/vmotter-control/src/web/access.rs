@@ -240,7 +240,7 @@ pub(super) async fn ssh_device_certificate(
              WHERE j.id=$1 AND k.id=$2 AND j.project_id=$3 AND j.status='succeeded'
                AND j.deletion_state IS NULL AND NOT s.external_dhcp
                AND p.released_at IS NULL AND p.withdrawn_at IS NULL
-               AND j.monitoring_slot IS NULL AND j.worker_group_id IS NULL AND j.worker_release_id IS NULL
+               AND j.monitoring_slot IS NULL AND j.managed_vks_worker_id IS NULL AND j.worker_group_id IS NULL AND j.worker_release_id IS NULL
                AND j.result->>'id' IS NOT NULL AND j.result->>'ssh_host_key' IS NOT NULL",
             &[&id,&input.key_id,&project],
         ).map_err(anyhow::Error::from)

@@ -1,5 +1,5 @@
 use super::{
-    Config, MAX_BALANCER_TARGETS, MAX_ROUTES, Policy, RouteValidity, traffic, valid_hostname,
+    Config, KUBERNETES_API_PORT, MAX_BALANCER_TARGETS, MAX_ROUTES, Policy, RouteValidity, traffic, valid_hostname,
 };
 use anyhow::{Result, ensure};
 use std::collections::BTreeSet;
@@ -20,12 +20,12 @@ impl Policy {
     }
 
     pub fn targets(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
-        self
-            .http
+        self.http
             .iter()
             .map(|route| route.target)
             .chain(self.tcp.iter().map(|route| route.target))
             .chain(self.ssh_tls.iter().map(|route| route.target))
+            .chain(self.kubernetes_tls.iter().map(|route| route.target))
             .chain(
                 self.load_balancers
                     .iter()
@@ -42,11 +42,28 @@ impl Policy {
     pub(super) fn validate(&self, config: &Config) -> Result<()> {
         super::gateway::validate(config, self)?;
         ensure!(
-            self.http.len() + self.tcp.len() + self.load_balancers.len() + self.ssh_tls.len()
+            self.http.len()
+                + self.tcp.len()
+                + self.load_balancers.len()
+                + self.ssh_tls.len()
+                + self.kubernetes_tls.len()
                 <= MAX_ROUTES,
             "too many edge routes"
         );
         let sockets: BTreeSet<_> = self.targets().collect();
+        let drains: BTreeSet<_> = self.kubernetes_drains.values().copied().collect();
+        ensure!(
+            drains.len() == self.kubernetes_drains.len()
+                && drains.len() <= MAX_ROUTES
+                && drains.iter().all(|target| {
+                    target.port() == KUBERNETES_API_PORT
+                        && config.kubernetes_tls.as_ref().is_some_and(|api| {
+                            api.upstreams.contains(target.ip())
+                        })
+                        && !sockets.contains(target)
+                }),
+            "invalid Kubernetes API drain target"
+        );
         ensure!(
             self.target_subnets
                 .keys()
@@ -105,10 +122,38 @@ impl Policy {
                 pool.hostname
             );
         }
+        let mut kubernetes_hosts = BTreeSet::new();
+        for route in &self.kubernetes_tls {
+            ensure!(
+                config.kubernetes_tls.as_ref().is_some_and(|api| {
+                    route
+                        .hostname
+                        .strip_suffix(&format!(".{}", api.suffix))
+                        .and_then(|label| label.strip_prefix("vks-"))
+                        .is_some_and(|id| {
+                            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                        && api.upstreams.contains(route.target.ip())
+                }) && valid_hostname(&route.hostname)
+                    && route.hostname == route.hostname.to_ascii_lowercase()
+                    && route.target.port() == KUBERNETES_API_PORT
+                    && route.validity.valid()
+                    && kubernetes_hosts.insert(&route.hostname),
+                "invalid managed Kubernetes TLS route"
+            );
+        }
+        if let Some(api) = &config.kubernetes_tls {
+            ensure!(
+                hostnames.iter().all(|host| !api.reserves(host))
+                    && private_hostnames.iter().all(|host| !api.reserves(host)),
+                "web hostname is inside the managed Kubernetes API suffix"
+            );
+        }
         let mut bindings = BTreeSet::new();
         for tcp in &self.tcp {
             ensure!(
                 tcp.public.port() != 0
+                    && !(config.kubernetes_tls.is_some() && tcp.public.port() == KUBERNETES_API_PORT)
                     && !(config.ssh_version_listen.is_some() && tcp.public.port() == 22)
                     && config.public_addresses.contains(tcp.public.ip())
                     && config.https.as_ref().is_none_or(|tls| {
@@ -150,16 +195,20 @@ impl Policy {
             config.listen
         );
         let (public_tls, require_sni) = if let Some(tls) = &config.https {
+            let web_listen = tls.listen;
             result.push_str(&format!(
                 "  ssl_certificate {}; ssl_certificate_key {}; ssl_protocols TLSv1.2 TLSv1.3;\n  map $https $vmotter_tls_host {{ default $host; on $vmotter_https_name; }}\n  server {{ listen {} ssl default_server; return 404; }}\n",
-                tls.certificate.display(), tls.key.display(), tls.listen,
+                tls.certificate.display(), tls.key.display(), web_listen,
             ));
             result.push_str("  map $ssl_server_name $vmotter_https_name { default \"\";");
             for name in self.public_http_hosts() {
                 result.push_str(&format!(" {name} {name};"));
             }
             result.push_str(" }\n");
-            (format!("listen {} ssl; ", tls.listen), "if ($host != $vmotter_tls_host) { return 421; } ")
+            (
+                format!("listen {web_listen} ssl; "),
+                "if ($host != $vmotter_tls_host) { return 421; } ",
+            )
         } else {
             (String::new(), "")
         };
@@ -251,17 +300,56 @@ impl Policy {
             }
         }
         result.push_str("}\n");
-        if config.kubernetes.is_some() || config.ssh_tls.is_some() {
+        if config.kubernetes.is_some()
+            || config.ssh_tls.is_some()
+            || config.kubernetes_tls.is_some()
+        {
             result.insert_str(
                 0,
                 "load_module /usr/lib/nginx/modules/ngx_stream_module.so;\n",
             );
             result.push_str("stream {\n");
-            if let Some(proxy) = &config.kubernetes {
+            let shared_kubernetes = config.kubernetes.as_ref().filter(|proxy| {
+                config.kubernetes_tls.is_some() && proxy.listen.port() == KUBERNETES_API_PORT
+            });
+            if let Some(proxy) = &config.kubernetes
+                && shared_kubernetes.is_none()
+            {
                 result.push_str(&format!(
                     "  server {{ listen {}; proxy_connect_timeout 6s; proxy_timeout 1h; proxy_pass {}:6443; }}\n",
                     proxy.listen, proxy.upstream
                 ));
+            }
+            if config.kubernetes_tls.is_some() {
+                if let Some(proxy) = shared_kubernetes {
+                    result.push_str(&format!(
+                        "  upstream vmotter_legacy_kube {{ server {}:{KUBERNETES_API_PORT}; }}\n",
+                        proxy.upstream
+                    ));
+                }
+                result.push_str("  map \"$ssl_preread_server_name:$msec\" $vmotter_tls_target { default \"\";\n");
+                if let Some(proxy) = shared_kubernetes {
+                    let host = proxy.server_name.as_deref().unwrap_or_default().replace('.', "[.]");
+                    result.push_str(&format!(
+                        "    ~*^{host}: vmotter_legacy_kube;\n"
+                    ));
+                }
+                for route in &self.kubernetes_tls {
+                    let host = route.hostname.replace('.', "[.]");
+                    let seconds = (route.validity.from..route.validity.until)
+                        .map(|second| second.to_string())
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    result.push_str(&format!(
+                        "    ~*^{host}:({seconds})[.][0-9][0-9][0-9]$ {};\n",
+                        route.target
+                    ));
+                }
+                let listen = shared_kubernetes.map_or(
+                    SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, KUBERNETES_API_PORT),
+                    |proxy| proxy.listen,
+                );
+                result.push_str(&format!("  }}\n  server {{ listen {listen}; ssl_preread on; preread_timeout 8s; proxy_connect_timeout 6s; proxy_timeout 1h; proxy_pass $vmotter_tls_target; }}\n"));
             }
             if let Some(ssh) = &config.ssh_tls {
                 result.push_str(
@@ -339,6 +427,17 @@ impl Policy {
                 result.push_str(&format!(
                     "    ip daddr {} meta l4proto tcp oifname != \"{iface}\" drop\n    ip daddr {} tcp flags & (fin | syn | rst | ack) == syn reject with tcp reset\n",
                     drain.address, drain.address
+                ));
+            }
+            result.push_str("  }\n");
+        }
+        if !self.kubernetes_drains.is_empty() {
+            result.push_str("  chain kubernetes_drain { type filter hook output priority filter; policy accept;\n");
+            for target in self.kubernetes_drains.values() {
+                result.push_str(&format!(
+                    "    ip daddr {} tcp dport {} tcp flags & (fin | syn | rst | ack) == syn reject with tcp reset\n",
+                    target.ip(),
+                    target.port()
                 ));
             }
             result.push_str("  }\n");

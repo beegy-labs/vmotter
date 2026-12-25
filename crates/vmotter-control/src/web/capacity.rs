@@ -186,7 +186,7 @@ pub(super) async fn choose_worker(
             continue;
         };
         if monitoring
-            && check_monitoring_storage(&config, &config.workers[&worker.name], size)
+            && check_worker_storage(&config, &config.workers[&worker.name], size)
                 .await
                 .is_err()
         {

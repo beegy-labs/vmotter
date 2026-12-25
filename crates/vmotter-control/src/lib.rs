@@ -14,3 +14,4 @@ pub use jobs::{Job, list, queue_create};
 
 mod web;
 pub use web::{doctor, register_site, register_site_with_bindings, serve};
+pub use vks::provision::provision_cluster;

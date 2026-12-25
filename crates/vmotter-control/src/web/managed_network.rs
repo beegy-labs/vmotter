@@ -44,7 +44,7 @@ pub(super) async fn update_project_quota(
 #[serde(deny_unknown_fields)]
 pub(super) struct Subnet {
     pub(super) worker: String,
-    bridge: String,
+    pub(super) bridge: String,
     gateway_mac: String,
     pub(super) overlay_interface: Option<String>,
 }
@@ -212,7 +212,7 @@ impl Attachment<'_> {
     }
 }
 
-fn tap(id: Uuid) -> String {
+pub(super) fn tap(id: Uuid) -> String {
     format!("vmp_{:.11}", id.simple().to_string())
 }
 
@@ -436,7 +436,18 @@ pub(super) async fn reconcile(app: App) {
                 let attached = attachment(&mut db, &config, &job)?.context("managed job lost its port")?;
                 let worker = config.workers.get(&job.host).context("worker is unavailable")?;
                 let desired = policy(&mut db, &attached, false, node_port)?;
-                runtime.block_on(sync(&config, worker, &attached, &desired))
+                runtime.block_on(sync(&config, worker, &attached, &desired))?;
+                let applied: Value = serde_json::from_slice(&desired)?;
+                db.execute(
+                    "UPDATE vmotter.vks_web_targets t SET bridge_until=least(t.observed_until,applied.until)
+                     FROM vmotter.network_port_bindings b JOIN vmotter.network_ports p ON p.id=b.port_id
+                     JOIN jsonb_to_recordset($2::jsonb) AS applied(destination text,port integer,until bigint)
+                       ON applied.destination=b.tap
+                     WHERE t.port_id=p.id AND p.subnet_id=$1 AND b.host_id=$3 AND t.vm_id=b.vm_id AND t.node_uid=b.node_uid
+                       AND t.node_port=applied.port AND t.observed_until>=applied.until",
+                    &[&subnet,&applied["gateway_ports"],&attached.host],
+                )?;
+                Ok(())
             }).await;
             match result {
                 Ok(Ok(())) => {}
@@ -638,49 +649,49 @@ mod tests {
         let previous_offer = offer(previous_generation, &["172.30.2.3:30080"], &[port])?;
         assert!(!report_gateway(previous_generation, Some(previous_offer), true, &[port])?);
         assert!(report_gateway(generation, None, true, &[port])?);
-        assert!(jobs::claim_next()?.is_none(), "generic Edge report allowed deletion");
+        assert!(jobs::claim_next(false)?.is_none(), "generic Edge report allowed deletion");
         let incorrect = offer(generation, &["172.30.2.2:30081", "172.30.2.3:30080"], &[port])?;
         assert!(report_gateway(generation, Some(incorrect), true, &[port])?);
-        assert!(jobs::claim_next()?.is_none(), "an old IP on a different port allowed deletion");
+        assert!(jobs::claim_next(false)?.is_none(), "an old IP on a different port allowed deletion");
         let unoffered = offer(generation, &["172.30.2.3:30080"], &[])?;
         assert!(report_gateway(generation, Some(unoffered), true, &[port])?);
-        assert!(jobs::claim_next()?.is_none(), "an unoffered drain allowed deletion");
+        assert!(jobs::claim_next(false)?.is_none(), "an unoffered drain allowed deletion");
         let open_socket = offer(generation, &["172.30.2.3:30080"], &[port])?;
         assert!(report_gateway(generation, Some(open_socket), true, &[])?);
-        assert!(jobs::claim_next()?.is_none(), "a live socket allowed deletion");
+        assert!(jobs::claim_next(false)?.is_none(), "a live socket allowed deletion");
         let unrelated = offer(generation, &["172.30.3.2:30080"], &[port])?;
         assert!(report_gateway(generation, Some(unrelated), true, &[port])?);
-        assert!(jobs::claim_next()?.is_none(), "an unrelated backend allowed worker deletion");
+        assert!(jobs::claim_next(false)?.is_none(), "an unrelated backend allowed worker deletion");
         let correct = offer(generation, &["172.30.2.3:30080"], &[port])?;
         assert!(report_gateway(generation, Some(correct), true, &[port])?);
-        let claim = jobs::claim_next()?.context("confirmed Gateway retirement did not unlock deletion")?;
+        let claim = jobs::claim_next(false)?.context("confirmed Gateway retirement did not unlock deletion")?;
         db.execute("UPDATE vmotter.gateway_applied SET complete_until=0", &[])?;
         jobs::dispatch_deletion(claim, |_| panic!("expired Gateway report allowed dispatch"))?;
-        assert!(jobs::claim_next()?.is_none());
+        assert!(jobs::claim_next(false)?.is_none());
 
         db.execute(
             "UPDATE vmotter.jobs SET deletion_state='failed', deletion_error='eviction blocked' WHERE id=$1",
             &[&original_job],
         )?;
         assert_eq!(crate::gateway_publication::drains(generation)?, drains);
-        assert!(jobs::claim_next()?.is_none());
+        assert!(jobs::claim_next(false)?.is_none());
         assert!(worker_rollout::resume(rollout, jobs::DEFAULT_PROJECT)?);
         let current_job = jobs::get(original_job)?.context("old worker vanished after retry")?;
         assert_eq!(current_job.deletion_state.as_deref(), Some("queued"));
         assert_eq!(crate::edge::policy()?.0, generation);
-        assert!(jobs::claim_next()?.is_none(), "retry bypassed expired drain evidence");
+        assert!(jobs::claim_next(false)?.is_none(), "retry bypassed expired drain evidence");
         let retry_offer = offer(generation, &["172.30.2.3:30080"], &[port])?;
         assert!(report_gateway(generation, Some(retry_offer), true, &[port])?);
-        let claim = jobs::claim_next()?.context("fresh drain report did not resume deletion")?;
+        let claim = jobs::claim_next(false)?.context("fresh drain report did not resume deletion")?;
         jobs::dispatch_deletion(claim, |job| {
             db.execute("UPDATE vmotter.gateway_applied SET complete_until=0", &[])?;
             jobs::verify_ready_deletion(job.id)
         })?;
         assert_eq!(jobs::get(original_job)?.unwrap().deletion_state.as_deref(), Some("queued"));
-        assert!(jobs::claim_next()?.is_none(), "expired report allowed an automatic retry");
+        assert!(jobs::claim_next(false)?.is_none(), "expired report allowed an automatic retry");
         let fresh = offer(generation, &["172.30.2.3:30080"], &[port])?;
         assert!(report_gateway(generation, Some(fresh), true, &[port])?);
-        assert!(jobs::claim_next()?.is_some(), "a new report did not unlock the automatic retry");
+        assert!(jobs::claim_next(false)?.is_some(), "a new report did not unlock the automatic retry");
 
         db.execute(
             "UPDATE vmotter.network_ports SET withdrawn_at=now()-interval '2 hours' WHERE id=$1",

@@ -16,7 +16,7 @@ SELECT g.id, coalesce(g.display_name, g.id) AS name, g.project_id, g.desired_cou
        coalesce(sum(j.vcpus),0) AS cpu, coalesce(sum(j.memory_mib),0) AS memory,
        coalesce(sum(j.root_disk_gib::bigint + j.data_disk_gib),0)::bigint AS disk
 FROM vmotter.worker_group g
-LEFT JOIN active j ON j.worker_group_id=g.id AND j.project_id=g.project_id AND j.copies=1
+LEFT JOIN active j ON j.worker_group_id=g.id AND j.project_id=g.project_id AND j.vks_cluster_id=g.cluster_id AND j.copies=1
 LEFT JOIN ready r ON r.vm=j.result->>'id' AND r.uid=j.worker_node_uid
 WHERE g.retired_at IS NULL
 GROUP BY g.id, g.project_id, g.desired_count

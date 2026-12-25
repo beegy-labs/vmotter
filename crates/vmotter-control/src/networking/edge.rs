@@ -56,7 +56,7 @@ pub(crate) struct BalancerTarget {
 }
 
 const CONSOLE_PROJECT: &str = crate::jobs::DEFAULT_PROJECT;
-const BALANCER_TARGET: &str = "project_id = $1 AND worker_group_id IS NULL
+const BALANCER_TARGET: &str = "project_id = $1 AND managed_vks_worker_id IS NULL AND worker_group_id IS NULL
     AND worker_release_id IS NULL AND monitoring_slot IS NULL AND network_port_id IS NULL AND status = 'succeeded'
     AND deletion_state IS NULL AND result->>'id' IS NOT NULL AND result->>'private_mac' <> ''";
 
@@ -242,6 +242,8 @@ impl Desired {
             withdrawals: Vec::new(),
             gateway_drains: Vec::new(),
             ssh_tls: Vec::new(),
+            kubernetes_tls: Vec::new(),
+            kubernetes_drains: Default::default(),
             http: self
                 .http
                 .iter()
@@ -435,6 +437,7 @@ pub(crate) fn dhcp_reservations(
         "SELECT s.id,p.id,host(p.address),p.mac::text,v.id,host(network(s.prefix)),masklen(s.prefix) FROM vmotter.subnets s
          JOIN vmotter.vpcs v ON v.id=s.vpc_id
          LEFT JOIN vmotter.network_ports p ON p.subnet_id=s.id AND p.released_at IS NULL AND p.withdrawn_at IS NULL
+             AND p.edge_withdrawal_required
          WHERE s.id=ANY($1) AND NOT s.external_dhcp
            AND NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS r(prefix) WHERE r.prefix::cidr && s.prefix)
          ORDER BY s.id,p.address",
@@ -962,6 +965,7 @@ pub(crate) fn report(
         status.http_routes.saturating_add(status.tcp_routes) <= MAX_ROUTES
             && status.withdrawn.len() <= vmotter_edge::MAX_WITHDRAWALS
             && status.drained_gateway_ports.len() <= vmotter_edge::MAX_WITHDRAWALS
+            && status.drained_kubernetes.len() <= MAX_ROUTES
             && status.managed_leases.as_ref().is_none_or(|leases| {
                 let now = crate::clock::epoch_seconds_or_zero();
                 leases.len() <= 64 * 256 && leases.iter().all(|lease| {

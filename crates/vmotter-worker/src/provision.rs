@@ -1,5 +1,5 @@
 mod lifecycle;
-pub use lifecycle::{PowerAction, power, ensure_worker_running, delete};
+pub use lifecycle::{PowerAction, power, ensure_worker_running, delete, inspect_failed_vks_worker};
 use crate::capacity::{DEFAULT_CPU_ALLOCATION_PERCENT, VmSize, capacity_with_cpu_allocation};
 use crate::inventory::{Instance, instance_info, instances, run, virsh, with_network};
 use anyhow::{Context, Result, ensure};
@@ -339,6 +339,14 @@ pub fn create_with_guest_login(
     ensure!(image.is_file(), "image must be a regular file");
     fs::create_dir_all(storage).context("create VM storage directory")?;
     let storage = storage.canonicalize()?;
+    let _vks_placement_lock = if vks_reservation_name(name) {
+        let lock = vks_placement_lock(&storage,name)?;
+        ensure!(storage.join(format!(".vks-retired-{name}")).symlink_metadata().is_err_and(
+            |error| error.kind()==std::io::ErrorKind::NotFound), "VKS worker reservation was retired");
+        Some(lock)
+    } else {
+        None
+    };
     ensure!(
         !path_argument(&storage)?.contains(','),
         "storage path cannot contain commas"
@@ -657,6 +665,21 @@ fn domain_name(storage: &Path, name: &str) -> Result<String> {
         return Ok(legacy);
     }
     Ok(current)
+}
+
+fn vks_reservation_name(name: &str) -> bool {
+    name.strip_prefix("w-").is_some_and(|id| {
+        id.len()==32 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+fn vks_placement_lock(storage: &Path, name: &str) -> Result<fs::File> {
+    let path = storage.join(format!(".vks-placement-{name}"));
+    ensure!(!path.is_symlink(),"VKS placement lock must be a regular file");
+    let lock = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    ensure!(lock.metadata()?.is_file(),"VKS placement lock must be a regular file");
+    lock.lock().context("lock the VKS worker reservation")?;
+    Ok(lock)
 }
 
 #[cfg(test)]
