@@ -119,11 +119,11 @@ async fn lookup(
         .collect())
 }
 
-fn address_ttl(
+fn address_matches(
     records: &[Record],
     request: &Request,
     allowed: &BTreeSet<IpAddr>,
-) -> Result<Option<(bool, u32)>> {
+) -> Result<Option<bool>> {
     let aliases: Vec<_> = records
         .iter()
         .filter(|record| record.kind == "CNAME")
@@ -145,7 +145,6 @@ fn address_ttl(
         &request.assigned
     };
     let mut found = false;
-    let mut ttl = records.iter().map(|record| record.ttl).min().unwrap_or(60);
     for record in records
         .iter()
         .filter(|record| matches!(record.kind.as_str(), "A" | "AAAA"))
@@ -153,10 +152,9 @@ fn address_ttl(
         if &record.owner != owner || !allowed.contains(&record.data.parse::<IpAddr>()?) {
             return Ok(None);
         }
-        ttl = ttl.min(record.ttl);
         found = true;
     }
-    Ok(Some((found, ttl)))
+    Ok(Some(found))
 }
 
 async fn authority(name: &str, resolver: Ipv4Addr) -> Result<Option<Ipv4Addr>> {
@@ -214,7 +212,9 @@ async fn verify(request: &Request, allowed: &BTreeSet<IpAddr>) -> Result<Option<
         if records.is_empty() {
             need_txt = true;
         } else if let Some(cname_ttl) = cname_ttl(&records, &request.assigned) {
-            ttl = ttl.min(cname_ttl);
+            if authoritative {
+                ttl = ttl.min(cname_ttl);
+            }
         } else {
             return Ok(None);
         }
@@ -234,23 +234,26 @@ async fn verify(request: &Request, allowed: &BTreeSet<IpAddr>) -> Result<Option<
             let Some(record) = records.iter().find(|record| record.data == expected) else {
                 return Ok(None);
             };
-            ttl = ttl.min(record.ttl);
+            if authoritative {
+                ttl = ttl.min(record.ttl);
+            }
         }
     }
     for server in RESOLVERS {
         let mut found = false;
         for kind in ["A", "AAAA"] {
             let records = answer(server, host, kind, false).await?;
-            let Some((got_address, address_ttl)) = address_ttl(&records, request, allowed)? else {
+            let Some(got_address) = address_matches(&records, request, allowed)? else {
                 return Ok(None);
             };
-            ttl = ttl.min(address_ttl);
             found |= got_address;
         }
         if !found {
             return Ok(None);
         }
     }
+    // The authoritative ownership TTL bounds the proof. Cached answers are
+    // checked again on each refresh, even when their remaining TTL is near zero.
     Ok((ttl > 0).then_some(ttl))
 }
 
@@ -331,7 +334,11 @@ fn publish(request: Request, ttl: u32) -> Result<()> {
                  ON CONFLICT (hostname) DO UPDATE SET verified_until=excluded.verified_until,
                     cluster_id=excluded.cluster_id,route_uid=excluded.route_uid,
                     cluster_generation=excluded.cluster_generation,route_generation=excluded.route_generation,
-                    gateway_checked_at=NULL
+                    gateway_checked_at=CASE WHEN
+                        (vks_web_alias_owners.cluster_id,vks_web_alias_owners.route_uid,
+                         vks_web_alias_owners.cluster_generation,vks_web_alias_owners.route_generation)
+                        =(excluded.cluster_id,excluded.route_uid,excluded.cluster_generation,excluded.route_generation)
+                        THEN vks_web_alias_owners.gateway_checked_at END
                  WHERE (vks_web_alias_owners.cluster_id,vks_web_alias_owners.route_uid,
                         vks_web_alias_owners.cluster_generation,vks_web_alias_owners.route_generation)
                        =(excluded.cluster_id,excluded.route_uid,excluded.cluster_generation,excluded.route_generation)
@@ -400,7 +407,7 @@ async fn refresh_gateway(settings: &crate::vks::managed_execution::Settings, lea
     )
     .await??;
     if proof["outcome"] != "complete" {
-        return Ok(());
+        anyhow::bail!("host has not verified the alias Gateway ({})", proof["outcome"]);
     }
     ensure!(
         proof["ca_fingerprint"] == ca
@@ -482,6 +489,7 @@ async fn refresh_gateway(settings: &crate::vks::managed_execution::Settings, lea
                 }));
             }
         }
+        let has_verified_worker = !verified_workers.is_empty();
         tx.execute("UPDATE vmotter.vks_web_alias_targets SET observed_until=0 WHERE hostname=$1", &[&hostname])?;
         tx.execute(
             "INSERT INTO vmotter.vks_web_alias_targets
@@ -505,6 +513,7 @@ async fn refresh_gateway(settings: &crate::vks::managed_execution::Settings, lea
             &[&hostname,&cluster,&generation,&route_uid,&route_generation,&node_port,&Value::Array(verified_workers),&subnets,&certificate_until],
         )?;
         tx.commit()?;
+        ensure!(has_verified_worker, "alias Gateway has no worker with matching DHCP leases");
         Ok(())
     }).await??;
     Ok(())
@@ -590,13 +599,13 @@ mod tests {
         let alias = record(&request.hostname, "CNAME", "vks-test.web.example.com.");
         let good = record(&request.assigned, "A", "203.0.113.3");
         assert_eq!(
-            address_ttl(&[alias, good], &request, &allowed)?,
-            Some((true, 45))
+            address_matches(&[alias, good], &request, &allowed)?,
+            Some(true)
         );
         let alias = record(&request.hostname, "CNAME", "tunnel.example.com.");
-        assert_eq!(address_ttl(&[alias], &request, &allowed)?, None);
+        assert_eq!(address_matches(&[alias], &request, &allowed)?, None);
         let unapproved = record(&request.hostname, "AAAA", "2001:db8::3");
-        assert_eq!(address_ttl(&[unapproved], &request, &allowed)?, None);
+        assert_eq!(address_matches(&[unapproved], &request, &allowed)?, None);
         Ok(())
     }
 
