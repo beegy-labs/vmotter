@@ -95,7 +95,7 @@ pub(crate) fn vks_netplan(
     }
     writeln!(
         network,
-        "  data:\n    match: {{macaddress: '{data_mac}'}}\n    set-name: data0\n    mtu: {mtu}\n    optional: true\n    accept-ra: false\n    link-local: []\n    dhcp4: true\n    dhcp4-overrides: {{use-dns: false, use-mtu: false}}"
+        "  data:\n    match: {{macaddress: '{data_mac}'}}\n    set-name: data0\n    mtu: {mtu}\n    optional: true\n    accept-ra: false\n    link-local: []\n    dhcp4: true\n    dhcp4-overrides: {{use-mtu: false}}"
     )?;
     Ok(network)
 }
