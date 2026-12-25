@@ -59,6 +59,9 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!("../migrations/101_vks_control_plane_patches.sql"))?;
     transaction.batch_execute(include_str!("../migrations/102_managed_vks_worker_rollouts.sql"))?;
     transaction.batch_execute(include_str!("../migrations/103_vks_minor_upgrades.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/104_dedicated_compute_hosts.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/105_dedicated_compute_preflight.sql"))?;
+    transaction.batch_execute(include_str!("../migrations/106_dedicated_compute_api_preflight.sql"))?;
 
 
 

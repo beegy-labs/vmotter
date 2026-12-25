@@ -32,6 +32,7 @@ mod vks;
 mod vks_access;
 mod vks_cleanup;
 mod vks_control_plane;
+mod dedicated_compute;
 mod vks_observation;
 mod vks_patch;
 mod vks_workers;
@@ -673,6 +674,10 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
                 .route("/settings/observation/instances/{id}", axum::routing::put(observation_modes::update))
                 .route("/settings/project-accounts/{project}", axum::routing::put(project_accounts::save).delete(project_accounts::remove))
                 .route("/settings/project-quota/{project}", get(managed_network::project_quota).put(managed_network::update_project_quota))
+                .route("/settings/compute/dedicated-hosts", get(dedicated_compute::list).post(dedicated_compute::register))
+                .route("/settings/compute/dedicated-hosts/{id}/preflight", post(dedicated_compute::preflight))
+                .route("/settings/compute/dedicated-hosts/{id}/reservation", post(dedicated_compute::reserve))
+                .route("/settings/compute/dedicated-hosts/{id}/reservation/{cluster}", axum::routing::delete(dedicated_compute::release))
                 .route("/settings/vks/clusters", get(vks_control_plane::admin_inventory))
                 .route("/settings/vks/control-plane-hosts", get(vks_control_plane::list_hosts).post(vks_control_plane::register_host))
                 .route("/settings/vks/control-plane-hosts/{id}", axum::routing::put(vks_control_plane::review_host))
