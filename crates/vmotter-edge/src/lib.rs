@@ -202,6 +202,7 @@ struct ManagedSubnet {
     network: Ipv4Addr,
     prefix: u8,
     interface: String,
+    dhcp_server: Option<Ipv4Addr>,
     #[serde(default)]
     internet: bool,
     #[serde(default)]
@@ -516,6 +517,9 @@ impl Config {
             ensure!(
                 network & mask == network
                     && Ipv4Addr::from(network | !mask).is_private()
+                    && subnet.dhcp_server.is_none_or(|server| {
+                        self.managed_dnsmasq && subnet.contains_host(server)
+                    })
                     && networks.iter().all(|(other, other_mask)| {
                         let common = mask & other_mask;
                         network & common != other & common
@@ -958,7 +962,7 @@ mod tests {
         });
         let subnet = Uuid::new_v4();
         config.managed_subnets.insert(subnet,ManagedSubnet {
-            vpc: Uuid::new_v4(),network:"172.29.54.0".parse().unwrap(),prefix:24,interface:"vks0".into(),internet:false,resolvers:Vec::new(),
+            vpc: Uuid::new_v4(),network:"172.29.54.0".parse().unwrap(),prefix:24,interface:"vks0".into(),dhcp_server: None,internet:false,resolvers:Vec::new(),
         });
         config.validate().unwrap();
         let target = "172.29.54.12:31000".parse().unwrap();
@@ -1088,6 +1092,7 @@ mod tests {
                 network: "172.30.1.0".parse().unwrap(),
                 prefix: 24,
                 interface: "vmo_a".into(),
+                dhcp_server: None,
                 internet: false,
                 resolvers: Vec::new(),
             },
@@ -1099,6 +1104,7 @@ mod tests {
                 network: "172.30.2.0".parse().unwrap(),
                 prefix: 24,
                 interface: "vmo_b".into(),
+                dhcp_server: None,
                 internet: false,
                 resolvers: Vec::new(),
             },
@@ -1294,6 +1300,7 @@ mod tests {
                 network: format!("172.30.{index}.0").parse().unwrap(),
                 prefix: 24,
                 interface: format!("vxlan{index}"),
+                dhcp_server: None,
                 internet: false,
                 resolvers: Vec::new(),
             });

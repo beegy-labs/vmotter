@@ -458,6 +458,20 @@ pub(super) fn nftables(config: &Config, policy: &Policy) -> String {
     let prohibited = prohibited.into_iter().collect::<Vec<_>>().join(", ");
     for (id, subnet) in &config.managed_subnets {
         let iface = &subnet.interface;
+        if let Some(server) = subnet.dhcp_server
+            && let Some(plan) = policy.managed_dhcp.get(id)
+        {
+            for client in plan.reservations.iter().filter(|entry| entry.address != server) {
+                let address = client.address;
+                let mac = &client.mac;
+                rules.push_str(&format!(
+                    "    iifname \"{iface}\" oifname \"{iface}\" ether saddr {mac} ip saddr {{ 0.0.0.0, {address} }} ip daddr {{ {server}, 255.255.255.255 }} udp sport 68 udp dport 67 accept\n"
+                ));
+                rules.push_str(&format!(
+                    "    iifname \"{iface}\" oifname \"{iface}\" ip saddr {server} ip daddr {{ {address}, 255.255.255.255 }} udp sport 67 udp dport 68 accept\n"
+                ));
+            }
+        }
         for route in &policy.tcp {
             if policy.target_subnets.get(&route.target) == Some(id) {
                 rules.push_str(&format!(
@@ -542,7 +556,7 @@ mod tests {
         let mut config = super::super::tests::config();
         config.managed_dnsmasq = true;
         config.managed_subnets = serde_json::from_value(serde_json::json!({
-            (a.to_string()): {"vpc":vpc_a,"network":"172.30.1.0","prefix":24,"interface":"vmo_a","internet":true},
+            (a.to_string()): {"vpc":vpc_a,"network":"172.30.1.0","prefix":24,"interface":"vmo_a","internet":true,"dhcp_server":"172.30.1.2"},
             (b.to_string()): {"vpc":vpc_b,"network":"172.30.2.0","prefix":24,"interface":"vmo_b"}
         })).unwrap();
         let mut policy = Policy {
@@ -587,6 +601,10 @@ mod tests {
         assert!(nft.lines().any(|line| line.contains("198.51.100.11/32") && line.ends_with("drop")));
         assert!(nft.contains("172.30.1.0/24 masquerade"));
         assert!(!nft.contains("172.30.2.0/24 masquerade"));
+        assert!(nft.contains(
+            "iifname \"vmo_a\" oifname \"vmo_a\" ether saddr 02:00:00:00:00:01 ip saddr { 0.0.0.0, 172.30.1.10 } ip daddr { 172.30.1.2, 255.255.255.255 } udp sport 68 udp dport 67 accept"
+        ));
+        assert!(!nft.contains("iifname \"vmo_b\" oifname \"vmo_b\""));
         policy.gateway_drains.push(GatewayDrain {
             port: Uuid::new_v4(),
             subnet: a,
