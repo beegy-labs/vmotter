@@ -15,7 +15,7 @@ export const pageTitles = {
   'communication-paths': 'Communication paths',
   'service-observations': 'Service logs and audit',
   metal: 'Physical servers',
-  vks: 'Shared VKS monitoring',
+  vks: 'VKS monitoring',
   'fleet-hosts': 'Nodes',
   'fleet-events': 'Host changes',
   'fleet-networks': 'VPCs and network ports',
@@ -32,7 +32,6 @@ export const pageTitles = {
   'patch-notes': 'Release notes',
   account: 'Account',
   profile: 'My account',
-  'worker-group': 'Shared VKS',
   'vks-admin': 'Managed VKS inventory',
   'vks-hosts': 'Dedicated compute hosts',
   'vks-quotas': 'VKS cluster quotas',
@@ -45,7 +44,7 @@ const admin = {
   manage: [
     ['Compute hosts', 'fleet-registration', 'nodes'],
     [pageTitles.templates, 'templates'],
-    ['Managed VKS administration', 'vks-admin', 'vks-hosts', 'vks-quotas', 'vks-cleanup', 'worker-group'],
+    ['Managed VKS administration', 'vks-admin', 'vks-hosts', 'vks-quotas', 'vks-cleanup'],
     ['Virtual networks', 'network-settings', 'port-verification'],
     ['Domains and access rules', 'domains', 'access', 'connectivity'],
     ['Log management', 'monitoring'],
@@ -143,6 +142,7 @@ export function monitorRoute(params) {
 }
 
 export function managementPage(view) {
+  if (view === 'worker-group') return 'vks-admin';
   if (!view) return null;
   return admin.manage.flatMap(([, ...pages]) => pages).find(page => managementView(page) === view) ?? null;
 }

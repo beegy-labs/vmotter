@@ -14,7 +14,10 @@
   const titles = { physical: 'Physical host history', vks: 'VKS node history', edge: 'Edge traffic' };
   const labels = { cpu: 'CPU usage', memory: 'Memory', rx: 'Network RX', tx: 'Network TX' };
   let hours = $state(untrack(() => hoursProp));
-  let cluster = $state(untrack(() => clusters.length === 1 ? clusters[0] : ''));
+  const targets = $derived(clusters.map(item => typeof item === 'string' ? { id: item, label: item } : item));
+  let selectedCluster = $state('');
+  const cluster = $derived(targets.length === 1 ? targets[0].id :
+    targets.find(item => item.id === selectedCluster)?.id ?? '');
   let selected = $state('');
   let role = $state('');
   let metric = $state('');
@@ -85,9 +88,9 @@
       {#if kind === 'vks'}
         {#if clusters.length > 1}
           <label>{t('Cluster')}
-            <select bind:value={cluster} onchange={() => selected = ''}>
+            <select value={cluster} onchange={event => { selectedCluster = event.currentTarget.value; selected = ''; }}>
               <option value="">{t('All clusters')}</option>
-              {#each clusters as id}<option value={id}>{id}</option>{/each}
+              {#each targets as item (item.id)}<option value={item.id}>{item.label}</option>{/each}
             </select>
           </label>
         {/if}
@@ -104,7 +107,7 @@
           <select bind:value={selected}>
             <option value="">{t('All observed sources')}</option>
             {#each eligible as source (source.id)}
-              <option value={source.id}>{hostNames.get(source.id) ?? (source.name === source.id ? source.id.slice(0, 8) : source.name)}{#if !cluster && source.cluster} · {source.cluster}{/if}</option>
+              <option value={source.id}>{hostNames.get(source.id) ?? (source.name === source.id ? source.id.slice(0, 8) : source.name)}{#if !cluster && source.cluster} · {targets.find(target => target.id === source.cluster)?.label ?? source.cluster}{/if}</option>
             {/each}
           </select>
         </label>

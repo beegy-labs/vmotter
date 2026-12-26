@@ -4,14 +4,13 @@
   import ResourceInspector from '../../shared/ui/ResourceInspector.svelte';
   import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { previousPageOffset, observationLabels, observationOptions } from "../../shared/observability/observation.js";
-  import WorkerGroupCapacityTable from "../../shared/ui/WorkerGroupCapacityTable.svelte";
   import SiteInventory from './SiteInventory.svelte';
   import { formatNullableNumber as number } from '../../shared/format/format-metrics.js';
   import { nodeRoles } from '../../shared/observability/node-roles.js';
   import { onMount, tick } from 'svelte';
 
   let { api, t, openCluster, openHosts, openNetwork, openEvents } = $props();
-  const readFleetEvents = createFleetEventReader(api);
+  const readFleetEvents = $derived(createFleetEventReader(api));
   const views = ['summary', 'clusters', 'nodes', 'pods'];
   const states = {
     disabled: 'Kubernetes is not configured.',
@@ -502,16 +501,17 @@
       <div class="fleet-static-metric"><span>{t('Zones')}</span><strong>{number(summary.registration?.zones)}</strong></div>
     </div>
     <SiteInventory inventory={summary.site_inventory} {t} {region} {openHosts} />
-    {#if summary.managed_vks}
-      {@const service = summary.vks_global}
+    {#if summary.managed_clusters?.length}
       <section class="panel">
-        <div class="panel-heading"><h2>VKS · {t('All regions')}</h2>
-          <span>{t('Active worker groups')} · {number(service?.active_groups)}</span>
+        <div class="panel-heading"><h2>{t('Managed VKS clusters')} · {summary.managed_clusters.length}</h2>
+          <span>{t('Ready nodes / target')}</span>
         </div>
-        <div class="fleet-details">
-          <span>{t('Ready masters / total')} <strong>{number(service?.masters?.ready)} / {number(service?.masters?.total)}</strong></span>
-        </div>
-        <WorkerGroupCapacityTable groups={service?.groups} {t} />
+        {#each summary.managed_clusters as item (item.id)}
+          <div class="fleet-details">
+            <span>{item.name} · {item.region} · {item.id.slice(0, 8)}</span>
+            <strong>{number(item.ready)} / {number(item.target)}</strong>
+          </div>
+        {/each}
       </section>
     {/if}
     {#if summary.host_issues?.length || summary.network_observation?.mismatched_ports || summary.network_observation?.stale_ports

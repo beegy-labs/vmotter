@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte';
+  import { clusterPlacements, clusterStateLabel } from './managed-cluster.js';
   import ManagedClusterDetails from './ManagedClusterDetails.svelte';
 
   let { api, t, readOnly = false } = $props();
@@ -58,11 +59,6 @@
     return () => clearInterval(timer);
   });
 
-  const states = {
-    unknown: 'Pending', provisioning: 'Provisioning in progress', ready: 'Ready',
-    degraded: 'Needs attention', retiring: 'Deletion in progress', absent: 'Deletion recorded',
-  };
-
   async function load(includeOptions = true) {
     if (busy) return;
     busy = true;
@@ -78,10 +74,10 @@
       if (placements.status === 'fulfilled') {
         const result = placements.value;
         if (result) {
-          options = Array.isArray(result) ? result : result.options;
+          options = clusterPlacements(Array.isArray(result) ? result : result.options);
           placementReason = result.reason ?? null;
-          if (options.length === 1) placement = optionId(options[0]);
-          else if (!options.some(option => optionId(option) === placement)) placement = '';
+          if (options.length === 1) placement = options[0].key;
+          else if (!options.some(option => option.key === placement)) placement = '';
         }
       } else {
         options = [];
@@ -92,7 +88,7 @@
 
   async function create(event) {
     event.preventDefault();
-    const candidate = options.find(option => optionId(option) === placement);
+    const candidate = options.find(option => option.key === placement);
     if (readOnly || creating || !name.trim() || !candidate) return;
     const { region_id, vpc_id, zone_id, version } = candidate;
     const body = JSON.stringify({ name: name.trim(), region_id, vpc_id, zone_id, version });
@@ -120,10 +116,6 @@
     } finally {
       creating = false;
     }
-  }
-
-  function optionId(option) {
-    return [option.vpc_id, option.zone_id, option.version].join('/');
   }
 
   async function download(cluster) {
@@ -195,7 +187,7 @@
   {#if notice}<p class="muted panel-text" role="status">{notice}</p>{/if}
   {#if active}
     {#key active.id}
-      <ManagedClusterDetails cluster={active} {api} {t} {readOnly} {download} {revoke} accessPending={pending.has(active.id)} refresh={load} stateLabel={states[active.observed_state] ?? 'Unknown'} />
+      <ManagedClusterDetails cluster={active} {api} {t} {readOnly} {download} {revoke} accessPending={pending.has(active.id)} refresh={load} />
     {/key}
   {:else if selected}
     {#if clusters && !busy && !listError}<p class="empty">{t('Cluster unavailable.')}</p>{/if}
@@ -208,8 +200,8 @@
         <label>{t('Placement and Kubernetes version')}
           <select required bind:value={placement} disabled={creating || options.length === 1}>
             <option value="">{t('Select placement')}</option>
-            {#each options as option (optionId(option))}
-              <option value={optionId(option)}>{option.region} / {option.zone} / {option.vpc} · {option.version}</option>
+            {#each options as option (option.key)}
+              <option value={option.key}>{option.label}</option>
             {/each}
           </select>
         </label>
@@ -242,7 +234,7 @@
               </td>
               <td>
                 <span class="pill status-pill" class:green={cluster.observed_state === 'ready'}
-                  class:failed={cluster.observed_state === 'degraded'}>{t(states[cluster.observed_state] ?? 'Unknown')}</span>
+                  class:failed={cluster.observed_state === 'degraded'}>{t(clusterStateLabel(cluster.observed_state))}</span>
                 {#if cluster.operation_phase && cluster.operation_phase !== 'complete'}
                   <div class="muted">{t('vks_phase_' + cluster.operation_phase)}</div>
                 {/if}

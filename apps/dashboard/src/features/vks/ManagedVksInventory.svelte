@@ -1,5 +1,7 @@
 <script>
   import { onMount } from 'svelte';
+  import { clusterStateLabel } from './managed-cluster.js';
+  import ClusterNodes from './ClusterNodes.svelte';
   import StoredHistory from '../monitoring/StoredHistory.svelte';
 
   let { api, t } = $props();
@@ -9,7 +11,8 @@
   let history = $state(false);
   let busy = $state(false);
   let error = $state('');
-  let observed = $state(null);
+  let selected = $state(null);
+  const observed = $derived(page?.items.find(item => item.id === selected));
 
   onMount(() => { void load(); });
 
@@ -33,17 +36,16 @@
     event.preventDefault();
     filter = search.trim();
     page = null;
+    selected = null;
     void load();
   }
 
   function toggleHistory(event) {
     history = event.currentTarget.checked;
     page = null;
+    selected = null;
     void load();
   }
-
-  const stateLabels = { unknown: 'Pending', provisioning: 'Provisioning in progress', ready: 'Ready',
-    degraded: 'Needs attention', retiring: 'Deletion in progress', absent: 'Deletion recorded' };
 </script>
 
 <section class="panel" aria-busy={busy}>
@@ -61,7 +63,7 @@
     <div class="table-scroll adaptive-table-panel">
       <table class="adaptive-table">
         <thead><tr>
-          {#each ['Cluster', 'Location', 'Status', 'Ready managed workers / target'] as label}
+          {#each ['Cluster', 'Location', 'Status', 'Ready nodes / target'] as label}
             <th scope="col">{t(label)}</th>
           {/each}
         </tr></thead>
@@ -70,32 +72,37 @@
             <tr>
               <th scope="row">
                 <button type="button" class="secondary" aria-pressed={observed?.id === item.id}
-                  onclick={() => { observed = observed?.id === item.id ? null : item; }}>{item.name}</button>
+                  onclick={() => { selected = selected === item.id ? null : item.id; }}>{item.name}</button>
                 <div class="muted">{item.owner} · Kubernetes {item.version}</div>
                 {#if item.created_by && item.created_by !== item.owner}
                   <small>{t('Created by')} · {item.created_by}</small>
                 {/if}
               </th>
               <td data-label={t('Location')}>
-                {[item.region, ...item.zones, item.vpc].filter(Boolean).join(' / ') || '—'}
+                {[item.region, ...item.zones].filter(Boolean).join(' / ') || '—'}
                 <div class="muted">{item.master_type ? t(item.master_type === 'internal' ? 'Internal VM' : 'Registered machine') : '—'}
                   {#if item.master_state} · {t('vks_host_' + item.master_state)}{/if}
                 </div>
+                {#if item.vpc}
+                  <details>
+                    <summary>{t('VPC')}</summary>
+                    <div>{item.vpc}</div>
+                  </details>
+                {/if}
               </td>
-              <td data-label={t('Status')}>{t(stateLabels[item.state] ?? 'Unknown')}
+              <td data-label={t('Status')}>{t(clusterStateLabel(item.state))}
                 {#if item.phase && item.phase !== 'complete'}<div class="muted">{t('vks_phase_' + item.phase)}</div>{/if}
                 {#if item.failure}<div class="error">{t(item.failure)}</div>{/if}
                 {#if item.failed_workers}<div class="error">{t('Failed')} · {item.failed_workers}</div>{/if}
                 {#if item.reclaiming}<div>{t('Reclaiming')} · {item.reclaiming}</div>{/if}
                 {#if item.operation_at}<small>{t('Updated')} · {new Date(item.operation_at).toLocaleString()}</small>{/if}
               </td>
-              <td data-label={t('Ready managed workers / target')}>
+              <td data-label={t('Ready nodes / target')}>
                 <strong>{item.confirmed_ready ?? '—'} / {item.desired_workers}</strong>
                 <details>
                   <summary>{t('Details')}</summary>
-                  <div>{t('Active groups')} · {item.active_groups}</div>
-                  <div>{t('Reserved workers')} · {item.reserved_workers}</div>
-                  <div>{t('Provisioned workers')} · {item.provisioned_workers}</div>
+                  <div>{t('Reserved nodes')} · {item.reserved_workers}</div>
+                  <div>{t('Provisioned nodes')} · {item.provisioned_workers}</div>
                   <div>{t('Recorded ready')} · {item.recorded_ready}</div>
                   <div>{t('Last node observation')} · {item.nodes_observed_at ? new Date(item.nodes_observed_at).toLocaleString() : '—'}</div>
                 </details>
@@ -115,6 +122,12 @@
 {#if observed}
   {#key observed.id}
     <section class="panel">
+      {#if !history}
+        <header class="panel-heading"><h2>{observed.name} · {t('Nodes')}</h2></header>
+        <div class="inventory-filter">
+          <ClusterNodes nodes={observed.nodes} observedAt={observed.nodes_observed_at} {t} />
+        </div>
+      {/if}
       <header class="panel-heading"><h2>{observed.name} · {t('VKS node history')}</h2></header>
       <StoredHistory {api} {t} kind="vks" clusters={[observed.id]} heading={false} measurements={['cpu', 'memory']} />
     </section>

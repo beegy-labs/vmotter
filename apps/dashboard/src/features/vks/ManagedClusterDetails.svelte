@@ -1,22 +1,29 @@
 <script>
   import { untrack } from 'svelte';
+  import ClusterNodes from './ClusterNodes.svelte';
+  import { clusterStateLabel, nodeUpdates } from './managed-cluster.js';
 
-  let { cluster, api, t, readOnly, download, revoke, accessPending, refresh, stateLabel } = $props();
-  let groups = $state(null);
+  let { cluster, api, t, readOnly, download, revoke, accessPending, refresh } = $props();
+  let inventory = $state(null);
+  let adding = $state(false);
+  let count = $state(1);
+  const nodeRequests = new Map();
+  const updates = $derived(nodeUpdates(inventory, options.profiles ?? []));
+  const updating = $derived(updates.some(item => item.active));
   let operations = $state([]);
   let credentials = $state([]);
   let patches = $state({ operations: [], versions: [] });
   let patchVersion = $state('');
   let maintenanceTime = $state('');
   let rolloutProfiles = $state({});
-  const rolloutRequests = new Map();
+
   let patchRequest;
   let activePatch = $derived(patches.operations.some(item => !['succeeded', 'cancelled'].includes(item.state)));
   let patchLock = $derived(patches.operations.some(item => ['backing_up', 'prepared', 'inspecting'].includes(item.state)));
 
   let options = $state({ enabled: false });
   let loading = $state(false);
-  let section = $state('operations');
+  let section = $state('nodes');
   let sectionErrors = $state({});
   const aliasStatus = {
     pending: 'Awaiting domain verification.',
@@ -24,21 +31,18 @@
     conflict: 'This hostname is bound to another route.',
     dns_verified: 'DNS verified. Check the Gateway TLS certificate.',
   };
-  const sections = { operations: 'Operation history', access: 'Cluster access', workers: 'VKS worker groups' };
+  const sections = { nodes: 'Nodes', access: 'Cluster access', operations: 'Operation history' };
   let working = $state(false);
   let message = $state('');
   let error = $state('');
-  let name = $state('');
   let subnet = $state('');
   let profile = $state('');
-  let initial = $state(1);
-  let targets = $state({});
   let confirmation = $state('');
   let preserve = $state(false);
   let deleteRequest;
   let base = $derived('/api/vks/clusters/' + cluster.id);
   let present = $derived(cluster.desired_state === 'present');
-  let canScale = $derived(!readOnly && !patchLock && options.enabled && !sectionErrors.workers && !sectionErrors.operations && cluster.can_manage && present && cluster.observed_state === 'ready');
+  let canScale = $derived(!readOnly && !patchLock && !updating && options.enabled && !sectionErrors.nodes && !sectionErrors.operations && cluster.can_manage && present && cluster.observed_state === 'ready');
 
   $effect(() => {
     // Refresh stored detail as the parent's operation state advances.
@@ -47,24 +51,25 @@
   });
 
   $effect(() => {
-    const maintenance = activePatch || groups?.some(rolloutActive);
-    const changing = groups?.some(group => group.awaiting_host || group.provisioning || group.joining || group.reclaiming || group.retiring);
-    if (!maintenance && !(section === 'workers' && changing)) return;
+    const maintenance = activePatch || updating;
+    if (!present || (!maintenance && section !== 'nodes')) return;
+    const changing = inventory?.nodes.some(node => ['awaiting_host', 'provisioning', 'joining', 'reclaiming'].includes(node.state));
     const timer = setInterval(async () => {
       if (document.hidden || working || loading) return;
-      if (maintenance || sectionErrors.workers) {
+      if (maintenance || sectionErrors.nodes || sectionErrors.operations) {
         await Promise.all([load(), refresh(false)]);
         return;
       }
-      loading = true;
       try {
-        updateWorkers(await api(base + '/worker-groups'));
+        loading = true;
+        inventory = await api(base + '/nodes');
       } catch (failure) {
-        sectionErrors.workers = failure.message;
+        inventory = null;
+        sectionErrors.nodes = failure.message;
       } finally {
         loading = false;
       }
-    }, 15_000);
+    }, changing || maintenance ? 15_000 : 30_000);
     return () => clearInterval(timer);
   });
 
@@ -79,16 +84,16 @@
     loading = true;
     error = '';
     try {
-      const [workerGroups, workerOptions, operationHistory, accessHistory, maintenance] = await Promise.allSettled([
-        api(base + '/worker-groups'), api(base + '/worker-options'), api(base + '/operations'), api(base + '/credentials'), api(base + '/control-plane-patches'),
+      const [nodeList, nodeOptions, operationHistory, accessHistory, maintenance] = await Promise.allSettled([
+        api(base + '/nodes'), api(base + '/node-options'), api(base + '/operations'), api(base + '/credentials'), api(base + '/control-plane-patches'),
       ]);
       sectionErrors = {
-        workers: [workerGroups, workerOptions].find(result => result.status === 'rejected')?.reason.message,
+        nodes: [nodeList, nodeOptions].find(result => result.status === 'rejected')?.reason.message,
         operations: [operationHistory, maintenance].find(result => result.status === 'rejected')?.reason.message,
         access: accessHistory.status === 'rejected' ? accessHistory.reason.message : null,
       };
-      if (workerGroups.status === 'fulfilled') updateWorkers(workerGroups.value);
-      options = workerOptions.status === 'fulfilled' ? workerOptions.value : { enabled: false };
+      inventory = nodeList.status === 'fulfilled' ? nodeList.value : null;
+      options = nodeOptions.status === 'fulfilled' ? nodeOptions.value : { enabled: false };
       if (options.subnets?.length === 1) subnet = options.subnets[0].id;
       else if (!options.subnets?.some(item => item.id === subnet)) subnet = '';
       if (operationHistory.status === 'fulfilled') operations = operationHistory.value;
@@ -100,14 +105,6 @@
     } finally {
       loading = false;
     }
-  }
-
-  function updateWorkers(next) {
-    const previous = new Map(groups?.map(group => [group.id, group.desired]));
-    groups = next;
-    targets = Object.fromEntries(groups.map(group => [group.id,
-      targets[group.id] !== undefined && targets[group.id] !== previous.get(group.id)
-        ? targets[group.id] : group.desired]));
   }
 
   async function mutate(path, method, data, key) {
@@ -132,59 +129,50 @@
     }
   }
 
-  const groupNamePattern = String.raw`[a-z0-9](?:[a-z0-9\x2d]{0,61}[a-z0-9])?`;
   const profileId = choice => choice.release_id + '/' + choice.template_id;
-  let eligibleProfiles = $derived(options.profiles?.filter(choice => choice.subnet_ids.includes(subnet)) ?? []);
+  const eligibleProfiles = $derived(options.profiles?.filter(choice => choice.subnet_ids.includes(subnet)) ?? []);
+  const selectedProfile = $derived(eligibleProfiles.find(choice => profileId(choice) === profile));
   $effect(() => {
-    if (eligibleProfiles.length === 1) profile = profileId(eligibleProfiles[0]);
-    else if (!eligibleProfiles.some(choice => profileId(choice) === profile)) profile = '';
+    if (!selectedProfile) profile = eligibleProfiles.length === 1 ? profileId(eligibleProfiles[0]) : '';
   });
 
-  async function addGroup(event) {
+  // A lost response can be retried without provisioning a second set of nodes.
+  async function requestNodes(path, data) {
+    const key = JSON.stringify([path, data]);
+    if (!nodeRequests.has(key)) nodeRequests.set(key, crypto.randomUUID());
+    if (!await mutate(path, 'POST', { ...data, request_id: nodeRequests.get(key) })) return false;
+    nodeRequests.delete(key);
+    return true;
+  }
+
+  async function addNodes(event) {
     event.preventDefault();
-    const choice = eligibleProfiles.find(option => profileId(option) === profile);
-    if (!canScale || !subnet || !choice || !Number.isInteger(initial)) return;
-    if (await mutate('/worker-groups/' + encodeURIComponent(name), 'PUT', {
-      subnet_id: subnet, release_id: choice.release_id, template_id: choice.template_id,
-      template_revision: choice.revision, desired: initial,
-    })) name = '';
-  }
-
-  function changeGroup(event, group, remove = false) {
-    event.preventDefault();
-    const desired = remove ? 0 : targets[group.id];
-    if (!canScale || !Number.isInteger(desired) || (!remove && desired === group.desired)) return;
-    const path = '/worker-groups/' + encodeURIComponent(group.name);
-    if (remove || desired < group.desired) {
-      return mutate(path + '/scale-in', 'POST', { group_id: group.id, revision: group.revision, desired, delete_group: remove });
-    }
-    const { subnet_id, release_id, template_id, template_revision, revision } = group;
-    return mutate(path, 'PUT', { subnet_id, release_id, template_id, template_revision, revision, desired });
-  }
-
-  function rolloutActive(group) {
-    return ['waiting', 'joining', 'draining', 'reverting'].includes(group.rollout?.state);
-  }
-
-  function rolloutChoices(group) {
-    return options.profiles?.filter(choice => choice.subnet_ids.includes(group.subnet_id)
-      && choice.release_id !== group.release_id) ?? [];
-  }
-
-  async function rollout(event, group) {
-    event.preventDefault();
-    const choice = rolloutChoices(group).find(option => profileId(option) === rolloutProfiles[group.id]);
-    if (!canScale || activePatch || !choice || rolloutActive(group)) return;
-    const payload = { group_id: group.id, revision: group.revision, release_id: choice.release_id,
-      template_id: choice.template_id, template_revision: choice.revision };
-    const key = JSON.stringify(payload);
-    if (!rolloutRequests.has(key)) rolloutRequests.set(key, crypto.randomUUID());
-    if (await mutate('/worker-groups/' + encodeURIComponent(group.name) + '/rollouts', 'POST', {
-      ...payload, request_id: rolloutRequests.get(key),
+    if (!canScale || !selectedProfile || !Number.isInteger(count) || count < 1) return;
+    if (await requestNodes('/nodes', {
+      subnet_id: subnet, release_id: selectedProfile.release_id, template_id: selectedProfile.template_id,
+      template_revision: selectedProfile.revision, count,
     })) {
-      delete rolloutProfiles[group.id];
-      rolloutRequests.delete(key);
+      adding = false;
+      count = 1;
     }
+  }
+
+  function removeNode(node) {
+    if (!canScale || node.state === 'reclaiming') return;
+    if (window.confirm(t('Drain and remove this node? Its local disks will be deleted.') +
+      '\n\n' + node.name + '\n' + node.zone + ' · ' + node.private_ip)) {
+      void mutate('/nodes/' + node.id, 'DELETE');
+    }
+  }
+
+  function updateNodes(event, update) {
+    event.preventDefault();
+    const choice = update.choices.find(item => profileId(item) === rolloutProfiles[update.key]);
+    if (!canScale || activePatch || !choice) return;
+    return requestNodes('/node-updates', {
+      node_ids: update.node_ids, revision: update.revision, release_id: choice.release_id,
+      template_id: choice.template_id, template_revision: choice.revision,
+    });
   }
 
   function maintenanceCanCancel(operation) {
@@ -197,15 +185,11 @@
     item.state === 'prepared' && item.upgrade_stage === 'workers'
   ));
 
-  function retryMaintenanceGroup(groupId) {
-    const group = groups?.find(item => item.id === groupId);
-    const entry = maintenanceStage?.worker_plan?.find(item => item.group_id === groupId);
-    if (!group || !entry || !['cancelled', 'failed'].includes(group.rollout?.state)) return;
-    const key = JSON.stringify([maintenanceStage.id, groupId, group.rollout.id]);
-    if (!rolloutRequests.has(key)) rolloutRequests.set(key, crypto.randomUUID());
-    void mutate('/worker-groups/' + encodeURIComponent(group.name) + '/rollouts', 'POST', {
-      request_id: rolloutRequests.get(key), group_id: groupId, revision: group.revision,
-      release_id: entry.release_id, template_id: entry.template_id, template_revision: entry.template_revision,
+  function retryMaintenance(update) {
+    if (!update.retry || update.retry.patch_id !== maintenanceStage?.id) return;
+    const { release_id, template_id, template_revision } = update.retry;
+    return requestNodes('/node-updates', {
+      node_ids: update.node_ids, revision: update.revision, release_id, template_id, template_revision,
     });
   }
 
@@ -238,7 +222,7 @@
   <header class="detail-heading">
     <div>
       <h3>{cluster.name}</h3>
-      <p class="muted">{t(stateLabel)} · Kubernetes {cluster.version}</p>
+      <p class="muted">{t(clusterStateLabel(cluster.observed_state))} · Kubernetes {cluster.version}</p>
     </div>
     <button type="button" class="secondary" disabled={loading || working} onclick={() => Promise.all([load(), refresh()])}>{t('Refresh')}</button>
   </header>
@@ -267,10 +251,9 @@
         {/if}
       {/each}
       {#if !readOnly && cluster.can_manage && maintenanceStage}
-        {#each groups?.filter(group => ['cancelled', 'failed'].includes(group.rollout?.state) &&
-          maintenanceStage.worker_plan?.some(item => item.group_id === group.id)) ?? [] as group (group.id)}
+        {#each updates.filter(update => update.retry?.patch_id === maintenanceStage.id) as update (update.key)}
           <button type="button" class="secondary" disabled={loading || working}
-            onclick={() => retryMaintenanceGroup(group.id)}>{t('Retry worker rollout')} · {group.name}</button>
+            onclick={() => retryMaintenance(update)}>{t('Retry node update')} · {update.nodes[0].zone} · {update.node_ids.length}</button>
         {/each}
       {/if}
       {#if !readOnly && !sectionErrors.operations && !activePatch && patches.versions.length}
@@ -384,107 +367,94 @@
 
   {:else}
   <section>
-    <h4>{t('VKS worker groups')}</h4>
-    {#if groups?.length}
-      <div class="table-scroll adaptive-table-panel">
-        <table class="adaptive-table">
-          <thead><tr>
-            {#each ['Worker group', 'Ready managed workers / target', 'Status'] as label}
-              <th scope="col">{t(label)}</th>
-            {/each}
-            {#if canScale}<th scope="col">{t('Actions')}</th>{/if}
-          </tr></thead>
-          <tbody>
-            {#each groups as group (group.id)}
-              <tr>
-                <th scope="row">
-                  {group.name}
-                  {#if group.retiring}<div class="muted">{t('Deletion in progress')}</div>{/if}
-                  {#if group.release_enabled === false}<div class="muted">{t('Worker release disabled')}</div>{/if}
-                  {#if group.rollout}
-                    <div class="muted">{t('vks_rollout_' + group.rollout.state)} · {group.rollout.release_id}</div>
-                    {#if group.rollout.reason}<div class="muted">{t('vks_rollout_' + group.rollout.reason)}</div>{/if}
-                  {/if}
-                </th>
-                <td data-label={t('Ready managed workers / target')}>
-                  <strong>{group.confirmed_ready ?? '—'} / {group.desired}</strong>
-                  <div class="muted">{t('Recorded ready')} · {group.ready}</div>
-                </td>
-                <td data-label={t('Status')}>
-                  {#each [['Awaiting placement', group.awaiting_host], ['Provisioning in progress', group.provisioning],
-                    ['Joining', group.joining], ['Reclaiming', group.reclaiming], ['Failed', group.failed]].filter(([, value]) => value) as [label, count]}
-                    <div class:error={label === 'Failed'}>{t(label)} · {count}</div>
-                  {:else}
-                    {#if !group.join_blocked && !group.reclaim_blocked && !group.retiring}
-                      {group.desired > 0 && group.confirmed_ready === group.desired ? t('Ready') : '—'}
-                    {/if}
-                  {/each}
-                  {#if group.join_blocked}<div class="error">{t('Joining')} · {t('Blocked workers · {count}', { count: group.join_blocked })}</div>{/if}
-                  {#if group.reclaim_blocked}<div class="error">{t('Reclaiming')} · {t('Blocked workers · {count}', { count: group.reclaim_blocked })}</div>{/if}
-                </td>
-                {#if canScale}
-                  <td class="wide">
-                    <details open={group.rollout?.state === 'waiting'}>
-                      <summary>{t('Edit')}</summary>
-                      <form class="group-actions" onsubmit={event => changeGroup(event, group)}>
-                        <input type="number" min="0" step="1" required aria-label={t('Desired workers for {name}', { name: group.name })}
-                          bind:value={targets[group.id]} disabled={loading || working || group.retiring || rolloutActive(group)} />
-                        <button type="submit" class="secondary" disabled={loading || working || group.retiring || rolloutActive(group) || targets[group.id] === group.desired}>{t('Change worker count')}</button>
-                        {#if group.desired === 0}
-                          <button type="button" class="secondary" disabled={loading || working || group.retiring || rolloutActive(group)} onclick={event => changeGroup(event, group, true)}>{t('Delete empty worker group')}</button>
-                        {/if}
-                      </form>
-                      {#if group.rollout?.state === 'waiting'}
-                        <button type="button" class="secondary" disabled={working || loading}
-                          onclick={() => mutate('/worker-groups/' + encodeURIComponent(group.name) + '/rollouts/' + group.rollout.id, 'DELETE')}>{t('Cancel worker rollout')}</button>
-                      {/if}
-                      {#if !activePatch && !group.retiring && !rolloutActive(group) && rolloutChoices(group).length}
-                        <form class="group-actions" onsubmit={event => rollout(event, group)}>
-                          <select required aria-label={t('Replacement worker release')} bind:value={rolloutProfiles[group.id]} disabled={working}>
-                            <option value="">{t('Replacement worker release')}</option>
-                            {#each rolloutChoices(group) as choice (profileId(choice))}
-                              <option value={profileId(choice)}>{choice.name} · {choice.release_id}</option>
-                            {/each}
-                          </select>
-                          <button type="submit" class="secondary" disabled={working || loading || !rolloutProfiles[group.id]}>{t('Roll out workers')}</button>
-                        </form>
-                      {/if}
-                    </details>
-                  </td>
-                {/if}
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {:else if groups}
-      <p class="muted">{t('No managed worker groups.')}</p>
+    <div class="detail-heading">
+      <h4>{t('Nodes')} {#if inventory}· {inventory.nodes.length}{/if}</h4>
+      {#if canScale && options.profiles?.length}
+        <button type="button" class:secondary={adding} class:primary={!adding} aria-expanded={adding} disabled={working || loading}
+          onclick={() => { adding = !adding; }}>{t(adding ? 'Cancel' : 'Add nodes')}</button>
+      {/if}
+    </div>
+    {#if canScale && !options.profiles?.length}
+      <p class="muted">{t('No node profiles are available for this cluster.')}</p>
+    {:else if canScale && adding}
+      <form class="detail-form node-form" onsubmit={addNodes}>
+        <div class="form-grid">
+          <label>{t('Zone')} · {t('Subnet')}
+            <select required disabled={working} bind:value={subnet}>
+              <option value="">{t('Select a subnet')}</option>
+              {#each options.subnets as location (location.id)}
+                <option value={location.id}>{location.zone} · {location.name}</option>
+              {/each}
+            </select>
+          </label>
+          <label>{t('Node profile')}
+            <select required disabled={working || !subnet} bind:value={profile}>
+              <option value="">{t('Select a profile')}</option>
+              {#each eligibleProfiles as option (profileId(option))}
+                <option value={profileId(option)}>{t(option.name)} · {option.vcpus} vCPU · {option.memory_mib / 1024} GiB · {option.release_id}</option>
+              {/each}
+            </select>
+          </label>
+          <label>{t('Nodes to add')}
+            <input type="number" min="1" step="1" required bind:value={count} disabled={working} />
+          </label>
+        </div>
+        {#if selectedProfile}
+          <p class="muted">{t('Root disk')} · {selectedProfile.root_disk_gib} GiB
+            · {t('Data disk')} · {selectedProfile.data_disk_gib} GiB</p>
+        {:else if subnet && !eligibleProfiles.length}
+          <p class="muted">{t('No compatible node profiles for this subnet.')}</p>
+        {/if}
+        <button type="submit" class="primary" disabled={loading || working || !selectedProfile || !Number.isInteger(count) || count < 1}>
+          {t('Add nodes')}
+        </button>
+      </form>
+    {/if}
+    {#if inventory}
+      <ClusterNodes nodes={inventory.nodes} observedAt={inventory.observed_at} {t}
+        remove={canScale ? removeNode : null} busy={working || loading} />
+    {:else if loading}
+      <p class="muted">{t('Loading…')}</p>
     {/if}
 
-    {#if canScale && options.subnets?.length && options.profiles?.length}
-      <details class="setting">
-        <summary>{t('Add worker group')}</summary>
-        <form class="detail-form" onsubmit={addGroup}>
-          <div class="form-grid">
-            <label>{t('Worker group')} <input required maxlength="63" pattern={groupNamePattern} bind:value={name} disabled={working} /></label>
-            <label>{t('Subnet')}
-              <select required bind:value={subnet} disabled={working || options.subnets.length === 1} onchange={() => { profile = ''; }}>
-                <option value="">{t('Select subnet')}</option>
-                {#each options.subnets as option (option.id)}<option value={option.id}>{option.zone} / {option.name}</option>{/each}
-              </select>
-            </label>
-            <label>{t('Worker release and template')}
-              <select required bind:value={profile} disabled={working || !subnet || eligibleProfiles.length === 1}>
-                <option value="">{t('Select worker profile')}</option>
-                {#each eligibleProfiles as option (profileId(option))}<option value={profileId(option)}>{option.name} · {option.release_id}</option>{/each}
-              </select>
-            </label>
-            <label>{t('Desired workers')} <input type="number" min="0" step="1" required bind:value={initial} disabled={working} /></label>
+    {#each updates as update (update.key)}
+      {#if update.rollout || (canScale && !activePatch && update.choices.length)}
+        <details class="setting" open={update.active}>
+          <summary>{t('Node update')} · {update.nodes[0].zone} · {t('Nodes')} {update.node_ids.length}
+            {#if update.rollout} · {t('vks_rollout_' + update.rollout.state)}{/if}
+          </summary>
+          <div class="detail-form">
+            <div><strong>{t('Affected nodes')}</strong>
+              {#each update.nodes as node (node.id)}
+                <div><code>{node.name}</code> · {node.private_ip}</div>
+              {/each}
+            </div>
+            {#if update.rollout}
+              <p>{update.rollout.release_id} · {t('vks_rollout_' + update.rollout.state)}
+                {#if update.rollout.reason} · {t('vks_rollout_' + update.rollout.reason)}{/if}
+              </p>
+              {#if !readOnly && cluster.can_manage && update.rollout.state === 'waiting'}
+                <button type="button" class="secondary" disabled={working || loading}
+                  onclick={() => mutate('/node-updates/' + update.rollout.id, 'DELETE')}>{t('Cancel node update')}</button>
+              {/if}
+            {/if}
+            {#if canScale && !activePatch && update.choices.length}
+              <form class="detail-form" onsubmit={event => updateNodes(event, update)}>
+                <label>{t('Node image')}
+                  <select required disabled={working} bind:value={rolloutProfiles[update.key]}>
+                    <option value="">{t('Select an image')}</option>
+                    {#each update.choices as choice (profileId(choice))}
+                      <option value={profileId(choice)}>{t(choice.name)} · {choice.release_id}</option>
+                    {/each}
+                  </select>
+                </label>
+                <button type="submit" disabled={working || loading || !rolloutProfiles[update.key]}>{t('Update nodes')}</button>
+              </form>
+            {/if}
           </div>
-          <button type="submit" disabled={loading || working || !profile}>{t('Add worker group')}</button>
-        </form>
-      </details>
-    {/if}
+        </details>
+      {/if}
+    {/each}
   </section>
 
   {/if}
@@ -509,12 +479,17 @@
   .cluster-details section { border-top: 1px solid var(--control-border); padding-top: 1rem; min-width: 0; }
   .credential-history { margin-top: .75rem; }
   .wide { grid-column: 1 / -1; }
-  .detail-heading, .group-actions { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; justify-content: space-between; }
+  .detail-heading { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; justify-content: space-between; }
+  section > .detail-heading { margin-bottom: .75rem; }
+  .detail-heading h4 { margin: 0; }
   .detail-form { display: grid; gap: .75rem; margin-top: .75rem; }
   .detail-form .form-grid { align-items: start; }
   .detail-form button { justify-self: start; }
-  .group-actions { justify-content: flex-start; }
-  .group-actions input { width: 5.5rem; }
+  .node-form { padding: 1rem; margin-bottom: 1rem; background: var(--surface-subtle, #f5f7f9); border-radius: .6rem; }
+  .node-form .form-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); }
+  .node-form label { min-width: 0; }
+  .node-form button { justify-self: end; }
+  .setting { margin-top: 1rem; }
   .check { display: flex; gap: .6rem; align-items: center; }
   .check input { width: auto; }
   h3, h4 { margin: 0 0 .45rem; }

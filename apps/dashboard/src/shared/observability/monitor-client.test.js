@@ -125,3 +125,8 @@ test('fleet history does not immediately retry an unavailable ClickHouse', async
   await assert.rejects(read('recent=true', options), { status: 503 });
   assert.equal(reads, 1);
 });
+
+test('missing monitor credentials stop the history request before it is sent', async () => {
+  const read = createFleetEventReader(async () => null, () => assert.fail('no grant'));
+  await assert.rejects(read('', { signal: new AbortController().signal }), { status: 503 });
+});

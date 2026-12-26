@@ -8,7 +8,7 @@
   import { onMount } from 'svelte';
 
   let { api, t, mode, hostId = '', region = '', eventId = '', statusFilter = '', openManagement, openPorts, selectHost, selectManagedHost } = $props();
-  const readFleetEvents = createFleetEventReader(api);
+  const readFleetEvents = $derived(createFleetEventReader(api));
   let list = $state(null);
   let detail = $state(null);
   let instances = $state(null);

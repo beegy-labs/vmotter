@@ -127,15 +127,15 @@
   </section>
   {#if overview.machines.length}
     <section class="panel adaptive-table-panel">
-      <div class="table-scroll"><table class="adaptive-table" role="table">
-        <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">{t('Role')}</th><th scope="col" role="columnheader">{t('Node')}</th><th scope="col" role="columnheader">{t('Status')}</th><th scope="col" role="columnheader">{t('Private DNS')}</th></tr></thead>
-        <tbody role="rowgroup">
+      <div class="table-scroll"><table class="adaptive-table">
+        <thead><tr><th scope="col">{t('Role')}</th><th scope="col">{t('Node')}</th><th scope="col">{t('Status')}</th><th scope="col">{t('Private DNS')}</th></tr></thead>
+        <tbody>
           {#each overview.machines as machine (machine.slot)}
-            <tr role="row">
-              <th scope="row" role="rowheader">{t(machine.role)}</th>
-              <td role="cell" data-label={t('Node')}>{machine.host}</td>
-              <td role="cell" data-label={t('Status')}>{t(machine.status)}{#if !machine.selected} · {t('Retained')}{/if}{#if machine.error}<p>{machine.error}</p>{/if}</td>
-              <td role="cell" data-label={t('Private DNS')}>{machine.private_dns}</td>
+            <tr>
+              <th scope="row">{t(machine.role)}</th>
+              <td data-label={t('Node')}>{machine.host}</td>
+              <td data-label={t('Status')}>{t(machine.status)}{#if !machine.selected} · {t('Retained')}{/if}{#if machine.error}<p>{machine.error}</p>{/if}</td>
+              <td data-label={t('Private DNS')}>{machine.private_dns}</td>
             </tr>
           {/each}
         </tbody>

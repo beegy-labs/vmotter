@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canOpenAdminPage, consoleArea, parentPage, workspaceMenus } from './admin-navigation.js';
+import { canOpenAdminPage, consoleArea, managementPage, parentPage, workspaceMenus } from './admin-navigation.js';
 
 const pages = groups => groups.flatMap(([, ...items]) => items);
 
@@ -68,9 +68,10 @@ test('resource labels can repeat across modes without sharing routes', () => {
   const admin = workspaceMenus('admin', false);
   const client = workspaceMenus('console', false);
   assert.equal(admin.manage.length + admin.monitor.length, 15);
-  assert.deepEqual(admin.manage.find(([, destination]) => destination === 'vks-admin'), ['Managed VKS administration', 'vks-admin', 'vks-hosts', 'vks-quotas', 'vks-cleanup', 'worker-group']);
+  assert.deepEqual(admin.manage.find(([, destination]) => destination === 'vks-admin'), ['Managed VKS administration', 'vks-admin', 'vks-hosts', 'vks-quotas', 'vks-cleanup']);
   assert.deepEqual(client.manage.find(([label]) => label === 'VKS'), ['VKS', 'vks-access']);
   assert.equal(consoleArea('worker-group'), undefined);
+  assert.equal(managementPage('worker-group'), 'vks-admin');
   assert.equal(client.manage.length + client.monitor.length, 7);
   assert.deepEqual(client.monitor.map(([label]) => label), ['Instances', 'Load balancers']);
   assert.equal(consoleArea('connectivity'), 'manage');

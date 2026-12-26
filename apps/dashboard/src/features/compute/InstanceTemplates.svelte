@@ -114,17 +114,17 @@
   <section class="panel adaptive-table-panel" aria-label={t(pageTitles['templates'])}>
     {#if templates?.length}
       <div class="table-scroll">
-        <table class="adaptive-table" role="table">
-          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{t('Template name')}</th><th role="columnheader" scope="col">{t('Size')}</th><th role="columnheader" scope="col">{t('Status')}</th><th role="columnheader" scope="col">{t('Actions')}</th></tr></thead>
-          <tbody role="rowgroup">
+        <table class="adaptive-table">
+          <thead><tr><th scope="col">{t('Template name')}</th><th scope="col">{t('Size')}</th><th scope="col">{t('Status')}</th><th scope="col">{t('Actions')}</th></tr></thead>
+          <tbody>
             {#each templates as template (template.id)}
-              <tr role="row">
-                <th role="rowheader" scope="row">{t(template.name)}<small>{template.image}</small></th>
-                <td role="cell" data-label={t('Size')}>{template.vcpus} vCPU · {template.memory_mib / 1024} GiB
+              <tr>
+                <th scope="row">{t(template.name)}<small>{template.image}</small></th>
+                <td data-label={t('Size')}>{template.vcpus} vCPU · {template.memory_mib / 1024} GiB
                   <small>{t('Root disk')} {template.root_disk_gib} GiB · {t('Data disk')} {template.data_disk_gib} GiB</small>
                 </td>
-                <td role="cell" data-label={t('Status')}><span class="pill" class:green={template.enabled && images.includes(template.image)}>{t(!template.enabled ? 'Disabled' : !images.includes(template.image) ? 'Unavailable' : 'Enabled')}</span></td>
-                <td role="cell" data-label={t('Actions')}><button type="button" class="secondary" onclick={() => edit(template)} disabled={busy}>{t('Edit')}</button></td>
+                <td data-label={t('Status')}><span class="pill" class:green={template.enabled && images.includes(template.image)}>{t(!template.enabled ? 'Disabled' : !images.includes(template.image) ? 'Unavailable' : 'Enabled')}</span></td>
+                <td data-label={t('Actions')}><button type="button" class="secondary" onclick={() => edit(template)} disabled={busy}>{t('Edit')}</button></td>
               </tr>
             {/each}
           </tbody>
@@ -143,15 +143,15 @@
       {#if workerReleaseError}
         <p class="empty error" role="alert">{t(workerReleaseError)}</p>
       {:else if workerReleases.length}
-      <div class="table-scroll"><table class="adaptive-table" role="table">
-        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{t('Template name')}</th><th role="columnheader" scope="col">{t('Image')}</th><th role="columnheader" scope="col">Kubernetes</th><th role="columnheader" scope="col">OpenYurt</th></tr></thead>
-        <tbody role="rowgroup">
+      <div class="table-scroll"><table class="adaptive-table">
+        <thead><tr><th scope="col">{t('Template name')}</th><th scope="col">{t('Image')}</th><th scope="col">Kubernetes</th><th scope="col">OpenYurt</th></tr></thead>
+        <tbody>
           {#each workerReleases as [id, release] (id)}
-            <tr role="row">
-              <th role="rowheader" scope="row">{id}</th>
-              <td role="cell" data-label={t('Image')}>{release.image}</td>
-              <td role="cell" data-label="Kubernetes">{release.kubernetes}</td>
-              <td role="cell" data-label="OpenYurt">{release.openyurt}</td>
+            <tr>
+              <th scope="row">{id}</th>
+              <td data-label={t('Image')}>{release.image}</td>
+              <td data-label="Kubernetes">{release.kubernetes}</td>
+              <td data-label="OpenYurt">{release.openyurt}</td>
             </tr>
           {/each}
         </tbody>

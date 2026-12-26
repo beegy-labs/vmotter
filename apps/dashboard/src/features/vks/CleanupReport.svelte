@@ -16,13 +16,13 @@
     provisioning_failed: 'Provisioning failed',
     port_still_reserved: 'Port still reserved',
     deletion_recorded: 'Deletion recorded',
-    active_rollout: 'Worker rollout in progress',
+    active_rollout: 'Node update in progress',
     deletion_in_progress: 'Deletion in progress',
     retirement_recorded: 'Retirement recorded',
     retirement_not_requested: 'Retirement not requested',
     provisioning_in_progress: 'Provisioning in progress',
     retirement_blocked: 'Retirement blocked',
-    group_delete_failed: 'Failed deletion in this group',
+    group_delete_failed: 'Related node deletion failed',
     project_delete_pending: 'Waiting for another deletion in this account',
     missing_vm_identity: 'VM identity missing',
     no_job_record: 'No job record',
@@ -31,7 +31,7 @@
 
   const nextActions = {
     verify_target_resources: 'Verify VM, Node and storage',
-    review_rollout: 'Review worker rollout',
+    review_rollout: 'Review node update',
     review_project_deletions: 'Review other deletions',
     review_retirement_scope: 'Review retirement scope',
     verify_resource_absence: 'Verify resource removal',
@@ -67,28 +67,28 @@
   </form>
   {#if error}<p class="error" role="alert">{t('Failed to load the cleanup report.')}</p>{/if}
   {#if report}
-    <p class="muted">{t('Master records only. Verify VM, Node and storage before cleanup.')} ·
+    <p class="muted">{t('Shared VKS')} · {t('Master records only. Verify VM, Node and storage before cleanup.')} ·
       <time datetime={report.checked_at}>{new Date(report.checked_at).toLocaleString()}</time>
     </p>
     {#if report.items.length}
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th scope="col">{t('Resource owner')}</th><th scope="col">{t('Worker group')}</th>
-            <th scope="col">{t('Status')}</th><th scope="col">{t('Target workers')}</th>
+            <th scope="col">{t('Resource owner')}</th><th scope="col">{t('Node')}</th>
+            <th scope="col">{t('Status')}</th>
             <th scope="col">{t('Resources')}</th>
           </tr></thead>
           <tbody>
             {#each report.items as row (row.job_id ?? row.group_id)}
               <tr>
-                <td>{ownerName(owners, row.project, t)}</td><td>{row.group}</td>
+                <td>{ownerName(owners, row.project, t)}</td><td><code>{row.node_name ?? row.node_uid ?? '—'}</code></td>
                 <td>
                   {t(states[row.state] ?? 'Unknown')}
                   {#if nextActions[row.next_action]}<div class="muted">{t(nextActions[row.next_action])}</div>{/if}
                   {#if row.retirement_checked_at}
                     <small class="muted">{t('Last checked')} · <time datetime={row.retirement_checked_at}>{new Date(row.retirement_checked_at).toLocaleString()}</time></small>
                   {/if}
-                </td><td>{row.desired_workers}</td>
+                </td>
                 <td>
                   <details>
                     <summary>{t('Details')}</summary>
@@ -108,7 +108,7 @@
         </table>
       </div>
     {:else}
-      <p class="empty">{t('No matching worker groups.')}</p>
+      <p class="empty">{t('No matching nodes.')}</p>
     {/if}
     {#if pages.length > 1 || report.next}
       <div class="report-nav">
@@ -122,6 +122,7 @@
 </section>
 
 <style>
+  code { overflow-wrap: anywhere; }
   form, .report-nav { display: flex; gap: .75rem; align-items: end; flex-wrap: wrap; padding: 1rem; }
   form :global(label) { display: grid; gap: .35rem; }
   .report-nav { justify-content: flex-end; }

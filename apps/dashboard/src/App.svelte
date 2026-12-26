@@ -36,7 +36,6 @@
   import CleanupReport from './features/vks/CleanupReport.svelte';
   import ManagedClusters from './features/vks/ManagedClusters.svelte';
   import ManagedVksInventory from './features/vks/ManagedVksInventory.svelte';
-  import WorkerGroup from './features/vks/WorkerGroup.svelte';
   import LogStorageStatus from './features/monitoring/LogStorageStatus.svelte';
   import BackupStatus from './features/monitoring/BackupStatus.svelte';
   import Monitoring from './features/monitoring/Monitoring.svelte';
@@ -810,8 +809,6 @@
         <InstanceDetails allowSsh={!projectUser} {api} {t} {ui} {networkInstance} {networkInstanceId} {navigate} {refresh} {openSsh} {askDelete} {busy} />
       {:else if page === 'launch'}
         <LaunchInstance managedOnly={projectUser} {t} {busy} create={launch.create} {vmNameMax} {vmNamePattern} templates={launch.templates} {error} loadTemplates={launch.loadTemplates} launchKeySettings={launch.launchKeySettings} {openLaunchKeys} {domainSettings} selectedTemplate={launch.selectedTemplate} subnets={launch.subnets} bind:subnetId={launch.subnetId} {dnsNamespace} back={() => navigate('instances')} canSubmit={launch.canSubmit} resetRequest={launch.resetRequest} bind:method={launch.method} bind:keyId={launch.keyId} bind:name={launch.name} bind:templateId={launch.templateId} bind:internalOnly={launch.internalOnly} bind:publishHttp={launch.publishHttp} bind:publicHttpPort={launch.publicHttpPort} />
-      {:else if page === 'worker-group'}
-        <WorkerGroup monitorCapabilities={ui?.monitor_capabilities} {api} {t} historyWindows={ui?.history_windows_hours} maxDesired={ui?.max_desired_workers} />
       {:else if management && ['vks-admin', 'vks-hosts', 'vks-quotas', 'vks-cleanup'].includes(page)}
         <PageHeader><h1>{t('Managed VKS administration')}</h1></PageHeader>
         {#if page === 'vks-admin'}

@@ -4,7 +4,6 @@
   import PageHeader from '../../shared/ui/PageHeader.svelte';
   import { pageTitles } from '../../app/admin-navigation.js';
   import { observationOptions, observationRefreshMs } from "../../shared/observability/observation.js";
-  import WorkerGroupCapacityTable from "../../shared/ui/WorkerGroupCapacityTable.svelte";
   import StoredHistory from './StoredHistory.svelte';
   import MonitoringHistory from './MonitoringHistory.svelte';
   import { onMount, untrack } from 'svelte';
@@ -19,11 +18,15 @@
   let updated = $state(null);
   let events = $state(null);
   let eventError = $state('');
-  let groupSearch = $state('');
   let chart = $state();
-  let groups = $derived(summary?.vks_global?.groups ?? []);
-  let visibleGroups = $derived(groups.filter(group =>
-    [group.project, group.name ?? group.id, group.id].some(value => value.toLowerCase().includes(groupSearch.trim().toLowerCase()))));
+  let selectedCluster = $state('');
+  const targets = $derived([
+    ...(summary?.managed_clusters ?? []).map(item => ({ ...item, label: item.name + ' · ' + item.id.slice(0, 8) })),
+    ...(summary?.managed_vks ? [{ id: 'default', label: t('Shared VKS') }] : []),
+  ]);
+  const historyTargets = $derived([...targets, ...(summary?.clusters ?? [])
+    .filter(id => !targets.some(item => item.id === id)).map(id => ({ id, label: id }))]);
+  const target = $derived(targets.find(item => item.id === selectedCluster) ?? targets[0]);
   let capacities = $derived((summary?.site_inventory?.servers ?? [])
     .filter(server => server.observation?.state === 'current' && server.observation.capacity)
     .map(server => server.observation.capacity));
@@ -104,7 +107,7 @@
 {#if section === 'edge-history'}
   <StoredHistory bind:this={chart} {api} {t} kind="edge" heading={false} />
 {:else if section === 'resource-history'}
-  <MonitoringHistory bind:this={chart} {api} {t} clusters={summary?.clusters ?? []} servers={summary?.site_inventory?.servers ?? []} />
+  <MonitoringHistory bind:this={chart} {api} {t} clusters={historyTargets} servers={summary?.site_inventory?.servers ?? []} />
 {:else if !summary}
   {#if !error}<p role="status" class="muted">{t('Loading…')}</p>{/if}
 {:else if section === 'fleet'}
@@ -125,8 +128,8 @@
       <small>{t('VPCs and network ports')} →</small>
     </button>
     <button type="button" onclick={() => open('vks')}>
-      <span>{t('Shared VKS control plane')}</span>
-      <strong>{number(summary.vks_global?.masters?.ready)} / {number(summary.vks_global?.masters?.total)}</strong>
+      <span>{t('Managed VKS clusters')}</span>
+      <strong>{number(summary.managed_clusters?.length)}</strong>
       <small>{t(pageTitles['vks'])} →</small>
     </button>
     <dl><dt>{t('Regions')} / {t('Zones')}</dt>
@@ -180,31 +183,43 @@
   <StoredHistory bind:this={chart} {api} {t} kind="physical" servers={summary.site_inventory?.servers ?? []} />
   <SiteInventory inventory={summary.site_inventory} {t} region="" openHosts={() => open('fleet-hosts')} showNetwork={false} />
 {:else}
-  {#if summary.managed_vks}
-    {@const service = summary.vks_global}
-    <MetricStrip>
-      {@render stat('Shared VKS control plane ready / total', number(service?.masters?.ready) + ' / ' + number(service?.masters?.total))}
-      {@render stat('Active worker groups', number(service?.active_groups))}
-      {@render stat('Shared workers ready / target', number(service?.managed_workers?.ready) + ' / ' + number(service?.managed_workers?.desired))}
-      {@render stat('Running pods in shared namespaces', number(service?.running_pods?.project))}
-      {@render stat('Running pods across all shared namespaces', number(service?.running_pods?.total))}
-    </MetricStrip>
-    <StoredHistory bind:this={chart} {api} {t} kind="vks" clusters={['default']} />
-
-      <section class="panel">
-        <div class="panel-heading"><h2>{t('Shared worker groups')}</h2>
-          <small>{t('All regions')}</small>
-        </div>
-        {#if groups.length}
-          <div class="list-toolbar">
-            <label>{t('Search by account or group')}<input type="search" bind:value={groupSearch} /></label>
-            <small>{visibleGroups.length} / {groups.length}</small>
-          </div>
-        {/if}
-        <WorkerGroupCapacityTable groups={visibleGroups} total={service?.groups.length ?? null} {t} />
-      </section>
-  {:else}
-    <p class="muted">{t('VKS is not configured.')}</p>
+  {#if summary.managed_clusters == null}
+    <p role="alert" class="error">{t('Failed to load managed clusters.')}</p>
+  {:else if !summary.managed_clusters.length}
+    <p class="muted">{t('No matching managed clusters.')}</p>
+  {/if}
+  {#if targets.length}
+    <div class="vks-monitor-heading">
+      <label>{t('Cluster')}
+        <select value={target.id} onchange={event => { selectedCluster = event.currentTarget.value; }}>
+          {#each targets as item (item.id)}
+            <option value={item.id}>{item.label}</option>
+          {/each}
+        </select>
+      </label>
+      {#if target.id !== 'default'}
+        <small>{target.region} · Kubernetes {target.version}
+          <br />{t('Last node observation')} · {target.observed_at ? new Date(target.observed_at).toLocaleString() : '—'}</small>
+      {/if}
+    </div>
+    {#if target.id === 'default'}
+      {@const service = summary.vks_global}
+      <MetricStrip>
+        {@render stat('Shared VKS control plane ready / total', number(service?.masters?.ready) + ' / ' + number(service?.masters?.total))}
+        {@render stat('Ready nodes / target', number(service?.managed_workers?.ready) + ' / ' + number(service?.managed_workers?.desired))}
+        {@render stat('Running pods in shared namespaces', number(service?.running_pods?.project))}
+        {@render stat('Running pods across all shared namespaces', number(service?.running_pods?.total))}
+      </MetricStrip>
+    {:else}
+      <MetricStrip>
+        {@render stat('Ready nodes / target', number(target.ready) + ' / ' + number(target.target))}
+        {@render stat('Reclaiming', number(target.reclaiming))}
+      </MetricStrip>
+    {/if}
+    {#key target.id}
+      <StoredHistory bind:this={chart} {api} {t} kind="vks" clusters={[target.id]}
+        measurements={target.id === 'default' ? null : ['cpu', 'memory']} />
+    {/key}
   {/if}
 {/if}
 
@@ -232,6 +247,9 @@
 {/if}
 
 <style>
+  .vks-monitor-heading { display: flex; flex-wrap: wrap; align-items: end; gap: .8rem; margin-block: 1rem; }
+  .vks-monitor-heading label { width: min(100%, 25rem); }
+  .vks-monitor-heading small { padding-block: .55rem; }
   .overview-metrics, .overview-columns { display: grid; gap: .8rem; margin-bottom: .9rem; }
   .overview-metrics { grid-template-columns: repeat(5, minmax(0, 1fr)); background:var(--line); gap:1px; border:1px solid var(--line); border-radius:var(--radius); overflow:hidden; }
   .overview-metrics > * { display: grid; align-content: start; justify-items: start; gap: .25rem; margin: 0; padding: .8rem .95rem; border:0; border-radius:0; overflow-wrap:anywhere; background: #fff; text-align: left; white-space: normal; }

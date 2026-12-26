@@ -37,15 +37,15 @@
   {/if}
   {#if status}
     <div class="table-scroll">
-      <table class="adaptive-table" role="table">
-        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{t('Storage')}</th><th role="columnheader" scope="col">{t('Last backup completed')}</th><th role="columnheader" scope="col">{t('Backup capture started')}</th><th role="columnheader" scope="col">{t('Status')}</th></tr></thead>
-        <tbody role="rowgroup">
+      <table class="adaptive-table">
+        <thead><tr><th scope="col">{t('Storage')}</th><th scope="col">{t('Last backup completed')}</th><th scope="col">{t('Backup capture started')}</th><th scope="col">{t('Status')}</th></tr></thead>
+        <tbody>
           {#each [['ClickHouse', status.clickhouse], ['PostgreSQL', status.postgres]] as [name, report] (name)}
-            <tr role="row">
-              <th scope="row" role="rowheader">{name}</th>
-              <td role="cell" data-label={t('Last backup completed')}>{@render timestamp(report?.last_completed_at)}</td>
-              <td role="cell" data-label={t('Backup capture started')}>{@render timestamp(report?.capture_started_at)}</td>
-              <td role="cell" data-label={t('Status')}>
+            <tr>
+              <th scope="row">{name}</th>
+              <td data-label={t('Last backup completed')}>{@render timestamp(report?.last_completed_at)}</td>
+              <td data-label={t('Backup capture started')}>{@render timestamp(report?.capture_started_at)}</td>
+              <td data-label={t('Status')}>
                 <span class="pill" class:green={report?.status === 'ok'} class:failed={report?.status === 'failed'}>
                   {t(report ? (report.status === 'ok' ? 'Succeeded' : 'Failed') : 'No backup report')}
                 </span>

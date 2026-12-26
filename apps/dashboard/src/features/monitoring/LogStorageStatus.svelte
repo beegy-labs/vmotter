@@ -46,14 +46,14 @@
     {#if report.disks.data?.length}
       <div class="table-scroll">
         <table class="adaptive-table" role={'table'}>
-          <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">{t('Disk')}</th><th role="columnheader" scope="col">{t('Free space')}</th><th role="columnheader" scope="col">{t('Total capacity')}</th><th role="columnheader" scope="col">{t('Stored log parts')}</th></tr></thead>
-          <tbody role="rowgroup">
+          <thead><tr><th scope="col">{t('Disk')}</th><th scope="col">{t('Free space')}</th><th scope="col">{t('Total capacity')}</th><th scope="col">{t('Stored log parts')}</th></tr></thead>
+          <tbody>
             {#each report.disks.data as disk (disk.name)}
-              <tr role="row"><th role="rowheader" scope="row">{disk.name}</th>
-                <td role="cell" data-label={t('Free space')}>{formatBytes(disk.free_bytes)}
+              <tr><th scope="row">{disk.name}</th>
+                <td data-label={t('Free space')}>{formatBytes(disk.free_bytes)}
                   <CapacityMeter label={t('Free space')} value={disk.free_bytes} total={disk.total_bytes} />
-                </td><td role="cell" data-label={t('Total capacity')}>{formatBytes(disk.total_bytes)}</td>
-                <td role="cell" data-label={t('Stored log parts')}>{formatBytes(disk.log_bytes)}</td></tr>
+                </td><td data-label={t('Total capacity')}>{formatBytes(disk.total_bytes)}</td>
+                <td data-label={t('Stored log parts')}>{formatBytes(disk.log_bytes)}</td></tr>
             {/each}
           </tbody>
         </table>

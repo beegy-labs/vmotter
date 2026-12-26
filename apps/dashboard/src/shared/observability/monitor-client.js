@@ -185,7 +185,7 @@ export function createInstallationReader(api, scopes, fetchMonitor = fetch) {
           continue;
         }
         signal.throwIfAborted();
-        if (token.monitor_url !== '/monitor/v1' || typeof token.access_token !== 'string'
+        if (token?.monitor_url !== '/monitor/v1' || typeof token.access_token !== 'string'
           || !Number.isFinite(token.expires_at)) throw failure(503, 'Monitor authorization unavailable.');
         grant = token;
       }
