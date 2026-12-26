@@ -58,8 +58,8 @@
   </form>
   {#if error}<p class="inventory-filter error" role="alert">{error}</p>{/if}
   {#if page?.items.length}
-    <div class="table-scroll">
-      <table>
+    <div class="table-scroll adaptive-table-panel">
+      <table class="adaptive-table">
         <thead><tr>
           {#each ['Cluster', 'Location', 'Status', 'Ready managed workers / target'] as label}
             <th scope="col">{t(label)}</th>
@@ -76,20 +76,20 @@
                   <small>{t('Created by')} · {item.created_by}</small>
                 {/if}
               </th>
-              <td>
+              <td data-label={t('Location')}>
                 {[item.region, ...item.zones, item.vpc].filter(Boolean).join(' / ') || '—'}
                 <div class="muted">{item.master_type ? t(item.master_type === 'internal' ? 'Internal VM' : 'Registered machine') : '—'}
                   {#if item.master_state} · {t('vks_host_' + item.master_state)}{/if}
                 </div>
               </td>
-              <td>{t(stateLabels[item.state] ?? 'Unknown')}
-                {#if item.phase}<div class="muted">{t('vks_phase_' + item.phase)}</div>{/if}
+              <td data-label={t('Status')}>{t(stateLabels[item.state] ?? 'Unknown')}
+                {#if item.phase && item.phase !== 'complete'}<div class="muted">{t('vks_phase_' + item.phase)}</div>{/if}
                 {#if item.failure}<div class="error">{t(item.failure)}</div>{/if}
                 {#if item.failed_workers}<div class="error">{t('Failed')} · {item.failed_workers}</div>{/if}
                 {#if item.reclaiming}<div>{t('Reclaiming')} · {item.reclaiming}</div>{/if}
                 {#if item.operation_at}<small>{t('Updated')} · {new Date(item.operation_at).toLocaleString()}</small>{/if}
               </td>
-              <td>
+              <td data-label={t('Ready managed workers / target')}>
                 <strong>{item.confirmed_ready ?? '—'} / {item.desired_workers}</strong>
                 <details>
                   <summary>{t('Details')}</summary>

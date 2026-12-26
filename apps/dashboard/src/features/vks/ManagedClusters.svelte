@@ -230,14 +230,14 @@
     </div>
   {/if}
   {#if !selected && visibleClusters?.length}
-    <div class="table-scroll">
-      <table>
+    <div class="table-scroll adaptive-table-panel">
+      <table class="adaptive-table clusters">
         <thead><tr><th scope="col">{t('Cluster')}</th>
           <th scope="col">{t('Status')}</th><th scope="col">{t('Cluster access')}</th></tr></thead>
         <tbody>
           {#each visibleClusters as cluster (cluster.id)}
             <tr>
-              <td><button type="button" class="text-button" onclick={() => openCluster(cluster.id)}>{cluster.name}</button>
+              <td class="identity"><button type="button" class="text-button" onclick={() => openCluster(cluster.id)}>{cluster.name}</button>
                 <div class="muted">Kubernetes {cluster.version}</div>
               </td>
               <td>
@@ -247,8 +247,9 @@
                   <div class="muted">{t('vks_phase_' + cluster.operation_phase)}</div>
                 {/if}
               </td>
-              <td class="endpoint">{cluster.api_endpoint ?? '—'}
-                {#if cluster.web_hostname}<div class="muted">{t('Reserved web hostname')} · {cluster.web_hostname}</div>{/if}
+              <td class="endpoint" data-label={t('Cluster access')}>
+                <span class="resource-id">{cluster.api_endpoint ?? '—'}</span>
+                {#if cluster.web_hostname}<div class="muted">{t('Reserved web hostname')} · <span>{cluster.web_hostname}</span></div>{/if}
               </td>
             </tr>
           {/each}
@@ -266,5 +267,12 @@
   .panel-text { margin: 0; padding: .75rem 1rem; }
   .form-grid { align-items: start; }
   form button { margin-top: .85rem; }
-  .endpoint { overflow-wrap: anywhere; }
+  .identity { min-width: 14rem; }
+  .endpoint span { word-break: break-all; user-select: all; }
+  @container (max-width: 40rem) {
+    .clusters tbody tr { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+    .clusters tbody tr > .identity { grid-column: 1; min-width: 0; }
+    .endpoint { grid-column: 1 / -1; }
+    .endpoint .muted { margin-top: .35rem; }
+  }
 </style>

@@ -297,8 +297,8 @@
         })}>{t('Retry preflight')}</button>
     {/if}
     {#if operations.length}
-      <div class="table-scroll">
-        <table>
+      <div class="table-scroll adaptive-table-panel">
+        <table class="adaptive-table">
           <thead><tr>
             {#each ['Updated at', 'Operation', 'Phase', 'Status', 'Request ID'] as label}
               <th scope="col">{t(label)}</th>
@@ -307,11 +307,11 @@
           <tbody>
             {#each operations as operation (operation.id)}
               <tr>
-                <td>{new Date(operation.updated_at).toLocaleString()}</td>
-                <td>{t('vks_operation_' + operation.kind)}</td>
-                <td>{t('vks_phase_' + operation.phase)}</td>
-                <td>{t('vks_state_' + operation.state)}{#if operation.failure_code}<div class="muted">{t(operation.failure_code)}</div>{/if}</td>
-                <td><code>{operation.id}</code></td>
+                <td data-label={t('Updated at')}>{new Date(operation.updated_at).toLocaleString()}</td>
+                <td data-label={t('Operation')}>{t('vks_operation_' + operation.kind)}</td>
+                <td data-label={t('Phase')}>{t('vks_phase_' + operation.phase)}</td>
+                <td data-label={t('Status')}>{t('vks_state_' + operation.state)}{#if operation.failure_code}<div class="muted">{t(operation.failure_code)}</div>{/if}</td>
+                <td class="wide" data-label={t('Request ID')}><code>{operation.id}</code></td>
               </tr>
             {/each}
           </tbody>
@@ -325,8 +325,8 @@
   {:else if section === 'access'}
   <section>
     <h4>{t('Cluster access')}</h4>
-    {#if cluster.api_endpoint}<p><code>{cluster.api_endpoint}</code></p>{/if}
-    {#if cluster.web_hostname}<p>{t('Reserved web hostname')} · <code>{cluster.web_hostname}</code></p>{/if}
+    {#if cluster.api_endpoint}<p>{t('API endpoint')}<code class="resource-id">{cluster.api_endpoint}</code></p>{/if}
+    {#if cluster.web_hostname}<p>{t('Reserved web hostname')}<code class="resource-id">{cluster.web_hostname}</code></p>{/if}
     {#if cluster.web_alias_requests?.length}
       <h5>{t('Custom domain requests')}</h5>
       <ul>
@@ -353,8 +353,8 @@
       <button type="button" class="secondary" disabled={!cluster.api_endpoint || cluster.observed_state !== 'ready' || accessPending}
         onclick={async () => { if (await download(cluster)) await load(); }}>{t('Download kubeconfig')}</button>
       {#if credentials.length}
-        <div class="table-scroll credential-history">
-          <table>
+        <div class="table-scroll adaptive-table-panel credential-history">
+          <table class="adaptive-table">
             <thead><tr>
               {#each ['Role', 'Requested at', 'Expires at', 'Status', 'Actions'] as label}
                 <th scope="col">{t(label)}</th>
@@ -363,11 +363,11 @@
             <tbody>
               {#each credentials as credential (credential.id)}
                 <tr>
-                  <td>{t(credential.role === 'operator' ? 'Operator' : 'Viewer')}</td>
-                  <td>{new Date(credential.requested_at).toLocaleString()}</td>
-                  <td>{new Date(credential.expires_at).toLocaleString()}</td>
-                  <td>{t('vks_credential_' + credential.state)}</td>
-                  <td>
+                  <td data-label={t('Role')}>{t(credential.role === 'operator' ? 'Operator' : 'Viewer')}</td>
+                  <td data-label={t('Requested at')}>{new Date(credential.requested_at).toLocaleString()}</td>
+                  <td data-label={t('Expires at')}>{new Date(credential.expires_at).toLocaleString()}</td>
+                  <td data-label={t('Status')}>{t('vks_credential_' + credential.state)}</td>
+                  <td data-label={t('Actions')}>
                     {#if credential.state === 'issued'}
                       <button type="button" class="secondary" disabled={accessPending}
                         onclick={async () => { if (await revoke(cluster, credential.id)) await load(); }}>{t('Revoke kubeconfig')}</button>
@@ -386,8 +386,8 @@
   <section>
     <h4>{t('VKS worker groups')}</h4>
     {#if groups?.length}
-      <div class="table-scroll">
-        <table>
+      <div class="table-scroll adaptive-table-panel">
+        <table class="adaptive-table">
           <thead><tr>
             {#each ['Worker group', 'Ready managed workers / target', 'Status'] as label}
               <th scope="col">{t(label)}</th>
@@ -406,23 +406,24 @@
                     {#if group.rollout.reason}<div class="muted">{t('vks_rollout_' + group.rollout.reason)}</div>{/if}
                   {/if}
                 </th>
-                <td>
+                <td data-label={t('Ready managed workers / target')}>
                   <strong>{group.confirmed_ready ?? '—'} / {group.desired}</strong>
                   <div class="muted">{t('Recorded ready')} · {group.ready}</div>
                 </td>
-                <td>
+                <td data-label={t('Status')}>
                   {#each [['Awaiting placement', group.awaiting_host], ['Provisioning in progress', group.provisioning],
-                    ['Joining', group.joining], ['Reclaiming', group.reclaiming], ['Failed', group.failed],
-                    ['Reserved workers', group.reserved]].filter(([, value]) => value) as [label, count]}
+                    ['Joining', group.joining], ['Reclaiming', group.reclaiming], ['Failed', group.failed]].filter(([, value]) => value) as [label, count]}
                     <div class:error={label === 'Failed'}>{t(label)} · {count}</div>
                   {:else}
-                    {#if !group.join_blocked && !group.reclaim_blocked}—{/if}
+                    {#if !group.join_blocked && !group.reclaim_blocked && !group.retiring}
+                      {group.desired > 0 && group.confirmed_ready === group.desired ? t('Ready') : '—'}
+                    {/if}
                   {/each}
                   {#if group.join_blocked}<div class="error">{t('Joining')} · {t('Blocked workers · {count}', { count: group.join_blocked })}</div>{/if}
                   {#if group.reclaim_blocked}<div class="error">{t('Reclaiming')} · {t('Blocked workers · {count}', { count: group.reclaim_blocked })}</div>{/if}
                 </td>
                 {#if canScale}
-                  <td>
+                  <td class="wide">
                     <details open={group.rollout?.state === 'waiting'}>
                       <summary>{t('Edit')}</summary>
                       <form class="group-actions" onsubmit={event => changeGroup(event, group)}>
@@ -507,6 +508,7 @@
   .cluster-details { display: grid; gap: 1rem; padding: 1rem; }
   .cluster-details section { border-top: 1px solid var(--control-border); padding-top: 1rem; min-width: 0; }
   .credential-history { margin-top: .75rem; }
+  .wide { grid-column: 1 / -1; }
   .detail-heading, .group-actions { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; justify-content: space-between; }
   .detail-form { display: grid; gap: .75rem; margin-top: .75rem; }
   .detail-form .form-grid { align-items: start; }
@@ -518,4 +520,5 @@
   h3, h4 { margin: 0 0 .45rem; }
   p { margin: 0 0 .5rem; }
   code { overflow-wrap: anywhere; }
+  code.resource-id { word-break: break-all; }
 </style>
