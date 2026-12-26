@@ -606,6 +606,94 @@ mod tests {
 
     #[test]
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn personal_logins_isolate_resources_and_monitoring() -> anyhow::Result<()> {
+        use crate::identity::accounts;
+
+        crate::storage::initialize()?;
+        let mut db = crate::storage::connect()?;
+        let admin = accounts::installation_admin(&mut db)?;
+        let runtime = tokio::runtime::Runtime::new()?;
+        let mut owners = Vec::new();
+        for name in ["account-a", "account-b"] {
+            let password = Uuid::new_v4().to_string();
+            accounts::create(serde_json::from_value(json!({
+                "username": name, "password": password,
+            }))?, Some(admin)).unwrap();
+            let mut tx = db.transaction()?;
+            let accounts::Login::Managed(cookie) = accounts::login(&mut tx, name, &password, false)?
+                else { panic!("Console login failed") };
+            let key = auth::session_hash(cookie);
+            let session = accounts::session(&mut tx, &key)?.unwrap();
+            tx.commit()?;
+            owners.push((session.user_id, session.project.unwrap(), key));
+        }
+        db.batch_execute(
+            "INSERT INTO vmotter.network_regions(name) VALUES ('lab');
+             INSERT INTO vmotter.network_zones(name,region_id) SELECT 'lab-a',id FROM vmotter.network_regions;
+             INSERT INTO vmotter.vpcs(project_id,region_id,name)
+                SELECT p.id,r.id,'home' FROM vmotter.projects p CROSS JOIN vmotter.network_regions r
+                WHERE p.personal_owner_id IS NOT NULL;
+             INSERT INTO vmotter.subnets(vpc_id,zone_id,region_id,name,prefix,vni)
+                SELECT v.id,z.id,z.region_id,'main',('172.30.'||row_number() OVER ()||'.0/24')::cidr,
+                       4100+row_number() OVER ()
+                FROM vmotter.vpcs v JOIN vmotter.network_zones z USING(region_id);
+             INSERT INTO vmotter.vks_control_plane_hosts(machine_id,management_address,host_key_fingerprint,
+                region_id,zone_id,kubernetes_version,registered_by,state,verified_by,verified_at,verification_reference)
+                SELECT gen_random_uuid(),'10.1.0.5','SHA256:'||repeat('a',43),z.region_id,z.id,
+                       '1.38.0',u.id,'eligible',u.id,now(),'test'
+                FROM vmotter.network_zones z JOIN vmotter.users u ON u.username='admin';
+             INSERT INTO vmotter.vks_clusters(kind,name,project_id,owner_user_id,region_id,vpc_id,
+                    kubernetes_version,desired_state,observed_state)
+                SELECT 'managed','same-name',v.project_id,p.personal_owner_id,v.region_id,v.id,'1.38.0','present','ready'
+                FROM vmotter.vpcs v JOIN vmotter.projects p ON p.id=v.project_id;
+             INSERT INTO vmotter.jobs(id,request_id,host,name,image,status,result,project_id,private_dns_label,public_dns_label)
+                SELECT gen_random_uuid(),gen_random_uuid(),'worker',p.owner,'test','succeeded',
+                       jsonb_build_object('id',gen_random_uuid()),p.id,p.owner||'-in',p.owner||'-out'
+                FROM vmotter.projects p WHERE p.personal_owner_id IS NOT NULL;"
+        )?;
+        let vpcs: Vec<Uuid> = db.query("SELECT id FROM vmotter.vpcs", &[])?
+            .iter().map(|row| row.get(0)).collect();
+        assert_eq!(vpcs.len(), 2);
+        for (user, owner, key) in owners {
+            let job: Uuid = db.query_one(
+                "SELECT id FROM vmotter.jobs WHERE project_id<>$1", &[&owner],
+            )?.get(0);
+            assert!(jobs::get_in_project(job, &owner)?.is_none());
+            assert!(!jobs::request_deletion(job, &owner)?);
+            let sessions = super::super::observation_policy::SESSION_ROWS;
+            let grant = db.query_one(
+                &format!("SELECT s.user_id, p.id FROM ({sessions}) s
+                          JOIN vmotter.projects p ON p.observation_id=s.project
+                          WHERE s.token_hash=$2 AND s.role='project'"),
+                &[&None::<&[u8]>, &&key[..]],
+            )?;
+            assert_eq!(grant.get::<_, Uuid>(0), user);
+            assert_eq!(grant.get::<_, &str>(1), owner);
+            let placements = db.query(CLUSTER_OPTIONS_SQL, &[&owner, &user, &vpcs])?;
+            assert_eq!(placements.len(), 1);
+            let scope = || Extension(auth::ProjectScope(owner.clone()));
+            let actor = || Some(Extension(auth::Principal(user)));
+            let Json(clusters) = runtime.block_on(list_clusters(scope(), actor())).unwrap();
+            assert_eq!(clusters.len(), 1);
+            assert_eq!(clusters[0]["vpc_id"], placements[0].get::<_, Uuid>(0).to_string());
+            let own: Uuid = serde_json::from_value(clusters[0]["id"].clone())?;
+            let other: Uuid = db.query_one(
+                "SELECT id FROM vmotter.vks_clusters WHERE kind='managed' AND owner_user_id<>$1", &[&user],
+            )?.get(0);
+            let credentials = |id| runtime.block_on(super::super::vks_access::credentials(Path(id), scope(), actor()));
+            assert!(credentials(own).is_ok());
+            assert_eq!(credentials(other).unwrap_err().0, StatusCode::NOT_FOUND);
+            let denied = db.query_one(
+                "SELECT vmotter.request_vks_cluster_deletion($1,$2,$3,1,'delete',$3,true)",
+                &[&user, &owner, &other],
+            ).unwrap_err();
+            assert_eq!(denied.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
     fn installation_login_sees_existing_clusters_without_taking_ownership() -> anyhow::Result<()> {
         use axum::{Router, body::{Body, to_bytes}, http::{Request, header}, middleware, routing::{get, post}};
         use std::sync::Arc;
@@ -1601,7 +1689,24 @@ mod worker_tests {
             Ok(db.query_one("SELECT EXISTS (SELECT 1 FROM vmotter.vks_clusters_ready_for_master_retirement WHERE cluster_id=$1)",
                 &[&cluster])?.get(0))
         };
-        if delete_cluster {
+        let retained = if delete_cluster {
+            // Retiring a cluster must not sweep other resources on its subnet.
+            let sibling: Uuid = db.query_one(
+                "INSERT INTO vmotter.vks_clusters(kind,name,project_id,owner_user_id,region_id,
+                         vpc_id,kubernetes_version,desired_state,observed_state)
+                 SELECT kind,'sibling',project_id,owner_user_id,region_id,vpc_id,kubernetes_version,'present','ready'
+                 FROM vmotter.vks_clusters WHERE id=$1 RETURNING id",
+                &[&cluster],
+            )?.get(0);
+            let guest = Uuid::new_v4();
+            let port: Uuid = db.query_one(
+                "INSERT INTO vmotter.jobs(id,request_id,host,name,image,status,result,project_id,
+                         network_port_id,private_dns_label,public_dns_label)
+                 SELECT $1,$1,host,'ordinary','test','succeeded',jsonb_build_object('id',$1::uuid),
+                        project_id,vmotter.reserve_vm_address($2,$1),'ordinary-in','ordinary-out'
+                 FROM vmotter.jobs WHERE id=$3 RETURNING network_port_id",
+                &[&guest, &subnet, &reservation],
+            )?.get(0);
             let installed: Uuid = db.query_one(
                 "SELECT id FROM vmotter.vks_cluster_operations WHERE cluster_id=$1 AND kind='create'",
                 &[&cluster],
@@ -1652,7 +1757,10 @@ mod worker_tests {
             let context = super::super::vks_retirement::worker_context(&mut db,&jobs::get(reservation)?.unwrap())?;
             assert_eq!(context["operation_id"],installed.to_string());
             assert_eq!(context["retirement"]["cluster_deletion"]["id"],deletion.to_string());
-        }
+            Some((sibling, guest, port))
+        } else {
+            None
+        };
         super::super::vks_retirement::advance_ledger()?;
         assert!(
             jobs::claim_next(true)?.is_none(),
@@ -1706,7 +1814,7 @@ mod worker_tests {
         )?;
         assert_eq!(r.get::<_, String>(0), "awaiting_port");
         assert_eq!(r.get::<_, String>(1), "reclaiming");
-        if delete_cluster {
+        if let Some((sibling, guest, port)) = retained {
             assert!(!master_ready(&mut db)?, "await port withdrawal before Master retirement");
             db.execute("UPDATE vmotter.network_ports SET withdrawn_at=now()-interval '2 hours',
                 edge_withdrawal_required=true WHERE id=$1",&[&drained_port])?;
@@ -1790,6 +1898,16 @@ mod worker_tests {
                  FROM vmotter.vks_clusters c JOIN vmotter.vks_cluster_operations op ON op.cluster_id=c.id
                  WHERE c.id=$1 AND op.id=$2",&[&cluster,&deletion],
             )?.get::<_,bool>(0));
+            assert!(db.query_one(
+                "SELECT c.desired_state='present' AND c.observed_state='ready'
+                    AND j.status='succeeded' AND j.deletion_state IS NULL
+                    AND p.withdrawn_at IS NULL AND p.released_at IS NULL
+                 FROM vmotter.vks_clusters c JOIN vmotter.vpcs v ON v.id=c.vpc_id
+                 JOIN vmotter.subnets s ON s.vpc_id=v.id JOIN vmotter.network_ports p ON p.subnet_id=s.id
+                 JOIN vmotter.jobs j ON j.network_port_id=p.id AND j.project_id=v.project_id
+                 WHERE c.id=$1 AND j.id=$2 AND p.id=$3 AND s.id=$4",
+                &[&sibling, &guest, &port, &subnet],
+            )?.get::<_, bool>(0));
         }
         Ok(())
     }
