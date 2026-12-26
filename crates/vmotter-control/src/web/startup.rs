@@ -23,7 +23,7 @@ pub(super) fn load_startup(config: &FilePath, dashboard: &FilePath) -> Result<St
         );
     }
     let config_path = std::path::absolute(config)?;
-    let config: Config = serde_json::from_slice(&fs::read(&config_path)?)
+    let mut config: Config = serde_json::from_slice(&fs::read(&config_path)?)
         .context("read the worker configuration")?;
     if let Some(executor) = &config.managed_vks_executor {
         executor.validate()?;
@@ -126,7 +126,7 @@ pub(super) fn load_startup(config: &FilePath, dashboard: &FilePath) -> Result<St
     if let Some(dns) = &config.dns {
         dns.validate()?;
     }
-    managed_network::validate(&config)?;
+    managed_network::validate(&mut config)?;
     if let Some(settings) = &config.managed_vks_executor {
         ensure!(settings.worker_subnets.iter().all(|subnet| config.managed_subnets.get(subnet)
             .filter(|_| config.edge_dhcp_subnets.contains(subnet))

@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 use std::net::SocketAddrV4;
 use vmotter_edge::{HttpLoadBalancer, MAX_BALANCER_TARGETS, RouteValidity};
 
@@ -37,6 +38,29 @@ pub(super) async fn observe(settings: Settings) {
             eprintln!("VMOtter managed VKS web observation: {error:#}");
         }
     }
+}
+
+// A busy host can return a bare pending receipt before it runs the probe.
+// Keep both attempts inside the original deadline. Never replay alias cleanup.
+async fn inspect_gateway<F, Fut>(work: &Value, mut exchange: F, delay: Duration) -> Result<Value>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let first = exchange().await?;
+    if work["mode"] != "inspect" || work["phase"] != "verify"
+        || work["gateway_observe"] != true || work.get("gateway_alias_cleanup").is_some()
+        || first["outcome"] != "pending" || !first["aliases"].is_null()
+        || !first["ca_fingerprint"].is_null()
+        || !["operation_id", "cluster_id", "generation", "machine_id", "host_key_fingerprint", "phase"]
+            .iter().all(|key| !work[*key].is_null() && first[*key] == work[*key])
+    {
+        return Ok(first);
+    }
+    tokio::time::sleep(delay).await;
+    let second = exchange().await?;
+    eprintln!("VMOtter managed Gateway read-only retry complete={}", second["outcome"] == "complete");
+    Ok(second)
 }
 
 async fn refresh(settings: &Settings) -> Result<()> {
@@ -84,7 +108,11 @@ async fn refresh(settings: &Settings) -> Result<()> {
             work["gateway_alias_cleanup"] = serde_json::to_value(retired)?;
         }
     }
-    let proof: Value = timeout(Duration::from_secs(14),crate::vks::managed_execution::exchange(settings,&work)).await??;
+    let proof = timeout(
+        Duration::from_secs(14),
+        inspect_gateway(&work, || crate::vks::managed_execution::exchange(settings, &work),
+                        Duration::from_secs(2)),
+    ).await??;
     let gateway_ready = proof["outcome"] == "complete";
     if !gateway_ready && (proof["outcome"] != "pending" || proof["aliases"].is_null()) {
         return Ok(());
@@ -112,7 +140,7 @@ async fn refresh(settings: &Settings) -> Result<()> {
         None
     };
     let subnets: Vec<_> = settings.worker_subnets.iter().copied().collect();
-    task::spawn_blocking(move || -> Result<()> {
+    let refreshed_subnets = task::spawn_blocking(move || -> Result<BTreeSet<Uuid>> {
         let mut db = crate::storage::connect()?;
         let mut tx = db.transaction()?;
         let identity = tx.query_opt(
@@ -125,19 +153,20 @@ async fn refresh(settings: &Settings) -> Result<()> {
             &[&cluster,&work["generation"].as_i64(),&work["web_hostname"].as_str(),&ca,
               &work["host_revision"].as_i64(),&work["machine_id"].as_str().context("missing host machine ID")?.parse::<Uuid>()?,&checked_at],
         )?;
-        if identity.is_none() { return Ok(()) }
+        if identity.is_none() { return Ok(BTreeSet::new()) }
         if let Some(aliases) = aliases {
             let generation = work["generation"].as_i64().context("missing cluster generation")?;
             reconcile_alias_requests(&mut tx, cluster, generation, &aliases)?;
         }
         let Some((node_port, workers)) = gateway else {
             tx.commit()?;
-            return Ok(());
+            return Ok(BTreeSet::new());
         };
-        reconcile_gateway(&mut tx, cluster, node_port, &workers, &subnets)?;
+        let refreshed_subnets = reconcile_gateway(&mut tx, cluster, node_port, &workers, &subnets)?;
         tx.commit()?;
-        Ok(())
+        Ok(refreshed_subnets)
     }).await??;
+    super::managed_network::refresh_web_bridges(refreshed_subnets);
     Ok(())
 }
 
@@ -147,10 +176,11 @@ pub(super) fn reconcile_gateway(
     node_port: i32,
     workers: &Value,
     subnets: &[Uuid],
-) -> Result<()> {
+) -> Result<BTreeSet<Uuid>> {
     tx.execute("UPDATE vmotter.vks_web_targets SET observed_until=0 WHERE cluster_id=$1",&[&cluster])?;
-    tx.execute(
-        "INSERT INTO vmotter.vks_web_targets(port_id,cluster_id,generation,vm_id,node_uid,node_port,observed_until)
+    let refreshed = tx.query(
+        "WITH refreshed AS (
+         INSERT INTO vmotter.vks_web_targets(port_id,cluster_id,generation,vm_id,node_uid,node_port,observed_until)
          SELECT DISTINCT i.port_id,i.cluster_id,i.generation,i.vm_id,i.node_uid,$2::integer,
             least(i.expires_at,floor(extract(epoch FROM clock_timestamp()))::bigint+45)
          FROM vmotter.vks_web_inventory i
@@ -163,10 +193,14 @@ pub(super) fn reconcile_gateway(
                 vmotter.vks_web_targets.node_uid,vmotter.vks_web_targets.node_port)
               =(excluded.generation,excluded.vm_id,excluded.node_uid,excluded.node_port)
               THEN vmotter.vks_web_targets.bridge_until ELSE 0 END
-         WHERE vmotter.vks_web_targets.cluster_id=excluded.cluster_id",
+         WHERE vmotter.vks_web_targets.cluster_id=excluded.cluster_id
+         RETURNING port_id
+         )
+         SELECT DISTINCT p.subnet_id FROM refreshed r
+         JOIN vmotter.network_ports p ON p.id=r.port_id",
         &[&cluster, &node_port, workers, &subnets],
     )?;
-    Ok(())
+    Ok(refreshed.into_iter().map(|row| row.get(0)).collect())
 }
 
 fn reconcile_alias_requests(
@@ -239,6 +273,51 @@ pub(super) fn routes(settings: &Settings, observed: u64) -> Result<Routes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retry_only_a_matching_pending_inspection_once() -> Result<()> {
+        let work = serde_json::json!({
+            "mode":"inspect","gateway_observe":true,"phase":"verify","operation_id":"o",
+            "cluster_id":"c","generation":3,"machine_id":"m","host_key_fingerprint":"h"
+        });
+        let mut pending = work.clone();
+        pending["outcome"] = "pending".into();
+        pending["ca_fingerprint"] = Value::Null;
+        for (key, value, expected) in [
+            ("outcome", Value::from("pending"), 2),
+            ("outcome", Value::from("complete"), 1),
+            ("outcome", Value::from("blocked"), 1),
+            ("generation", Value::from(4), 1),
+            ("aliases", serde_json::json!([]), 1),
+            ("ca_fingerprint", Value::from("known"), 1),
+        ] {
+            let mut first = pending.clone();
+            first[key] = value;
+            let mut calls = 0;
+            let proof = inspect_gateway(&work, || {
+                calls += 1;
+                std::future::ready(Ok(if calls == 1 { first.clone() } else { pending.clone() }))
+            }, Duration::ZERO).await?;
+            assert_eq!(calls, expected);
+            assert_eq!(proof, first);
+        }
+        let mut cleanup = work.clone();
+        cleanup["mode"] = "apply".into();
+        cleanup["gateway_alias_cleanup"] = serde_json::json!(["route"]);
+        let mut calls = 0;
+        inspect_gateway(&cleanup, || {
+            calls += 1;
+            std::future::ready(Ok(pending.clone()))
+        }, Duration::ZERO).await?;
+        assert_eq!(calls, 1);
+        let mut ready = pending.clone();
+        ready["outcome"] = "complete".into();
+        let mut replies = [pending, ready.clone()].into_iter();
+        let proof = inspect_gateway(&work, || std::future::ready(Ok(replies.next().unwrap())),
+                                    Duration::ZERO).await?;
+        assert_eq!(proof, ready);
+        Ok(())
+    }
 
     #[test]
     fn alias_claims_exclude_reserved_names_and_addresses() {

@@ -28,88 +28,20 @@ pub fn initialize() -> Result<()> {
     let mut client = connect()?;
     let mut transaction = client.transaction()?;
     transaction.query_one("SELECT pg_advisory_xact_lock(197011, 1)", &[])?;
-    initialize_legacy_schema(&mut transaction)?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/074_vks_cluster_ledger.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/075_vks_quota.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/076_vks_control_plane_supply.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/077_vks_operation_execution.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/078_vks_worker_reservations.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/079_vks_worker_vm_jobs.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/080_vks_worker_join.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/081_vks_api_routes.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/082_vks_api_credentials.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/083_vks_retirement.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/084_vks_worker_drain.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/085_vks_api_drain.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/086_vks_retire_credentials.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/087_vks_retirement_backup.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/088_vks_cluster_worker_reclamation.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/089_vks_master_quarantine.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/090_vks_master_replacement.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/091_vks_worker_retirement_observation.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/092_vks_web_hostname.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/093_vks_web_targets.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/094_vks_never_joined_worker.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/095_vks_vacant_failure.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/096_vks_internal_master_vm.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/097_vks_preflight_retry.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/098_vks_legacy_retirement_scheduler.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/099_vks_node_observations.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/100_vks_credential_reconciliation.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/101_vks_control_plane_patches.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/102_managed_vks_worker_rollouts.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/103_vks_minor_upgrades.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/104_dedicated_compute_hosts.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/105_dedicated_compute_preflight.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/106_dedicated_compute_api_preflight.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/107_vks_control_plane_zone_quota.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/108_vks_web_alias_requests.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/109_vks_web_alias_dns.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/110_vks_web_alias_targets.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/111_personal_accounts.sql")))?;
-
+    let (before_dns, after_dns) = schema_parts()?;
+    transaction.batch_execute(before_dns)?;
+    backfill_dns_labels(&mut transaction)?;
+    transaction.batch_execute(after_dns)?;
     transaction.commit()?;
     Ok(())
 }
 
-fn initialize_legacy_schema(transaction: &mut postgres::Transaction<'_>) -> Result<()> {
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/schema_before_dns_backfill.sql")))?;
-    backfill_dns_labels(transaction)?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/schema_after_dns_backfill.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/041_patch_notes.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/042_installation_evidence.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/043_edge_route_evidence.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/044_managed_vm_network.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/045_overlay_identity.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/046_ssh_tls.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/047_project_compute_quota.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/048_vks_managed_subnet.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/049_edge_withdrawal.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/050_gateway_retirement.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/051_project_accounts.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/052_project_ssh_keys.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/053_project_worker_groups.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/054_edge_lease_observations.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/055_worker_group_retirement.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/056_worker_group_cleanup.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/057_observation_project_identity.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/058_observation_policy.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/059_observation_modes.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/060_observation_registration.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/061_observation_journal.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/062_monitor_accounts.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/063_observation_logs.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/064_observation_balancer_modes.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/065_observation_transition_history.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/066_observation_service_roles.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/067_observation_direct_traffic.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/073_installation_metric_journal.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/068_observation_audit_fields.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/069_observation_traffic_routes.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/070_initial_guest_login.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/071_instance_worker_name.sql")))?;
-    transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/072_observation_fleet_events.sql")))?;
-    Ok(())
+const SCHEMA: &str = include_str!(concat!(env!("OUT_DIR"), "/schema.sql"));
+
+fn schema_parts() -> Result<(&'static str, &'static str)> {
+    SCHEMA
+        .split_once("-- vmotter-backfill: dns-labels\n")
+        .context("missing DNS backfill boundary in PostgreSQL schema")
 }
 
 fn backfill_dns_labels(transaction: &mut postgres::Transaction<'_>) -> Result<()> {
@@ -153,7 +85,10 @@ mod tests {
     fn vks_ledger_upgrades_shared_workers_without_adopting_ambiguous_jobs() -> Result<()> {
         let mut db = connect()?;
         let mut before = db.transaction()?;
-        initialize_legacy_schema(&mut before)?;
+        let (legacy, _) = SCHEMA
+            .split_once("-- vmotter-upgrade: vks-ledger\n")
+            .context("missing legacy schema boundary")?;
+        before.batch_execute(legacy)?;
         before.batch_execute(
             "INSERT INTO vmotter.projects(id,owner) VALUES ('alice','alice'),('bob','bob');
              INSERT INTO vmotter.worker_releases(id,spec) VALUES ('test','{}');
@@ -255,7 +190,7 @@ mod tests {
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
     fn consolidated_schema_upgrades_existing_dns_labels() -> Result<()> {
         let mut client = connect()?;
-        client.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/schema_before_dns_backfill.sql")))?;
+        client.batch_execute(schema_parts()?.0)?;
         let id = Uuid::new_v4();
         client.execute(
             "INSERT INTO vmotter.jobs (id, request_id, host, name, image, public_hostname)

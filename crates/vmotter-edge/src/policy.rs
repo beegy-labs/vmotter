@@ -471,6 +471,14 @@ impl Policy {
                 ));
                 for (socket, id) in &self.target_subnets {
                     if let Some(subnet) = config.managed_subnets.get(id) {
+                        // br_netfilter sees a second, bridged traversal after the
+                        // Edge output check. Only the gateway may use this path.
+                        if hook == "forward" && let Some(zone) = subnet.worker_bridge_zone {
+                            result.push_str(&format!(
+                                "    iifname \"vmo_{zone}\" oifname \"vmo_{zone}\" ct zone {zone} ct direction original ip saddr {} ip daddr {} tcp dport {} accept\n",
+                                subnet.gateway(), socket.ip(), socket.port()
+                            ));
+                        }
                         result.push_str(&format!(
                             "    oifname != \"{}\" ip daddr {} tcp dport {} drop\n",
                             subnet.interface,

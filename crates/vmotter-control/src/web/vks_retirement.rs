@@ -322,7 +322,7 @@ pub(super) async fn inspect_failed_worker(config: &Config) -> Result<()> {
     let Some((id, worker_name, domain, generation, port, subnet, mac)) = claim else { return Ok(()) };
     let worker = config.workers.get(&worker_name).context("VKS worker host is unavailable for inspection")?;
     let storage = worker.storage.to_str().context("invalid VKS worker storage path")?;
-    let bridge = config.managed_subnets.get(&subnet).filter(|profile| profile.worker==worker_name)
+    let bridge = config.managed_subnets.get(&subnet).and_then(|p| p.assigned(&worker_name, true))
         .context("VKS worker subnet no longer belongs to its assigned host")?.bridge.clone();
     let tap = managed_network::tap(port);
     let output = worker_command(config,worker,&[

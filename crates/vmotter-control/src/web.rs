@@ -324,8 +324,10 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
     if let Some(settings) = &config.managed_vks_executor {
         settings.register_worker_releases(|image| {
             settings.worker_subnets.iter().any(|subnet| {
-                config.managed_subnets.get(subnet).and_then(|profile| config.workers.get(&profile.worker))
-                    .is_some_and(|worker| worker.management_network.is_some() && worker.images.contains_key(image))
+                config.managed_subnets.get(subnet).is_some_and(|profile| {
+                    profile.placements().filter_map(|p| config.workers.get(&p.worker))
+                        .any(|worker| worker.management_network.is_some() && worker.images.contains_key(image))
+                })
             })
         })?;
     }

@@ -10,9 +10,12 @@ pub(super) fn available_worker_images(app: &App) -> BTreeMap<Uuid, Vec<String>> 
         .flat_map(|settings| &settings.worker_subnets)
         .filter_map(|subnet| {
             let profile = app.config.managed_subnets.get(subnet)?;
-            let worker = app.config.workers.get(&profile.worker)?;
-            worker.management_network.as_ref()?;
-            Some((*subnet, worker.images.keys().cloned().collect()))
+            let images = profile.placements()
+                .filter_map(|p| app.config.workers.get(&p.worker))
+                .filter(|w| w.management_network.is_some())
+                .flat_map(|w| w.images.keys().cloned())
+                .collect::<std::collections::BTreeSet<_>>();
+            (!images.is_empty()).then(|| (*subnet, images.into_iter().collect()))
         })
         .collect()
 }
@@ -378,7 +381,16 @@ pub(super) async fn place_next(app: &App) -> Result<()> {
         db.query_one("SELECT vmotter.advance_vks_minor_worker_plan()", &[])?;
         db.query_one("SELECT vmotter.advance_managed_worker_rollout($1)", &[&subnets])?;
         let rows = db.query(
-            "SELECT DISTINCT ON (g.subnet_id) r.id,g.subnet_id,l.image,g.vcpus,g.memory_mib,g.root_disk_gib,g.data_disk_gib
+            "SELECT r.id,g.subnet_id,l.image,g.vcpus,g.memory_mib,g.root_disk_gib,g.data_disk_gib,l.image_sha256,
+                    ARRAY(SELECT h.worker_name FROM vmotter.subnets s
+                          JOIN vmotter.fleet_sites site ON site.zone_id=s.zone_id
+                          JOIN vmotter.fleet_hosts h ON h.site_id=site.id
+                          WHERE s.id=g.subnet_id AND NOT EXISTS (
+                              SELECT 1 FROM vmotter.jobs j WHERE j.host=h.worker_name AND j.status IN ('queued','running'))
+                          ORDER BY (SELECT count(*) FROM vmotter.vks_worker_reservations used
+                                    JOIN vmotter.vks_worker_groups grp ON grp.id=used.group_id
+                                    WHERE grp.cluster_id=g.cluster_id AND used.fleet_host_id=h.id
+                                      AND used.state <> 'released'), h.worker_name) AS ranked_hosts
              FROM vmotter.vks_worker_reservations r
              JOIN vmotter.vks_worker_groups g ON g.id=r.group_id AND g.project_id=r.project_id
              JOIN vmotter.vks_worker_releases l ON l.id=coalesce(r.rollout_release_id,g.release_id) AND l.enabled
@@ -386,55 +398,75 @@ pub(super) async fn place_next(app: &App) -> Result<()> {
              WHERE r.state='awaiting_host' AND g.retired_at IS NULL AND g.retirement_requested_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM vmotter.vks_worker_retirements t WHERE t.reservation_id=r.id) AND g.subnet_id=ANY($1)
                AND c.desired_state='present' AND c.observed_state='ready'
-             ORDER BY g.subnet_id,r.created_at,r.id", &[&subnets],
+             ORDER BY r.created_at,r.id", &[&subnets],
         )?;
         let candidates = rows.into_iter().map(|row| {
-            (row.get::<_,Uuid>(0),row.get::<_,Uuid>(1),row.get::<_,String>(2),jobs::vm_size(&row))
+            (row.get::<_,Uuid>(0),row.get::<_,Uuid>(1),row.get::<_,String>(2),jobs::vm_size(&row),row.get::<_,Vec<String>>("ranked_hosts"),row.get::<_,String>("image_sha256"))
         }).collect::<Vec<_>>();
         Ok((candidates,crate::compute::allocation::worker_cpu_allocations()?))
     }).await??;
-    for (reservation, subnet, image, size) in candidates {
+    let mut capacity = BTreeMap::new();
+    for (reservation, subnet, image, size, hosts, digest) in candidates {
         let Some(profile) = app.config.managed_subnets.get(&subnet) else {
             continue;
         };
-        let Some(worker) = app.config.workers.get(&profile.worker) else {
-            continue;
-        };
-        if !worker.images.contains_key(&image) || worker.management_network.is_none() {
-            continue;
-        }
-        let percent = overrides
-            .get(&profile.worker)
-            .copied()
-            .unwrap_or(worker.cpu_allocation_percent);
-        let live =
-            capacity::probe_worker_capacity(&app.config, profile.worker.clone(), percent).await;
-        if !live.capacity.is_some_and(|capacity| capacity.fits(size))
-            || execution::check_worker_storage(&app.config, worker, size)
-                .await
-                .is_err()
-        {
-            continue;
-        }
+        for host in hosts {
+            let Some(profile) = profile.assigned(&host, true) else { continue };
+            let Some(worker) = app.config.workers.get(&profile.worker) else {
+                continue;
+            };
+            if !worker.images.contains_key(&image) || worker.management_network.is_none() {
+                continue;
+            }
+            let percent = overrides
+                .get(&profile.worker)
+                .copied()
+                .unwrap_or(worker.cpu_allocation_percent);
+            if !capacity.contains_key(&profile.worker) {
+                let live = capacity::probe_worker_capacity(&app.config, profile.worker.clone(), percent).await;
+                capacity.insert(profile.worker.clone(), live.capacity);
+            }
+            if !capacity[&profile.worker].as_ref().is_some_and(|room| room.fits(size))
+                || execution::check_worker_storage(&app.config, worker, size)
+                    .await
+                    .is_err()
+            {
+                continue;
+            }
 
-        // VM tasks on this controller share the same slot. The DB function also
-        // serializes worker reservations and rejects a pending VM on that host.
-        let Ok(_permit) = app.slots.clone().try_acquire_owned() else {
-            return Ok(());
-        };
-        let worker_name = profile.worker.clone();
-        let placed = task::spawn_blocking(move || -> Result<bool> {
-            let mut db = crate::storage::connect()?;
-            let (private, public) = crate::dns::new_labels();
-            let row = db.query_one(
-                "SELECT vmotter.materialize_vks_worker($1,$2,$3,$4)",
-                &[&reservation, &worker_name, &private, &public],
-            )?;
-            Ok(row.get::<_, Option<Uuid>>(0).is_some())
-        })
-        .await??;
-        if placed {
-            return Ok(());
+            if profile.discovered {
+                let Some(path) = worker.images[&image].to_str() else { continue };
+                let ready = worker_transport::worker_command(
+                    &app.config, worker, &[
+                        "vks-placement-ready", &profile.bridge,
+                        profile.overlay_interface.as_deref().unwrap_or_default(),
+                        worker.management_network.as_deref().unwrap_or_default(),
+                        path, &digest,
+                    ], 30,
+                ).await;
+                if !matches!(ready, Ok(bytes) if bytes == b"ready\n") {
+                    continue;
+                }
+            }
+            // VM tasks on this controller share the same slot. The DB function also
+            // serializes worker reservations and rejects a pending VM on that host.
+            let Ok(_permit) = app.slots.clone().try_acquire_owned() else {
+                return Ok(());
+            };
+            let worker_name = profile.worker.clone();
+            let placed = task::spawn_blocking(move || -> Result<bool> {
+                let mut db = crate::storage::connect()?;
+                let (private, public) = crate::dns::new_labels();
+                let row = db.query_one(
+                    "SELECT vmotter.materialize_vks_worker($1,$2,$3,$4)",
+                    &[&reservation, &worker_name, &private, &public],
+                )?;
+                Ok(row.get::<_, Option<Uuid>>(0).is_some())
+            })
+            .await??;
+            if placed {
+                return Ok(());
+            }
         }
     }
     Ok(())

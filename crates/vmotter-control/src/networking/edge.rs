@@ -11,6 +11,9 @@ use vmotter_edge::{
     valid_hostname,
 };
 
+mod policy_cache;
+pub(crate) use policy_cache::route_configuration;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Desired {
@@ -888,8 +891,7 @@ pub(crate) fn load_balancer_traffic(project: &str, private_suffix: Option<&str>)
     Ok(Some(traffic))
 }
 
-pub(crate) fn policy_with_identities() -> Result<(i64, Desired, HashMap<String, Uuid>)> {
-    let mut client = crate::storage::connect()?;
+fn read_route_configuration(client: &mut postgres::Client) -> Result<PolicyConfiguration> {
     let row = client.query_one(
         "SELECT generation, policy, COALESCE(
             (SELECT jsonb_object_agg(hostname, id) FROM vmotter.load_balancer_identities),
@@ -897,11 +899,17 @@ pub(crate) fn policy_with_identities() -> Result<(i64, Desired, HashMap<String, 
          ) FROM vmotter.edge_policy WHERE id",
         &[],
     )?;
-    Ok((
-        row.get(0),
-        serde_json::from_value(row.get(1))?,
-        serde_json::from_value(row.get(2))?,
-    ))
+    Ok(PolicyConfiguration {
+        generation: row.get(0),
+        desired: serde_json::from_value(row.get(1))?,
+        identities: serde_json::from_value(row.get(2))?,
+    })
+}
+
+pub(crate) struct PolicyConfiguration {
+    pub(crate) generation: i64,
+    pub(crate) desired: Desired,
+    pub(crate) identities: HashMap<String, Uuid>,
 }
 
 pub(crate) fn withdrawals(subnets: &BTreeSet<Uuid>) -> Result<Vec<vmotter_edge::Withdrawal>> {

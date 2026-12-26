@@ -1,6 +1,39 @@
 use super::*;
 use postgres::{Client, Transaction};
 use std::collections::BTreeSet;
+use std::sync::Mutex;
+use tokio::sync::Notify;
+
+struct WebBridgeRefresh {
+    subnets: Mutex<BTreeSet<Uuid>>,
+    ready: Notify,
+}
+
+impl WebBridgeRefresh {
+    const fn new() -> Self {
+        Self {
+            subnets: Mutex::new(BTreeSet::new()),
+            ready: Notify::const_new(),
+        }
+    }
+
+    fn enqueue(&self, subnets: BTreeSet<Uuid>) {
+        if !subnets.is_empty() {
+            self.subnets.lock().unwrap().extend(subnets);
+            self.ready.notify_one();
+        }
+    }
+
+    fn take(&self) -> BTreeSet<Uuid> {
+        std::mem::take(&mut *self.subnets.lock().unwrap())
+    }
+}
+
+static WEB_BRIDGE_REFRESH: WebBridgeRefresh = WebBridgeRefresh::new();
+
+pub(super) fn refresh_web_bridges(subnets: BTreeSet<Uuid>) {
+    WEB_BRIDGE_REFRESH.enqueue(subnets);
+}
 
 pub(super) async fn project_quota(Path(project): Path<String>) -> Result<Json<Value>, ApiError> {
     task::spawn_blocking(move || -> Result<_, ApiError> {
@@ -40,9 +73,16 @@ pub(super) async fn update_project_quota(
     .map_err(internal)?
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Subnet {
+    #[serde(default)]
+    auto_vks_hosts: bool,
+    #[serde(skip)]
+    pub(super) discovered: bool,
+    /// Extra placements are opt-in for managed workers, never generic instances.
+    #[serde(default)]
+    vks_hosts: Vec<Subnet>,
     pub(super) worker: String,
     pub(super) bridge: String,
     gateway_mac: String,
@@ -50,14 +90,53 @@ pub(super) struct Subnet {
     dhcp_server: Option<DhcpServer>,
 }
 
-#[derive(Deserialize, serde::Serialize)]
+impl Subnet {
+    // A newly registered worker may inherit the standard VXLAN profile.
+    // Explicit placements take precedence, especially for a co-located Edge.
+    fn discover(&mut self, workers: &BTreeMap<String, Worker>) -> Result<()> {
+        if !self.auto_vks_hosts {
+            return Ok(());
+        }
+        let first = workers.get(&self.worker).context("missing primary VKS host")?;
+        ensure!(first.management_network.is_some(), "missing management network for discovery");
+        for (name, worker) in workers {
+            if self.assigned(name, true).is_some()
+                || worker.management_network != first.management_network
+                || worker.binary != first.binary
+            {
+                continue;
+            }
+            self.vks_hosts.push(Subnet {
+                worker: name.clone(),
+                bridge: self.bridge.clone(),
+                gateway_mac: self.gateway_mac.clone(),
+                overlay_interface: self.overlay_interface.clone(),
+                dhcp_server: self.dhcp_server.clone(),
+                vks_hosts: Vec::new(),
+                auto_vks_hosts: false,
+                discovered: true,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn placements(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.vks_hosts)
+    }
+
+    pub(super) fn assigned(&self, host: &str, managed: bool) -> Option<&Self> {
+        self.placements().find(|p| p.worker == host && (managed || self.worker == host))
+    }
+}
+
+#[derive(Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct DhcpServer {
     address: std::net::Ipv4Addr,
     mac: String,
 }
 
-pub(super) fn validate(config: &Config) -> Result<()> {
+pub(super) fn validate(config: &mut Config) -> Result<()> {
     ensure!(
         (config.managed_subnets.is_empty() && config.edge_dhcp_subnets.is_empty())
             || !config.reserved_networks.is_empty(),
@@ -76,35 +155,53 @@ pub(super) fn validate(config: &Config) -> Result<()> {
             && config.reserved_networks.iter().all(|prefix| vmotter_edge::valid_ipv4_prefix(prefix)),
         "reserved networks must be canonical IPv4 prefixes"
     );
+    for subnet in config.managed_subnets.values_mut() {
+        subnet.discover(&config.workers)?;
+    }
     let mut bridges = BTreeSet::new();
-    for (id, subnet) in &config.managed_subnets {
-        if let Some(overlay) = &subnet.overlay_interface {
-            ensure!(config.edge_dhcp_subnets.contains(id) && overlay.starts_with("vmx_")
-                && (5..16).contains(&overlay.len()) && overlay.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-                "VXLAN placement requires an approved Edge DHCP subnet and Worker interface");
+    for (id, primary) in &config.managed_subnets {
+        let mut hosts = BTreeSet::new();
+        if primary.auto_vks_hosts || !primary.vks_hosts.is_empty() {
+            ensure!(config.managed_vks_executor.as_ref().is_some_and(|v| v.worker_subnets.contains(id))
+                && primary.overlay_interface.is_some() && config.vks_management_leases.is_some(),
+                "multiple placements require a managed VKS overlay");
         }
-        ensure!(subnet.dhcp_server.is_none() || subnet.overlay_interface.is_some(),
-            "a separate DHCP server requires an Edge-owned overlay");
-        ensure!(
-            config.workers.contains_key(&subnet.worker)
-                && subnet.bridge.starts_with("vmo_")
-                && (5..16).contains(&subnet.bridge.len())
-                && subnet
-                    .bridge
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                && bridges.insert((&subnet.worker, &subnet.bridge)),
-            "managed subnets require a configured worker and a unique dedicated bridge"
-        );
-        ensure!(
-            subnet.gateway_mac.len() == 17
-                && subnet.gateway_mac.split(':').count() == 6
-                && subnet
-                    .gateway_mac
-                    .split(':')
-                    .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit())),
-            "managed subnets require a gateway MAC address"
-        );
+        for subnet in primary.placements() {
+            ensure!(hosts.insert(&subnet.worker), "duplicate managed subnet worker");
+            if subnet.worker != primary.worker {
+                ensure!(!subnet.auto_vks_hosts && subnet.vks_hosts.is_empty() && subnet.overlay_interface.is_some()
+                    && subnet.gateway_mac == primary.gateway_mac && subnet.dhcp_server == primary.dhcp_server
+                    && config.workers.get(&subnet.worker).is_some_and(|w| w.management_network.is_some()),
+                    "VKS worker must share the gateway and have an approved management network");
+            }
+            if let Some(overlay) = &subnet.overlay_interface {
+                ensure!(config.edge_dhcp_subnets.contains(id) && overlay.starts_with("vmx_")
+                    && (5..16).contains(&overlay.len()) && overlay.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                    "VXLAN placement requires an approved Edge DHCP subnet and Worker interface");
+            }
+            ensure!(subnet.dhcp_server.is_none() || subnet.overlay_interface.is_some(),
+                "a separate DHCP server requires an Edge-owned overlay");
+            ensure!(
+                config.workers.contains_key(&subnet.worker)
+                    && subnet.bridge.starts_with("vmo_")
+                    && (5..16).contains(&subnet.bridge.len())
+                    && subnet
+                        .bridge
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    && bridges.insert((&subnet.worker, &subnet.bridge)),
+                "managed subnets require a configured worker and a unique dedicated bridge"
+            );
+            ensure!(
+                subnet.gateway_mac.len() == 17
+                    && subnet.gateway_mac.split(':').count() == 6
+                    && subnet
+                        .gateway_mac
+                        .split(':')
+                        .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit())),
+                "managed subnets require a gateway MAC address"
+            );
+        }
     }
     Ok(())
 }
@@ -248,7 +345,7 @@ pub(super) fn attachment<'a>(
     let settings = config
         .managed_subnets
         .get(&subnet_id)
-        .filter(|settings| settings.worker == job.host)
+        .and_then(|s| s.assigned(&job.host, job.managed_vks_worker_id.is_some()))
         .context("managed subnet configuration changed")?;
     db.query_one(
         "SELECT pg_advisory_lock(hashtextextended($1,45171))",
@@ -467,63 +564,77 @@ pub(super) async fn reconcile(app: App) {
         .is_some_and(|settings| !settings.web_alias_edge_addresses.is_empty());
     let mut tick = crate::clock::delayed_interval(Duration::from_secs(if aliases { 10 } else { 30 }));
     loop {
-        tick.tick().await;
-        for &subnet in app.config.managed_subnets.keys() {
+        let (subnets, periodic) = tokio::select! {
+            _ = tick.tick() => {
+                // A full pass covers the requests already queued.
+                WEB_BRIDGE_REFRESH.take();
+                (app.config.managed_subnets.keys().copied().collect(), true)
+            }
+            _ = WEB_BRIDGE_REFRESH.ready.notified() => (WEB_BRIDGE_REFRESH.take(), false),
+        };
+        for subnet in subnets
+            .into_iter()
+            .filter(|subnet| app.config.managed_subnets.contains_key(subnet))
+        {
             let node_port = gateway_port(&app, subnet).await;
-            let runtime = runtime::Handle::current();
-            let config = app.config.clone();
-            let result = task::spawn_blocking(move || -> Result<()> {
-                let mut db = crate::storage::connect()?;
-                let locked: bool = db.query_one(
-                    "SELECT pg_try_advisory_lock(hashtextextended($1,45171))",
-                    &[&subnet.to_string()],
-                )?.get(0);
-                if !locked { return Ok(()); }
-                let Some(job) = db.query_opt(
-                    "SELECT j.* FROM vmotter.jobs j JOIN vmotter.network_ports p ON p.id=j.network_port_id
-                     WHERE p.subnet_id=$1 AND p.released_at IS NULL AND p.withdrawn_at IS NULL
-                       AND j.status='succeeded' AND j.deletion_state IS NULL ORDER BY j.id LIMIT 1",
-                    &[&subnet],
-                )?.map(Job::from) else { return Ok(()); };
-                let attached = attachment(&mut db, &config, &job)?.context("managed job lost its port")?;
-                let worker = config.workers.get(&job.host).context("worker is unavailable")?;
-                let desired = policy(&mut db, &attached, false, node_port)?;
-                runtime.block_on(sync(&config, worker, &attached, &desired))?;
-                let applied: Value = serde_json::from_slice(&desired)?;
-                db.execute(
-                    "UPDATE vmotter.vks_web_targets t SET bridge_until=least(t.observed_until,applied.until)
-                     FROM vmotter.network_port_bindings b JOIN vmotter.network_ports p ON p.id=b.port_id
-                     JOIN jsonb_to_recordset($2::jsonb) AS applied(destination text,port integer,until bigint)
-                       ON applied.destination=b.tap
-                     WHERE t.port_id=p.id AND p.subnet_id=$1 AND b.host_id=$3 AND t.vm_id=b.vm_id AND t.node_uid=b.node_uid
-                       AND t.node_port=applied.port AND t.observed_until>=applied.until",
-                    &[&subnet,&applied["gateway_ports"],&attached.host],
-                )?;
-                db.execute(
-                    "UPDATE vmotter.vks_web_alias_targets t SET bridge_until=least(t.observed_until,applied.until)
-                     FROM vmotter.network_port_bindings b JOIN vmotter.network_ports p ON p.id=b.port_id
-                     JOIN jsonb_to_recordset($2::jsonb) AS applied(destination text,port integer,until bigint)
-                       ON applied.destination=b.tap
-                     WHERE t.port_id=p.id AND p.subnet_id=$1 AND b.host_id=$3
-                       AND (t.vm_id,t.node_uid,t.address)=(b.vm_id,b.node_uid,p.address)
-                       AND t.node_port=applied.port AND t.observed_until>=applied.until",
-                    &[&subnet,&applied["gateway_ports"],&attached.host],
-                )?;
-                if config.managed_vks_executor.as_ref().is_some_and(|s| s.worker_subnets.contains(&subnet))
-                    && vks_worker(&config, subnet) == Some(job.host.as_str())
-                {
-                    let mut tx = db.transaction()?;
-                    if let Some((name, vm)) = inactive_worker(&mut tx, subnet, attached.host, &attached.config.bridge)? {
-                        runtime.block_on(ensure_worker_running(&config, worker, &name, vm))?;
+            // Refresh each host independently. One subnet can have bindings on several bridges.
+            for placement in app.config.managed_subnets[&subnet].placements() {
+                let host = placement.worker.clone();
+                let runtime = runtime::Handle::current();
+                let config = app.config.clone();
+                let result = task::spawn_blocking(move || -> Result<()> {
+                    let mut db = crate::storage::connect()?;
+                    let locked: bool = db.query_one(
+                        "SELECT pg_try_advisory_lock(hashtextextended($1,45171))",
+                        &[&subnet.to_string()],
+                    )?.get(0);
+                    if !locked { return Ok(()); }
+                    let Some(job) = db.query_opt(
+                        "SELECT j.* FROM vmotter.jobs j JOIN vmotter.network_ports p ON p.id=j.network_port_id
+                         WHERE p.subnet_id=$1 AND p.released_at IS NULL AND p.withdrawn_at IS NULL
+                           AND j.host=$2 AND j.status='succeeded' AND j.deletion_state IS NULL ORDER BY j.id LIMIT 1",
+                        &[&subnet, &host],
+                    )?.map(Job::from) else { return Ok(()); };
+                    let attached = attachment(&mut db, &config, &job)?.context("managed job lost its port")?;
+                    let worker = config.workers.get(&job.host).context("worker is unavailable")?;
+                    let desired = policy(&mut db, &attached, false, node_port)?;
+                    runtime.block_on(sync(&config, worker, &attached, &desired))?;
+                    let applied: Value = serde_json::from_slice(&desired)?;
+                    db.execute(
+                        "UPDATE vmotter.vks_web_targets t SET bridge_until=least(t.observed_until,applied.until)
+                         FROM vmotter.network_port_bindings b JOIN vmotter.network_ports p ON p.id=b.port_id
+                         JOIN jsonb_to_recordset($2::jsonb) AS applied(destination text,port integer,until bigint)
+                           ON applied.destination=b.tap
+                         WHERE t.port_id=p.id AND p.subnet_id=$1 AND b.host_id=$3 AND t.vm_id=b.vm_id AND t.node_uid=b.node_uid
+                           AND t.node_port=applied.port AND t.observed_until>=applied.until",
+                        &[&subnet,&applied["gateway_ports"],&attached.host],
+                    )?;
+                    db.execute(
+                        "UPDATE vmotter.vks_web_alias_targets t SET bridge_until=least(t.observed_until,applied.until)
+                         FROM vmotter.network_port_bindings b JOIN vmotter.network_ports p ON p.id=b.port_id
+                         JOIN jsonb_to_recordset($2::jsonb) AS applied(destination text,port integer,until bigint)
+                           ON applied.destination=b.tap
+                         WHERE t.port_id=p.id AND p.subnet_id=$1 AND b.host_id=$3
+                           AND (t.vm_id,t.node_uid,t.address)=(b.vm_id,b.node_uid,p.address)
+                           AND t.node_port=applied.port AND t.observed_until>=applied.until",
+                        &[&subnet,&applied["gateway_ports"],&attached.host],
+                    )?;
+                    if periodic && config.managed_vks_executor.as_ref().is_some_and(|s| s.worker_subnets.contains(&subnet))
+                        && attached.config.overlay_interface.is_some() && worker.management_network.is_some()
+                    {
+                        let mut tx = db.transaction()?;
+                        if let Some((name, vm)) = inactive_worker(&mut tx, subnet, attached.host, &attached.config.bridge)? {
+                            runtime.block_on(ensure_worker_running(&config, worker, &name, vm))?;
+                        }
+                        tx.commit()?;
                     }
-                    tx.commit()?;
+                    Ok(())
+                }).await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("VMOtter managed subnet {subnet}: {error:#}"),
+                    Err(error) => eprintln!("VMOtter managed subnet {subnet} task: {error}"),
                 }
-                Ok(())
-            }).await;
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => eprintln!("VMOtter managed subnet {subnet}: {error:#}"),
-                Err(error) => eprintln!("VMOtter managed subnet {subnet} task: {error}"),
             }
         }
     }
@@ -532,6 +643,57 @@ pub(super) async fn reconcile(app: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vks_discovery_is_scoped_and_keeps_explicit_bridges() {
+        let mut subnet: Subnet = serde_json::from_value(serde_json::json!({
+            "worker":"primary","bridge":"vmo_12","overlay_interface":"vmx_12",
+            "gateway_mac":"02:00:00:00:00:01",
+            "vks_hosts":[{"worker":"edge","bridge":"vmo_99","overlay_interface":"vmx_p12",
+                          "gateway_mac":"02:00:00:00:00:01"}]
+        })).unwrap();
+        let workers = ["primary","edge","new","other"].into_iter().map(|name| {
+            let worker: Worker = serde_json::from_value(serde_json::json!({
+                "ssh_target":name,"binary":"/bin/worker","storage":"/data","images":{},
+                "management_network":if name=="other" {"outside"} else {"inside"}
+            })).unwrap();
+            (name.to_string(),worker)
+        }).collect();
+        subnet.discover(&workers).unwrap();
+        assert_eq!(subnet.placements().count(), 2);
+        subnet.auto_vks_hosts = true;
+        subnet.discover(&workers).unwrap();
+        subnet.discover(&workers).unwrap();
+        assert_eq!(subnet.placements().count(), 3);
+        assert_eq!(subnet.assigned("edge", true).unwrap().bridge, "vmo_99");
+        assert!(subnet.assigned("new", true).unwrap().discovered);
+        assert!(subnet.assigned("new", false).is_none());
+        assert!(subnet.assigned("other", true).is_none());
+    }
+
+    #[tokio::test]
+    async fn gateway_observations_coalesce_refreshes_by_subnet() {
+        let refresh = WebBridgeRefresh::new();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+
+        refresh.enqueue(BTreeSet::new());
+        assert!(refresh.take().is_empty());
+        refresh.enqueue([first].into());
+        refresh.enqueue([first, second].into());
+
+        tokio::time::timeout(Duration::from_secs(1), refresh.ready.notified())
+            .await
+            .unwrap();
+        assert_eq!(refresh.take(), BTreeSet::from([first, second]));
+        assert!(refresh.take().is_empty());
+
+        refresh.enqueue([second].into());
+        tokio::time::timeout(Duration::from_secs(1), refresh.ready.notified())
+            .await
+            .unwrap();
+        assert_eq!(refresh.take(), BTreeSet::from([second]));
+    }
 
     #[test]
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]

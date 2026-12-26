@@ -1732,9 +1732,10 @@ mod worker_tests {
                 "subnet_id": subnet,
             });
             let mut tx = db.transaction()?;
-            super::super::vks_web::reconcile_gateway(
+            let refreshed_subnets = super::super::vks_web::reconcile_gateway(
                 &mut tx, cluster, 31872, &json!([proof, proof]), &[subnet],
             )?;
+            assert_eq!(refreshed_subnets, std::collections::BTreeSet::from([subnet]));
             tx.commit()?;
             let settings: crate::vks::managed_execution::Settings = serde_json::from_value(json!({
                 "helper":"/unused","api_suffix":"api.example.net","web_suffix":suffix,"worker_subnets":[subnet]

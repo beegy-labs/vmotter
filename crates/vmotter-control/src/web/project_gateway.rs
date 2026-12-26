@@ -462,13 +462,19 @@ pub(super) async fn routes(
             worker_rollout::active_gateway_replacement()?,
         ))
     });
-    let (nodes, inventory) = tokio::join!(
+    let inventory = async {
+        let (jobs, mut managed, replacement) = inventory.await??;
+        // Only these workers can be selected by targets(). Unrelated leases
+        // must not add subnet verification calls to every policy request.
+        let workers: BTreeSet<_> = jobs.iter().filter_map(instance_uuid).collect();
+        managed.retain(|vm, _| workers.contains(vm));
+        let managed = verified_managed_leases(app, managed).await;
+        Ok::<_, anyhow::Error>((jobs, managed, replacement))
+    };
+    let (nodes, (jobs, managed, replacement)) = tokio::try_join!(
         config.get(kubectl, &["nodes", "-l", "vmotter.io/worker"]),
         inventory
-    );
-    let nodes = nodes?;
-    let (jobs, managed, replacement) = inventory??;
-    let managed = verified_managed_leases(app, managed).await;
+    )?;
     let mut pending = tokio::task::JoinSet::new();
     let observed = Arc::new(GatewayInventory {
         nodes,

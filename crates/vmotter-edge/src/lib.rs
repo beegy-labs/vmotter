@@ -198,6 +198,8 @@ pub struct Config {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManagedSubnet {
+    /// A co-located worker uses vmo_<zone>, separate from Edge conntrack.
+    worker_bridge_zone: Option<u16>,
     vpc: Uuid,
     network: Ipv4Addr,
     prefix: u8,
@@ -512,6 +514,14 @@ impl Config {
                     && interfaces.insert(&subnet.interface),
                 "invalid managed Edge subnet"
             );
+            if let Some(zone) = subnet.worker_bridge_zone {
+                let bridge = format!("vmo_{zone}");
+                ensure!(zone != 0 && self.managed_dnsmasq
+                    && bridge != self.public_interface && bridge != self.guest_interface
+                    && self.managed_subnets.values().all(|other| other.interface != bridge)
+                    && self.managed_subnets.values().filter(|other| other.worker_bridge_zone == Some(zone)).count() == 1,
+                    "a local worker requires its own dedicated bridge and conntrack zone");
+            }
             let network = u32::from(subnet.network);
             let mask = subnet.mask();
             ensure!(
@@ -962,6 +972,7 @@ mod tests {
         });
         let subnet = Uuid::new_v4();
         config.managed_subnets.insert(subnet,ManagedSubnet {
+            worker_bridge_zone: None,
             vpc: Uuid::new_v4(),network:"172.29.54.0".parse().unwrap(),prefix:24,interface:"vks0".into(),dhcp_server: None,internet:false,resolvers:Vec::new(),
         });
         config.validate().unwrap();
@@ -1121,6 +1132,7 @@ mod tests {
         config.managed_subnets.insert(
             a,
             ManagedSubnet {
+                worker_bridge_zone: None,
                 vpc,
                 network: "172.30.1.0".parse().unwrap(),
                 prefix: 24,
@@ -1133,6 +1145,7 @@ mod tests {
         config.managed_subnets.insert(
             b,
             ManagedSubnet {
+                worker_bridge_zone: None,
                 vpc: Uuid::new_v4(),
                 network: "172.30.2.0".parse().unwrap(),
                 prefix: 24,
@@ -1159,6 +1172,15 @@ mod tests {
         let rules = policy.nftables(&config, None);
         assert!(rules.contains("oifname \"vmo_a\" ct status dnat"));
         assert!(rules.contains("oifname != \"vmo_a\" ip daddr 172.30.1.10 tcp dport 22 drop"));
+        assert!(!rules.contains("ct zone 14096"));
+        config.managed_dnsmasq = true;
+        config.managed_subnets.get_mut(&a).unwrap().worker_bridge_zone = Some(14096);
+        let patched = policy.nftables(&config, None);
+        let (output, forward) = patched.split_once("chain managed_forward").unwrap();
+        assert!(!output.contains("ct zone 14096"));
+        assert!(forward.contains("ct zone 14096 ct direction original ip saddr 172.30.1.1 ip daddr 172.30.1.10 tcp dport 22 accept"));
+        assert!(forward.contains("oifname != \"vmo_a\" ip daddr 172.30.1.10 tcp dport 22 drop"));
+        config.managed_subnets.get_mut(&a).unwrap().worker_bridge_zone = None;
         config.managed_subnets.get_mut(&b).unwrap().network = "172.30.1.0".parse().unwrap();
         assert!(config.validate().is_err());
     }
@@ -1329,6 +1351,7 @@ mod tests {
         for (index, owner) in [(1, vpc), (2, vpc), (3, Uuid::new_v4())] {
             let subnet = Uuid::new_v4();
             config.managed_subnets.insert(subnet, ManagedSubnet {
+                worker_bridge_zone: None,
                 vpc: owner,
                 network: format!("172.30.{index}.0").parse().unwrap(),
                 prefix: 24,

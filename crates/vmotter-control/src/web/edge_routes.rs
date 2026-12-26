@@ -218,6 +218,60 @@ pub(super) async fn delete_load_balancer(
     Ok(StatusCode::NO_CONTENT)
 }
 
+type GatewayRoutes = (
+    Vec<vmotter_edge::HttpLoadBalancer>,
+    std::collections::BTreeMap<std::net::SocketAddrV4, Uuid>,
+);
+
+// Missing observations must not acknowledge a withdrawal or release a port.
+fn gateway_sources(
+    shared: Result<GatewayRoutes>,
+    managed: Result<GatewayRoutes>,
+    reserved: impl Fn(&str) -> bool,
+) -> (Vec<vmotter_edge::HttpLoadBalancer>, std::collections::BTreeMap<std::net::SocketAddrV4, Uuid>, bool) {
+    let complete = shared.is_ok() && managed.is_ok();
+    let (mut routes, mut approvals) = shared.unwrap_or_else(|error| {
+        eprintln!("VMOtter project Gateway: {error:#}");
+        Default::default()
+    });
+    match managed {
+        Ok((web, targets)) => {
+            for route in web {
+                if !reserved(&route.hostname) {
+                    for socket in &route.targets {
+                        if let Some(subnet) = targets.get(socket) {
+                            approvals.insert(*socket, *subnet);
+                        }
+                    }
+                    routes.push(route);
+                }
+            }
+        }
+        Err(error) => eprintln!("VMOtter managed VKS Edge routes: {error:#}"),
+    }
+    (routes, approvals, complete)
+}
+
+#[test]
+fn shared_failure_preserves_independent_web_without_confirming_drains() {
+    let socket = "192.0.2.1:31000".parse().unwrap();
+    let subnet = Uuid::new_v4();
+    let web = || vmotter_edge::HttpLoadBalancer {
+        hostname: "managed.example.test".into(), targets: vec![socket], resource_id: None,
+        public: true, private_hostname: None, validity: Some(vmotter_edge::RouteValidity { from: 1, until: 45 }),
+    };
+    let managed = || Ok((vec![web()], [(socket, subnet)].into()));
+    let failed = || Err(anyhow::anyhow!("inventory unavailable"));
+    let (routes, targets, complete) = gateway_sources(failed(), managed(), |_| false);
+    assert!(!complete);
+    assert_eq!(routes.len(), 1);
+    assert_eq!(targets.get(&socket), Some(&subnet));
+    let (routes, targets, complete) = gateway_sources(failed(), managed(), |_| true);
+    assert!(!complete && routes.is_empty() && targets.is_empty());
+    assert!(!gateway_sources(Ok(Default::default()), failed(), |_| false).2);
+    assert!(gateway_sources(Ok(Default::default()), managed(), |_| false).2);
+}
+
 pub(super) async fn edge_policy(
     State(app): State<App>,
     headers: HeaderMap,
@@ -255,24 +309,21 @@ pub(super) async fn edge_policy(
         .and_then(|value| value.parse::<u16>().ok());
     let observed_at = crate::clock::epoch_seconds().map_err(internal)?;
     let config = Arc::clone(&app.config);
-    let (generation, desired, identities, leases) = task::spawn_blocking(move || -> Result<_> {
-        let (generation, desired, identities) = if archive {
-            edge::policy_with_identities()?
-        } else {
-            let (generation, desired) = edge::policy()?;
-            (generation, desired, Default::default())
-        };
+    let (route_configuration, leases) = task::spawn_blocking(move || -> Result<_> {
+        let route_configuration = edge::route_configuration(supports_route_evidence, archive)?;
         let leases = config
             .dns
             .as_ref()
             .map(DnsConfig::active_leases)
             .transpose()?
             .unwrap_or_default();
-        Ok((generation, desired, identities, leases))
+        Ok((route_configuration, leases))
     })
     .await
     .map_err(internal)?
     .map_err(internal)?;
+    let generation = route_configuration.generation;
+    let desired = &route_configuration.desired;
     let addresses = leases
         .iter()
         .map(|(id, lease)| (*id, lease.address))
@@ -319,8 +370,10 @@ pub(super) async fn edge_policy(
     } else {
         Vec::new()
     };
-    for pool in &mut policy.load_balancers {
-        pool.resource_id = identities.get(&pool.hostname).copied();
+    if archive {
+        for pool in &mut policy.load_balancers {
+            pool.resource_id = route_configuration.identities.get(&pool.hostname).copied();
+        }
     }
     let supports_aliases = headers.get("x-vmotter-web-aliases").is_some_and(|value| value == "1");
     let alias_addresses: BTreeSet<std::net::IpAddr> = headers.get("x-vmotter-web-alias-addresses")
@@ -330,78 +383,75 @@ pub(super) async fn edge_policy(
 
     let mut gateway_offer = None;
     if supports_gateway {
-        match project_gateway::routes(&app, &leases, observed_at, supports_managed_subnets).await {
-            Ok((mut routes, mut approvals)) => {
-                if direct_https && supports_managed_subnets
-                    && let Some(settings) = app.config.managed_vks_executor.clone()
-                    && settings.web_suffix.is_some()
-                {
-                    match task::spawn_blocking(move || super::vks_web::routes(&settings, observed_at)).await {
-                        Ok(Ok((web, targets))) => {
-                            routes.extend(web);
-                            approvals.extend(targets);
-                        }
-                        Ok(Err(error)) => eprintln!("VMOtter managed VKS Edge routes: {error:#}"),
-                        Err(error) => eprintln!("VMOtter managed VKS Edge route task: {error}"),
+        let shared = project_gateway::routes(&app, &leases, observed_at, supports_managed_subnets).await;
+        // Read managed evidence even when the shared worker inventory failed.
+        // Read it last so its lease deadlines are fresh at publication.
+        let managed_web = if direct_https && supports_managed_subnets
+            && let Some(settings) = app.config.managed_vks_executor.clone()
+            && settings.web_suffix.is_some()
+        {
+            task::spawn_blocking(move || super::vks_web::routes(&settings, observed_at))
+                .await.unwrap_or_else(|error| Err(error.into()))
+        } else {
+            Ok(Default::default())
+        };
+        let (routes, approvals, complete) = gateway_sources(shared, managed_web, |name| {
+            app.config.project_gateway.as_ref().is_some_and(|g| g.hostnames().any(|host| host == name))
+        });
+        let manual_count = policy.load_balancers.len();
+        desired.merge_gateway_routes(&mut policy, routes);
+        policy.target_subnets.extend(approvals.into_iter().filter(|(socket, _)| {
+            policy.load_balancers[manual_count..].iter().any(|pool| pool.targets.contains(socket))
+        }));
+        if supports_aliases && direct_https && supports_managed_subnets && supports_managed_dhcp
+            && let Some(settings) = app.config.managed_vks_executor.as_ref()
+            && !alias_addresses.is_empty()
+            && alias_addresses == settings.web_alias_edge_addresses
+        {
+            let subnets: BTreeSet<_> = settings.worker_subnets.iter().copied()
+                .filter(|id| policy.managed_dhcp.contains_key(id)).collect();
+            let limit = vmotter_edge::MAX_ROUTES.saturating_sub(
+                policy.http.len()+policy.tcp.len()+policy.load_balancers.len());
+            let reserved: BTreeSet<_> = policy.http.iter().map(|route| route.hostname.clone())
+                .chain(policy.load_balancers.iter().map(|pool| pool.hostname.clone())).collect();
+            match task::spawn_blocking(move || super::vks_web_dns::routes(&subnets, observed_at, limit)).await {
+                Ok(Ok(aliases)) => for (route, subnet) in aliases {
+                    if !reserved.contains(&route.hostname) && !gateway_hostname(&app.config, &route.hostname) {
+                        policy.target_subnets.insert(route.target, subnet);
+                        policy.web_aliases.push(route);
                     }
-                }
-                let manual_count = policy.load_balancers.len();
-                desired.merge_gateway_routes(&mut policy, routes);
-                policy.target_subnets.extend(approvals.into_iter().filter(|(socket, _)| {
-                    policy.load_balancers[manual_count..].iter().any(|pool| pool.targets.contains(socket))
-                }));
-                if supports_aliases && direct_https && supports_managed_subnets && supports_managed_dhcp
-                    && let Some(settings) = app.config.managed_vks_executor.as_ref()
-                    && !alias_addresses.is_empty()
-                    && alias_addresses == settings.web_alias_edge_addresses
-                {
-                    let subnets: BTreeSet<_> = settings.worker_subnets.iter().copied()
-                        .filter(|id| policy.managed_dhcp.contains_key(id)).collect();
-                    let limit = vmotter_edge::MAX_ROUTES.saturating_sub(
-                        policy.http.len()+policy.tcp.len()+policy.load_balancers.len());
-                    let reserved: BTreeSet<_> = policy.http.iter().map(|route| route.hostname.clone())
-                        .chain(policy.load_balancers.iter().map(|pool| pool.hostname.clone())).collect();
-                    match task::spawn_blocking(move || super::vks_web_dns::routes(&subnets, observed_at, limit)).await {
-                        Ok(Ok(aliases)) => for (route, subnet) in aliases {
-                            if !reserved.contains(&route.hostname) && !gateway_hostname(&app.config, &route.hostname) {
-                                policy.target_subnets.insert(route.target, subnet);
-                                policy.web_aliases.push(route);
-                            }
-                        },
-                        Ok(Err(error)) => eprintln!("VMOtter VKS web alias routes: {error:#}"),
-                        Err(error) => eprintln!("VMOtter VKS web alias route task: {error}"),
-                    }
-                }
-                if app.config.project_gateway.is_some()
-                    || app.config.managed_vks_executor.as_ref().is_some_and(|s| !s.worker_subnets.is_empty())
-                {
-                    let (offer, offered_policy) = task::spawn_blocking(move || {
-                        if supports_gateway_drain && supports_managed_dhcp && supports_managed_subnets {
-                            let live: std::collections::BTreeSet<_> = policy.targets().map(|target| *target.ip()).collect();
-                            policy.gateway_drains = crate::gateway_publication::drains(generation)?
-                                .into_iter()
-                                .filter(|entry| !live.contains(&entry.address) && policy.managed_dhcp.get(&entry.subnet)
-                                    .is_some_and(|plan| plan.reservations.iter().any(|lease| lease.address == entry.address)))
-                                .collect();
-                        }
-                        let ports: Vec<_> = policy.gateway_drains.iter().map(|entry| entry.port).collect();
-                        let offer = crate::gateway_publication::offer(
-                            generation,
-                            observed_at,
-                            &policy.load_balancers[manual_count..],
-                            &ports,
-                            direct_https,
-                        )?;
-                        Ok::<_, anyhow::Error>((offer, policy))
-                    })
-                    .await
-                    .map_err(internal)?
-                    .map_err(internal)?;
-                    gateway_offer = Some(offer);
-                    policy = offered_policy;
-                }
+                },
+                Ok(Err(error)) => eprintln!("VMOtter VKS web alias routes: {error:#}"),
+                Err(error) => eprintln!("VMOtter VKS web alias route task: {error}"),
             }
-            Err(error) => eprintln!("VMOtter project Gateway: {error:#}"),
+        }
+        if complete && (app.config.project_gateway.is_some()
+            || app.config.managed_vks_executor.as_ref().is_some_and(|s| !s.worker_subnets.is_empty()))
+        {
+            let (offer, offered_policy) = task::spawn_blocking(move || {
+                if supports_gateway_drain && supports_managed_dhcp && supports_managed_subnets {
+                    let live: std::collections::BTreeSet<_> = policy.targets().map(|target| *target.ip()).collect();
+                    policy.gateway_drains = crate::gateway_publication::drains(generation)?
+                        .into_iter()
+                        .filter(|entry| !live.contains(&entry.address) && policy.managed_dhcp.get(&entry.subnet)
+                            .is_some_and(|plan| plan.reservations.iter().any(|lease| lease.address == entry.address)))
+                        .collect();
+                }
+                let ports: Vec<_> = policy.gateway_drains.iter().map(|entry| entry.port).collect();
+                let offer = crate::gateway_publication::offer(
+                    generation,
+                    observed_at,
+                    &policy.load_balancers[manual_count..],
+                    &ports,
+                    direct_https,
+                )?;
+                Ok::<_, anyhow::Error>((offer, policy))
+            })
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+            gateway_offer = Some(offer);
+            policy = offered_policy;
         }
     }
     let mut ssh_targets = Vec::new();
@@ -441,19 +491,6 @@ pub(super) async fn edge_policy(
             failure => eprintln!("VMOtter managed SSH TLS routes are unavailable: {failure:?}"),
         }
     }
-    let route_offer = if supports_route_evidence {
-        route_targets.extend(ssh_targets);
-        match task::spawn_blocking(move || crate::route_evidence::offer(generation, &route_targets)).await
-        {
-            Ok(Ok(offer)) => Some(offer),
-            failure => {
-                eprintln!("VMOtter could not record the Edge route offer: {failure:?}");
-                None
-            }
-        }
-    } else {
-        None
-    };
     if let Some(suffix) = app.config.managed_vks_executor.as_ref().and_then(|s| s.api_suffix.as_ref())
         .filter(|suffix| headers.get("x-vmotter-kubernetes-tls").and_then(|value| value.to_str().ok()) == Some(suffix.as_str()))
         .filter(|_| headers.get("x-vmotter-kubernetes-port").and_then(|value| value.to_str().ok())
@@ -502,6 +539,17 @@ pub(super) async fn edge_policy(
             })
             .collect();
     }
+    let route_offer = if supports_route_evidence {
+        route_targets.extend(ssh_targets);
+        let offer = task::spawn_blocking(move || crate::route_evidence::offer(generation, &route_targets))
+            .await
+            .map_err(internal)?
+            .map_err(internal)?
+            .ok_or((StatusCode::SERVICE_UNAVAILABLE, "Edge policy changed while preparing the snapshot."))?;
+        Some(offer)
+    } else {
+        None
+    };
     let policy = vmotter_edge::Snapshot {
         generation,
         policy,

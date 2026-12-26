@@ -38,7 +38,7 @@ pub(crate) fn active_addresses(
     )
 }
 
-pub(crate) fn offer(generation: i64, targets: &[ResolvedTarget]) -> Result<Uuid> {
+pub(crate) fn offer(generation: i64, targets: &[ResolvedTarget]) -> Result<Option<Uuid>> {
     let token = Uuid::new_v4();
     let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
@@ -50,12 +50,14 @@ pub(crate) fn offer(generation: i64, targets: &[ResolvedTarget]) -> Result<Uuid>
          )",
         &[],
     )?;
-    tx.execute(
-        "INSERT INTO vmotter.edge_route_offers (token, generation, targets) VALUES ($1,$2,$3)",
+    let inserted = tx.execute(
+        "INSERT INTO vmotter.edge_route_offers (token, generation, targets)
+         SELECT $1, generation, $3 FROM vmotter.edge_policy
+         WHERE id AND generation = $2 FOR SHARE",
         &[&token, &generation, &serde_json::to_value(targets)?],
     )?;
     tx.commit()?;
-    Ok(token)
+    Ok((inserted == 1).then_some(token))
 }
 
 pub(crate) fn acknowledge(
@@ -200,8 +202,9 @@ mod tests {
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
     fn delayed_and_duplicate_reports_cannot_replace_newer_evidence() -> Result<()> {
         crate::storage::initialize()?;
-        let old = offer(0, &[])?;
-        let new = offer(0, &[])?;
+        assert!(offer(1, &[])?.is_none());
+        let old = offer(0, &[])?.expect("current generation");
+        let new = offer(0, &[])?.expect("current generation");
         let mut db = crate::storage::connect()?;
         db.execute(
             "UPDATE vmotter.edge_policy SET status = '{\"route_offer\":true}', reported_at = now()",

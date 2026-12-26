@@ -303,14 +303,51 @@ impl BridgePolicy {
         }
     }
 
+    // The Edge may itself host a worker. Keep its gateway bridge outside the
+    // worker filter and verify the dedicated veth pair leads to this exact VNI.
     fn verify_overlay_link(&self, state: &serde_json::Value) -> Result<()> {
+        if state["linkinfo"]["info_kind"] == "veth" {
+            let vni = self.overlay_vni.filter(|n| (1..=16_777_215).contains(n))
+                .context("local Edge attachment requires a VNI")?;
+            let local = format!("vmx_p{vni}");
+            let peer = format!("vme_p{vni}");
+            let read_link = |name: &str| -> Result<serde_json::Value> {
+                let json = crate::inventory::run("5s", "ip", &["-j", "-d", "link", "show", "dev", name])?;
+                Ok(serde_json::from_str::<Vec<serde_json::Value>>(&json)?.pop().context("missing link")?)
+            };
+            let remote = read_link(&peer)?;
+            let vxlan = read_link(&format!("vmx_{vni}"))?;
+            let index = |name: &str| -> Result<u64> {
+                Ok(std::fs::read_to_string(format!("/sys/class/net/{name}/iflink"))?.trim().parse()?)
+            };
+            ensure!(state["ifindex"] == index(&peer)? && remote["ifindex"] == index(&local)?,
+                "Edge patch ports are not paired");
+            return self.verify_patch(state, &remote, &vxlan, vni);
+        }
+        self.verify_vxlan(state, &self.bridge)
+    }
+
+    fn verify_patch(&self, local: &serde_json::Value, peer: &serde_json::Value,
+                    vxlan: &serde_json::Value, vni: u32) -> Result<()> {
+        let edge = format!("vmo_{vni}");
+        ensure!(self.bridge != edge && local["master"] == self.bridge
+            && local["ifname"] == format!("vmx_p{vni}")
+            && local["ifalias"] == format!("vmotter-patch:{vni}")
+            && peer["ifalias"] == format!("vmotter-edge:{vni}")
+            && peer["master"] == edge && peer["linkinfo"]["info_kind"] == "veth"
+            && local["mtu"] == peer["mtu"] && peer["mtu"] == vxlan["mtu"],
+            "untrusted local Edge attachment");
+        self.verify_vxlan(vxlan, &edge)
+    }
+
+    fn verify_vxlan(&self, state: &serde_json::Value, bridge: &str) -> Result<()> {
         let vni = state["linkinfo"]["info_data"]["id"]
             .as_u64()
             .filter(|vni| (1..=16_777_215).contains(vni))
             .context("the VXLAN interface has no usable VNI")?;
         ensure!(
             state["linkinfo"]["info_kind"] == "vxlan"
-                && state["master"] == self.bridge
+                && state["master"] == bridge
                 && state["ifalias"] == format!("vmotter-vxlan:{vni}")
                 && self.overlay_vni.is_none_or(|expected| u64::from(expected) == vni),
             "the installed VXLAN does not match the managed subnet bridge and VNI"
@@ -889,6 +926,14 @@ mod tests {
             "linkinfo":{"info_kind":"vxlan","info_data":{"id":4096}}
         });
         policy.verify_overlay_link(&link).unwrap();
+        let local = serde_json::json!({"ifname":"vmx_p4096","master":"vmo_demo","ifalias":"vmotter-patch:4096","mtu":1450});
+        let mut peer = serde_json::json!({"master":"vmo_4096","ifalias":"vmotter-edge:4096","linkinfo":{"info_kind":"veth"},"mtu":1450});
+        let mut edge = link.clone();
+        edge["master"] = "vmo_4096".into();
+        edge["mtu"] = 1450.into();
+        policy.verify_patch(&local, &peer, &edge, 4096).unwrap();
+        peer["master"] = "vmo_4097".into();
+        assert!(policy.verify_patch(&local, &peer, &edge, 4096).is_err());
         link["ifalias"] = "vmotter-vxlan:4097".into();
         link["linkinfo"]["info_data"]["id"] = 4097.into();
         assert!(policy.verify_overlay_link(&link).is_err());
