@@ -263,20 +263,22 @@ pub(super) async fn admin_inventory(
     }).await.map_err(internal)?.map_err(internal)
 }
 
-const CLUSTER_OPTIONS_SQL: &str = "SELECT DISTINCT v.id,v.name,r.id,r.name,z.id,z.name,h.kubernetes_version,
-             (SELECT CASE scope WHEN 'user' THEN 'user_limit' WHEN 'zone' THEN 'zone_limit' ELSE 'cluster_limit' END
+const CLUSTER_OPTIONS_SQL: &str = "SELECT v.id,v.name,r.id,r.name,z.id,z.name,h.kubernetes_version,
+             coalesce((SELECT CASE scope WHEN 'user' THEN 'user_limit' WHEN 'zone' THEN 'zone_limit' ELSE 'cluster_limit' END
               FROM vmotter.vks_control_plane_limits(m.project_id,m.user_id,r.id,v.id,z.id)
-              WHERE occupied>=maximum ORDER BY scope='user' DESC,scope='zone' DESC LIMIT 1) AS blocked
+              WHERE occupied>=maximum ORDER BY scope='user' DESC,scope='zone' DESC LIMIT 1),
+              CASE WHEN bool_and(x.host_id IS NOT NULL) THEN 'no_available_control_plane' END) AS blocked
              FROM vmotter.project_members m
              JOIN vmotter.users u ON u.id=m.user_id AND u.enabled
              JOIN vmotter.vpcs v ON v.project_id=m.project_id AND v.id=ANY($3)
              JOIN vmotter.network_regions r ON r.id=v.region_id
              JOIN vmotter.network_zones z ON z.region_id=r.id
              JOIN vmotter.vks_control_plane_hosts h ON h.region_id=r.id AND h.zone_id=z.id
+             LEFT JOIN vmotter.vks_control_plane_reservations x ON x.host_id=h.id
              WHERE m.project_id=$1 AND m.user_id=$2 AND m.role='operator'
                AND h.state='eligible' AND h.verified_at>now()-interval '24 hours'
                AND EXISTS (SELECT 1 FROM vmotter.subnets s WHERE s.vpc_id=v.id AND s.region_id=r.id AND s.zone_id=z.id)
-               AND NOT EXISTS (SELECT 1 FROM vmotter.vks_control_plane_reservations x WHERE x.host_id=h.id)
+             GROUP BY v.id,r.id,z.id,h.kubernetes_version,m.project_id,m.user_id
              ORDER BY r.name,z.name,v.name,h.kubernetes_version";
 
 const CLUSTER_UNAVAILABLE_REASON_SQL: &str = "SELECT CASE
@@ -318,7 +320,13 @@ pub(super) async fn cluster_options(
     task::spawn_blocking(move || -> anyhow::Result<_> {
         let mut db = crate::storage::connect()?;
         let mut rows = db.query(CLUSTER_OPTIONS_SQL, &[&project, &actor, &vpcs])?;
-        let blocked = rows.first().and_then(|r| r.get::<_, Option<String>>("blocked"));
+        let blocked = rows.iter().filter_map(|r| r.get::<_, Option<String>>("blocked"))
+            .min_by_key(|reason| match reason.as_str() {
+                "user_limit" => 0,
+                "cluster_limit" => 1,
+                "zone_limit" => 2,
+                _ => 3,
+            });
         rows.retain(|r| r.get::<_, Option<&str>>("blocked").is_none());
         if rows.is_empty() && include_status {
             if let Some(reason) = blocked {
@@ -877,7 +885,15 @@ mod tests {
         assert_eq!(listed[0]["operation_id"], operation.to_string());
         assert_eq!(listed[0]["can_manage"], true);
         assert_eq!(listed[0]["can_delete"], true);
-        assert_eq!(db.query(CLUSTER_OPTIONS_SQL, &[&"alice", &alice, &vec![vpc]])?.len(), 1);
+        let slots = db.query(CLUSTER_OPTIONS_SQL, &[&"alice", &alice, &vec![vpc]])?;
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].get::<_, &str>("blocked"), "zone_limit");
+        assert_eq!(slots[1].get::<_, &str>("blocked"), "no_available_control_plane");
+        let mut capped = db.transaction()?;
+        capped.execute("INSERT INTO vmotter.vks_quota_policies(scope,target,maximum) VALUES ('zone',$1,1)", &[&b.to_string()])?;
+        let slots = capped.query(CLUSTER_OPTIONS_SQL, &[&"alice", &alice, &vec![vpc]])?;
+        assert!(slots.iter().all(|row| row.get::<_, &str>("blocked") == "zone_limit"));
+        capped.rollback()?;
         let operations = http.block_on(list_operations(
             Path(cluster),
             Extension(auth::ProjectScope("alice".into())),

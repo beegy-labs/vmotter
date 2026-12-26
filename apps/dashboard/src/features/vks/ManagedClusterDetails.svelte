@@ -47,8 +47,24 @@
   });
 
   $effect(() => {
-    if (!activePatch && !groups?.some(group => rolloutActive(group))) return;
-    const timer = setInterval(() => { void load(); void refresh(false); }, 15_000);
+    const maintenance = activePatch || groups?.some(rolloutActive);
+    const changing = groups?.some(group => group.awaiting_host || group.provisioning || group.joining || group.reclaiming || group.retiring);
+    if (!maintenance && !(section === 'workers' && changing)) return;
+    const timer = setInterval(async () => {
+      if (document.hidden || working || loading) return;
+      if (maintenance || sectionErrors.workers) {
+        await Promise.all([load(), refresh(false)]);
+        return;
+      }
+      loading = true;
+      try {
+        updateWorkers(await api(base + '/worker-groups'));
+      } catch (failure) {
+        sectionErrors.workers = failure.message;
+      } finally {
+        loading = false;
+      }
+    }, 15_000);
     return () => clearInterval(timer);
   });
 
@@ -71,14 +87,10 @@
         operations: [operationHistory, maintenance].find(result => result.status === 'rejected')?.reason.message,
         access: accessHistory.status === 'rejected' ? accessHistory.reason.message : null,
       };
-      if (workerGroups.status === 'fulfilled') {
-        const previous = new Map(groups?.map(group => [group.id, group.desired]));
-        groups = workerGroups.value;
-        targets = Object.fromEntries(groups.map(group => [group.id,
-          targets[group.id] !== undefined && targets[group.id] !== previous.get(group.id)
-            ? targets[group.id] : group.desired]));
-      }
+      if (workerGroups.status === 'fulfilled') updateWorkers(workerGroups.value);
       options = workerOptions.status === 'fulfilled' ? workerOptions.value : { enabled: false };
+      if (options.subnets?.length === 1) subnet = options.subnets[0].id;
+      else if (!options.subnets?.some(item => item.id === subnet)) subnet = '';
       if (operationHistory.status === 'fulfilled') operations = operationHistory.value;
       if (accessHistory.status === 'fulfilled') credentials = accessHistory.value;
       if (maintenance.status === 'fulfilled') patches = maintenance.value;
@@ -88,6 +100,14 @@
     } finally {
       loading = false;
     }
+  }
+
+  function updateWorkers(next) {
+    const previous = new Map(groups?.map(group => [group.id, group.desired]));
+    groups = next;
+    targets = Object.fromEntries(groups.map(group => [group.id,
+      targets[group.id] !== undefined && targets[group.id] !== previous.get(group.id)
+        ? targets[group.id] : group.desired]));
   }
 
   async function mutate(path, method, data, key) {
@@ -115,6 +135,10 @@
   const groupNamePattern = String.raw`[a-z0-9](?:[a-z0-9\x2d]{0,61}[a-z0-9])?`;
   const profileId = choice => choice.release_id + '/' + choice.template_id;
   let eligibleProfiles = $derived(options.profiles?.filter(choice => choice.subnet_ids.includes(subnet)) ?? []);
+  $effect(() => {
+    if (eligibleProfiles.length === 1) profile = profileId(eligibleProfiles[0]);
+    else if (!eligibleProfiles.some(choice => profileId(choice) === profile)) profile = '';
+  });
 
   async function addGroup(event) {
     event.preventDefault();
@@ -443,13 +467,13 @@
           <div class="form-grid">
             <label>{t('Worker group')} <input required maxlength="63" pattern={groupNamePattern} bind:value={name} disabled={working} /></label>
             <label>{t('Subnet')}
-              <select required bind:value={subnet} disabled={working} onchange={() => { profile = ''; }}>
+              <select required bind:value={subnet} disabled={working || options.subnets.length === 1} onchange={() => { profile = ''; }}>
                 <option value="">{t('Select subnet')}</option>
                 {#each options.subnets as option (option.id)}<option value={option.id}>{option.zone} / {option.name}</option>{/each}
               </select>
             </label>
             <label>{t('Worker release and template')}
-              <select required bind:value={profile} disabled={working || !subnet}>
+              <select required bind:value={profile} disabled={working || !subnet || eligibleProfiles.length === 1}>
                 <option value="">{t('Select worker profile')}</option>
                 {#each eligibleProfiles as option (profileId(option))}<option value={profileId(option)}>{option.name} · {option.release_id}</option>{/each}
               </select>

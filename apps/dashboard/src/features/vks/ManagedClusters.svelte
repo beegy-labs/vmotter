@@ -224,7 +224,7 @@
       <p class="panel-text muted" role="status">{t(placementMessages[placementReason] ?? 'No eligible cluster placements are available.')}</p>
     {/if}
   {/if}
-  {#if !selected && (listedClusters?.length > 1 || search)}
+  {#if !selected && (listedClusters?.length > 5 || search)}
     <div class="list-toolbar">
       <label>{t('Search clusters')} <input type="search" bind:value={search} /></label>
     </div>
@@ -233,15 +233,19 @@
     <div class="table-scroll">
       <table>
         <thead><tr><th scope="col">{t('Cluster')}</th>
-          <th scope="col">{t('Status')}</th><th scope="col">{t('API endpoint')}</th></tr></thead>
+          <th scope="col">{t('Status')}</th><th scope="col">{t('Cluster access')}</th></tr></thead>
         <tbody>
           {#each visibleClusters as cluster (cluster.id)}
             <tr>
               <td><button type="button" class="text-button" onclick={() => openCluster(cluster.id)}>{cluster.name}</button>
                 <div class="muted">Kubernetes {cluster.version}</div>
               </td>
-              <td>{t(states[cluster.observed_state] ?? 'Unknown')}
-                {#if cluster.operation_phase}<div class="muted">{t('vks_phase_' + cluster.operation_phase)}</div>{/if}
+              <td>
+                <span class="pill status-pill" class:green={cluster.observed_state === 'ready'}
+                  class:failed={cluster.observed_state === 'degraded'}>{t(states[cluster.observed_state] ?? 'Unknown')}</span>
+                {#if cluster.operation_phase && cluster.operation_phase !== 'complete'}
+                  <div class="muted">{t('vks_phase_' + cluster.operation_phase)}</div>
+                {/if}
               </td>
               <td class="endpoint">{cluster.api_endpoint ?? '—'}
                 {#if cluster.web_hostname}<div class="muted">{t('Reserved web hostname')} · {cluster.web_hostname}</div>{/if}
