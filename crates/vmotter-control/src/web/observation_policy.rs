@@ -347,6 +347,20 @@ impl Master {
 
     fn build_policy(&self) -> Result<Policy> {
         let mut db = crate::storage::connect()?;
+        // A VM update can commit after the repeatable-read snapshot but before
+        // FOR SHARE locks the job. Retry the whole aborted transaction once.
+        match self.policy_transaction(&mut db) {
+            Err(error)
+                if error.downcast_ref::<postgres::Error>().and_then(postgres::Error::code)
+                    == Some(&postgres::error::SqlState::T_R_SERIALIZATION_FAILURE) =>
+            {
+                self.policy_transaction(&mut db)
+            }
+            result => result,
+        }
+    }
+
+    fn policy_transaction(&self, db: &mut postgres::Client) -> Result<Policy> {
         let mut tx = db
             .build_transaction()
             .isolation_level(postgres::IsolationLevel::RepeatableRead)
@@ -1354,8 +1368,28 @@ mod tests {
             enabled.snapshot.revision,
             master.build_policy()?.snapshot.revision
         );
-        db.execute("UPDATE vmotter.jobs SET host='second' WHERE id=$1", &[&job])?;
-        let moved = master.build_policy()?;
+        // Reproduce a move committed between taking the policy snapshot and
+        // locking the job. The refresh must publish the new placement once.
+        let mut moving = db.transaction()?;
+        moving.execute("UPDATE vmotter.jobs SET host='second' WHERE id=$1", &[&job])?;
+        let moved = std::thread::scope(|scope| -> Result<_> {
+            let refresh = scope.spawn(|| master.build_policy());
+            let start = std::time::Instant::now();
+            loop {
+                let blocked: bool = moving.query_one(
+                    "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted
+                     AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )?.get(0);
+                if blocked {
+                    break;
+                }
+                ensure!(start.elapsed() < Duration::from_secs(2), "refresh did not lock the job");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            moving.commit()?;
+            refresh.join().unwrap()
+        })?;
         let placements = &moved.snapshot.placements[&resource];
         assert_eq!(placements.len(), 2);
         assert!(
