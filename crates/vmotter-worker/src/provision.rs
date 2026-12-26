@@ -675,16 +675,70 @@ fn vks_reservation_name(name: &str) -> bool {
 
 fn vks_placement_lock(storage: &Path, name: &str) -> Result<fs::File> {
     let path = storage.join(format!(".vks-placement-{name}"));
-    ensure!(!path.is_symlink(),"VKS placement lock must be a regular file");
-    let lock = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
-    ensure!(lock.metadata()?.is_file(),"VKS placement lock must be a regular file");
+    // A privileged creation attempt may have left a read-only lock before it
+    // wrote the VM directory. Inspect and create must still lock the same inode.
+    let lock = match OpenOptions::new().create_new(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut options = OpenOptions::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            #[cfg(not(unix))]
+            ensure!(path.symlink_metadata()?.is_file(), "invalid VKS placement lock");
+            options.read(true).open(&path)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let held = lock.metadata()?;
+    ensure!(held.is_file(), "invalid VKS placement lock");
+    #[cfg(unix)]
+    ensure!(std::os::unix::fs::MetadataExt::nlink(&held) == 1, "invalid linked VKS lock");
     lock.lock().context("lock the VKS worker reservation")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = path.symlink_metadata()?;
+        ensure!(
+            current.nlink() == 1 && (held.dev(), held.ino()) == (current.dev(), current.ino()),
+            "VKS placement lock changed"
+        );
+    }
     Ok(lock)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn placement_uses_the_same_read_only_lock_and_rejects_links() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let storage = tempfile::tempdir()?;
+        let name = format!("w-{}", Uuid::new_v4().simple());
+        let path = storage.path().join(format!(".vks-placement-{name}"));
+        drop(vks_placement_lock(storage.path(), &name)?);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+        let lock = vks_placement_lock(storage.path(), &name)?;
+        let other = fs::File::open(&path)?;
+        assert!(matches!(
+            other.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(lock);
+        other.try_lock()?;
+        drop(other);
+        fs::rename(&path, storage.path().join("real"))?;
+        fs::hard_link(storage.path().join("real"), &path)?;
+        assert!(vks_placement_lock(storage.path(), &name).is_err());
+        fs::remove_file(&path)?;
+        symlink("real", &path)?;
+        assert!(vks_placement_lock(storage.path(), &name).is_err());
+        Ok(())
+    }
 
     #[test]
     fn prefers_project_names_but_keeps_existing_reservations() -> Result<()> {
