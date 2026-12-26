@@ -1,5 +1,7 @@
 <script>
   import { onMount, tick } from 'svelte';
+  import OwnerSelect from '../identity/OwnerSelect.svelte';
+  import { ownerName } from '../identity/resource-owners.js';
 
   let { api, t, initialVpc = '' } = $props();
   const endpoint = '/api/settings/internal-network';
@@ -18,6 +20,7 @@
   let error = $state('');
   let notice = $state('');
   let quota = $state(null);
+  let quotaOwner = $state('default');
   let quotaError = $state('');
   let quotaBusy = $state(false);
   const quotaFields = [
@@ -29,7 +32,7 @@
   let name = $state('');
   let regionId = $state('');
   let vpcId = $state('');
-  let projectId = $state('default');
+  let projectId = $state('');
   let zoneId = $state('');
   let prefix = $state('');
   let groupId = $state('');
@@ -55,6 +58,7 @@
     error = '';
     try {
       inventory = await api(endpoint);
+      if (inventory.owners.length === 1) projectId = inventory.owners[0].id;
     } catch (failure) {
       error = failure.message;
     } finally {
@@ -149,11 +153,17 @@
     }
   }
 
-  async function loadQuota() {
+  async function loadQuota(owner = quotaOwner) {
+    quota = null;
+    quotaError = '';
+    if (!owner) return;
+    quotaBusy = true;
     try {
-      quota = await api('/api/settings/project-quota/default');
+      quota = await api('/api/settings/project-quota/' + encodeURIComponent(owner));
     } catch (failure) {
       quotaError = failure.message;
+    } finally {
+      quotaBusy = false;
     }
   }
 
@@ -162,7 +172,7 @@
     quotaBusy = true;
     quotaError = '';
     try {
-      await api('/api/settings/project-quota/default', {
+      await api('/api/settings/project-quota/' + encodeURIComponent(quotaOwner), {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(quota.limits)
       });
       await loadQuota();
@@ -191,7 +201,7 @@
     <h2 tabindex="-1" bind:this={panelTitle}>{observedVpc ? t('Internal network') + ' · ' + observedVpc.name : t('Internal network')}</h2>
     <div class="action-list">
       {#if observedVpc?.vks_policy_available}
-        <button class="secondary" type="button" disabled={busy} onclick={() => downloadVpcArtifact(`/api/settings/vks-vpcs/${encodeURIComponent(observedVpc.id)}/bundle`, `vmotter-vks-policy-${observedVpc.id}`)}>{t('Download VKS project policies')}</button>
+        <button class="secondary" type="button" disabled={busy} onclick={() => downloadVpcArtifact(`/api/settings/vks-vpcs/${encodeURIComponent(observedVpc.id)}/bundle`, `vmotter-vks-policy-${observedVpc.id}`)}>{t('Download VKS network policies')}</button>
       {/if}
       <button class="secondary" type="button" onclick={refresh} disabled={busy}>{t('Refresh')}</button>
     </div>
@@ -202,7 +212,9 @@
     {#if inventory}
       {#if !inventory.placement_enabled}<p class="muted">{t('Registered subnets are available for planning. VM placement is disabled.')}</p>{/if}
       <details class="network-editor" ontoggle={(event) => { if (event.currentTarget.open && !quota) void loadQuota(); }}>
-        <summary>{t('Project compute quota')} · default</summary>
+        <summary>{t('Compute limits')}</summary>
+        <OwnerSelect owners={inventory.owners} {t} bind:value={quotaOwner} disabled={quotaBusy}
+          onchange={event => loadQuota(event.currentTarget.value)} />
         {#if quotaError}<p class="error" role="alert">{t(quotaError)}</p>{/if}
         {#if quota}
           <form onsubmit={saveQuota}>
@@ -243,7 +255,7 @@
                     {#each networks as network (network.id)}
                       {#each inventory.subnets.filter(row => row.vpc_id === network.id) as subnet (subnet.id)}
                         <tr role={'row'}>
-                          <th role={'rowheader'} scope="row">{network.project_id} / {network.name}</th>
+                          <th role={'rowheader'} scope="row">{ownerName(inventory.owners, network.project_id, t)} / {network.name}</th>
                           <td role={'cell'} data-label={t('Subnet')}>{subnet.name}
                             <small>{t('Zone')} · {resourceName(regionZones, subnet.zone_id)}</small>
                           </td>
@@ -263,7 +275,7 @@
                           <td role={'cell'} data-label={t('IPs awaiting release')}>{subnet.pending_address_releases ?? '—'}</td>
                         </tr>
                       {:else}
-                        <tr role={'row'}><th role={'rowheader'} scope="row">{network.project_id} / {network.name}</th><td role={'cell'} colspan="4" class="muted">{t('No subnets registered.')}</td></tr>
+                        <tr role={'row'}><th role={'rowheader'} scope="row">{ownerName(inventory.owners, network.project_id, t)} / {network.name}</th><td role={'cell'} colspan="4" class="muted">{t('No subnets registered.')}</td></tr>
                       {/each}
                     {/each}
                   </tbody>
@@ -300,20 +312,14 @@
               </label>
             {/if}
             {#if kind === 'vpc'}
-              <label>{t('Project')}
-                <select bind:value={projectId} required>
-                  {#each (inventory.projects ?? ['default']) as project (project)}
-                    <option value={project}>{project}</option>
-                  {/each}
-                </select>
-              </label>
+              <OwnerSelect owners={inventory.owners} {t} bind:value={projectId} disabled={busy} />
             {/if}
             {#if kind === 'subnet' || kind === 'security_group'}
               <label>{t('VPC')}
                 <select bind:value={vpcId} onchange={() => { zoneId = ''; }} required>
                   <option value="">{t('Select')}</option>
                   {#each inventory.vpcs as row (row.id)}
-                    <option value={row.id}>{row.project_id} / {resourceName(inventory.regions, row.region_id)} / {row.name}</option>
+                    <option value={row.id}>{ownerName(inventory.owners, row.project_id, t)} / {resourceName(inventory.regions, row.region_id)} / {row.name}</option>
                   {/each}
                 </select>
               </label>

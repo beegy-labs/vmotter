@@ -1,4 +1,7 @@
 <script>
+  import { onMount } from 'svelte';
+  import OwnerSelect from '../identity/OwnerSelect.svelte';
+  import { loadOwners } from '../identity/resource-owners.js';
   let { api, jobs, t } = $props();
 
   const modes = [
@@ -11,6 +14,7 @@
   let resourceType = $state('instance');
   let id = $state('');
   let project = $state('default');
+  let owners = $state([]);
   let metrics = $state('legacy');
   let history = $state('legacy');
   let traffic = $state('legacy');
@@ -23,6 +27,9 @@
   let ready = $state(false);
   let loadGeneration = 0;
   const options = { headers: { 'Content-Type': 'application/json' } };
+  onMount(() => {
+    loadOwners(api).then(result => { owners = result; }).catch(error => { status = t(error.message); });
+  });
 
   function changed() {
     ready = false;
@@ -87,17 +94,17 @@
         <option value="load_balancer">{t('Load balancer')}</option>
       </select>
     </label>
-    <label>{t('Project ID')} <input bind:value={project} oninput={changed} required disabled={busy} /></label>
+    <OwnerSelect {owners} {t} bind:value={project} onchange={() => { id = ''; changed(); }} disabled={busy} />
     <label>{t('Resource ID')}
       <input bind:value={id} oninput={changed} list={resourceType === 'instance' ? 'observation-jobs' : undefined}
         required disabled={busy} />
     </label>
     <datalist id="observation-jobs">
-      {#each jobs.filter(job => job.status === 'succeeded' && !job.deletion_state) as job (job.id)}
+      {#each jobs.filter(job => (job.project_id ?? 'default') === project && job.status === 'succeeded' && !job.deletion_state) as job (job.id)}
         <option value={job.id}>{job.name}</option>
       {/each}
     </datalist>
-    <button class="secondary" disabled={busy}>{t('Load policy')}</button>
+    <button class="secondary" disabled={busy || !owners.length}>{t('Load policy')}</button>
   </form>
   {#if ready}
     <form class="create-form" onsubmit={save}>

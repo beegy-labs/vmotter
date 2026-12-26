@@ -1,8 +1,11 @@
 <script>
   import { onMount } from 'svelte';
+  import OwnerSelect from '../identity/OwnerSelect.svelte';
+  import { loadOwners, ownerName } from '../identity/resource-owners.js';
   let { api, t } = $props();
   const path = '/api/settings/compute/dedicated-hosts';
   let rows = $state(null);
+  let owners = $state([]);
   let zones = $state([]);
   let clusters = $state([]);
   let registration = $state(null);
@@ -21,7 +24,7 @@
   }
 
   async function load() {
-    rows = await api(path);
+    [rows, owners] = await Promise.all([api(path), loadOwners(api)]);
   }
 
   function beginRegistration() {
@@ -29,7 +32,8 @@
       const { policies } = await api('/api/settings/vks/quotas');
       zones = policies.filter(row => row.scope === 'zone' && row.target);
       selected = null;
-      registration = { name: '', project_id: '', zone_id: '', machine_id: '', management_address: '', host_key_fingerprint: '' };
+      registration = { name: '', project_id: owners.length === 1 ? owners[0].id : '',
+        zone_id: zones.length === 1 ? zones[0].target : '', machine_id: '', management_address: '', host_key_fingerprint: '' };
     });
   }
 
@@ -109,7 +113,7 @@
         <label>{t('Host name')}
           <input bind:value={registration.name} required maxlength="63" pattern="[a-z][a-z0-9\-]*" placeholder="worker-eu-01" autocomplete="off" spellcheck="false" />
         </label>
-        <label>{t('Project ID')} <input bind:value={registration.project_id} required /></label>
+        <OwnerSelect {owners} {t} bind:value={registration.project_id} disabled={busy} />
         <label>{t('Zone')} <select bind:value={registration.zone_id} required>
           <option value="">{t('Select placement')}</option>
           {#each zones as zone (zone.target)}<option value={zone.target}>{zone.parent} / {zone.label}</option>{/each}
@@ -149,7 +153,7 @@
         <tbody>
           {#each rows as row (row.id)}
             <tr>
-              <th scope="row">{row.name}<div class="muted">{t('Project')} · {row.project_id}</div></th>
+              <th scope="row">{row.name}<div class="muted">{ownerName(owners, row.project_id, t)}</div></th>
               <td>{row.region} / {row.zone}<div class="muted">{row.management_address}</div></td>
               <td>
                 {row.cluster_id ? t('Preflight reserved') + ' · ' + row.cluster_name : t('Verification required')}
@@ -192,7 +196,7 @@
   .host-message { margin: 1rem 1.2rem 0; }
   .host-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .5rem; }
   .host-form .form-grid { align-items: start; }
-  .host-form .form-grid > label { grid-auto-rows: max-content; min-width: 0; }
-  .host-form .form-grid :is(input, select) { block-size: 2.55rem; }
+  .host-form .form-grid > :global(label) { grid-auto-rows: max-content; min-width: 0; }
+  .host-form .form-grid :global(:is(input, select)) { block-size: 2.55rem; }
   .host-form label small { font-weight: 400; }
 </style>

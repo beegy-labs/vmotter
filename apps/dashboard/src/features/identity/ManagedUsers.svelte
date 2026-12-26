@@ -1,9 +1,12 @@
 <script>
   import { onMount } from 'svelte';
+  import OwnerSelect from './OwnerSelect.svelte';
+  import { loadOwners, ownerName } from './resource-owners.js';
 
   let { api, t, passwordMin, passwordMax } = $props();
   const usersApi = '/api/users';
   let users = $state([]);
+  let shared = $state([]);
   let selected = $state('');
   let username = $state('');
   let password = $state('');
@@ -16,7 +19,9 @@
   let user = $derived(users.find(item => item.id === selected));
 
   async function load() {
-    users = await api(usersApi);
+    const [accounts, owners] = await Promise.all([api(usersApi), loadOwners(api)]);
+    users = accounts;
+    shared = owners.filter(owner => !owner.personal);
   }
 
   onMount(() => {
@@ -83,14 +88,14 @@
       </select>
     </label>
     {#if user?.legacy_project}
-      <p class="muted">{t('This account is managed by its existing project settings.')}</p>
+      <p class="muted">{t('This shared account uses its original sign-in settings.')}</p>
     {:else}
       {#if !user}
         <label>{t('Username')} <input bind:value={username} minlength="2" maxlength="100" required /></label>
       {/if}
       <label>{t('Installation role')}
         <select bind:value={role}>
-          <option value="">{t('Project membership only')}</option>
+          <option value="">{t('Console user')}</option>
           <option value="admin">{t('Administrator')}</option>
           <option value="viewer">{t('Viewer')}</option>
         </select>
@@ -107,28 +112,28 @@
   </form>
   {#if user && !user.legacy_project}
     <details class="setting">
-      <summary>{t('Save membership')}</summary>
+      <summary>{t('Shared access')}</summary>
       <form class="create-form" onsubmit={membership}>
-        <label>{t('Project ID')} <input bind:value={project} required /></label>
-        <label>{t('Project role')}
+        <OwnerSelect {t} owners={shared} bind:value={project} disabled={busy} />
+        <label>{t('Access level')}
           <select bind:value={projectRole}>
             <option value="operator">{t('Operator')}</option>
             <option value="viewer">{t('Viewer')}</option>
           </select>
         </label>
-        <button class="secondary" disabled={busy}>{t('Save membership')}</button>
+        <button class="secondary" disabled={busy || !project}>{t('Save access')}</button>
       </form>
-    </details>
-    <ul>
-      {#each user.memberships as member (member.project_id)}
+      <ul>
+      {#each user.memberships.filter(row => !row.personal) as member (member.project_id)}
         <li>
-          {member.project_id} · {t(member.role === 'viewer' ? 'Viewer' : 'Operator')}
+          {ownerName(shared, member.project_id, t)} · {t(member.role === 'viewer' ? 'Viewer' : 'Operator')}
           <button type="button" class="secondary" disabled={busy}
             onclick={() => submit('/api/projects/' + encodeURIComponent(member.project_id) + '/members/' + user.id + '?version=' + user.version, 'DELETE')}>
             {t('Remove')}
           </button>
         </li>
       {/each}
-    </ul>
+      </ul>
+    </details>
   {/if}
 </section>

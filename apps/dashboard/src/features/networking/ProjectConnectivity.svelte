@@ -64,9 +64,9 @@
   <p class="error" role="alert">{t(error)}</p>
 {/if}
 {#if report}
-  <section class="panel" aria-label={t('Project hostnames')}>
+  <section class="panel" aria-label={t('Hostnames')}>
     <div class="panel-heading">
-      <h2>{t('Project hostnames')}</h2>
+      <h2>{t('Hostnames')}</h2>
       <small class="muted">{t('Last checked')} · {new Date(report.observed_at * 1000).toLocaleString()}</small>
     </div>
     <div class="table-scroll"><table>

@@ -16,14 +16,14 @@
   <div class="table-scroll">
     <table class="admin-table" role={'table'}>
       <thead role={'rowgroup'}><tr role={'row'}>
-        {#each ['Project / group','Target workers','Provisioned VMs','Ready workers','Allocated resources'] as label}
+        {#each ['Account / group','Target workers','Provisioned VMs','Ready workers','Allocated resources'] as label}
           <th scope="col" role={'columnheader'}>{t(label)}</th>
         {/each}
       </tr></thead>
       <tbody role={'rowgroup'}>
         {#each groups as group (JSON.stringify([group.project, group.id]))}
           <tr role={'row'}>
-            <th role={'rowheader'} scope="row">{group.project === 'default' ? t('Default project') : group.project} / {groupLabel(group)}</th>
+            <th role={'rowheader'} scope="row">{group.project === 'default' ? t('Default account') : group.project} / {groupLabel(group)}</th>
             <td role={'cell'} data-label={t('Target workers')}>{formatNullableNumber(group.desired)}</td>
             <td role={'cell'} data-label={t('Provisioned VMs')}>{formatNullableNumber(group.provisioned)}</td>
             <td role={'cell'} data-label={t('Ready workers')}>{formatNullableNumber(group.ready)}

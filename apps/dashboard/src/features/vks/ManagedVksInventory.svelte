@@ -52,7 +52,7 @@
     <button type="button" class="secondary" onclick={() => load()} disabled={busy}>{t('Refresh')}</button>
   </header>
   <form class="filter-row inventory-filter" onsubmit={apply}>
-    <input type="search" maxlength="128" aria-label={t('Search by cluster, project, or region')} placeholder={t('Search by cluster, project, or region')} bind:value={search} />
+    <input type="search" maxlength="128" aria-label={t('Search by cluster, user, or region')} placeholder={t('Search by cluster, user, or region')} bind:value={search} />
     <button type="submit" class="secondary" disabled={busy}>{t('Search')}</button>
     <label><input type="checkbox" checked={history} onchange={toggleHistory} disabled={busy} /> {t('Deletion history')}</label>
   </form>
@@ -71,7 +71,10 @@
               <th scope="row">
                 <button type="button" class="secondary" aria-pressed={observed?.id === item.id}
                   onclick={() => { observed = observed?.id === item.id ? null : item; }}>{item.name}</button>
-                <div class="muted">{item.project} · Kubernetes {item.version}</div>
+                <div class="muted">{item.owner} · Kubernetes {item.version}</div>
+                {#if item.created_by && item.created_by !== item.owner}
+                  <small>{t('Created by')} · {item.created_by}</small>
+                {/if}
               </th>
               <td>
                 {[item.region, ...item.zones, item.vpc].filter(Boolean).join(' / ') || '—'}

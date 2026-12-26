@@ -48,7 +48,7 @@
       const path = vpcAccess ? `/api/kubernetes/project/vpcs/${encodeURIComponent(vpc)}/kubeconfig`
         : project ? '/api/kubernetes/project/kubeconfig' : '/api/kubernetes/kubeconfig';
       const config = await api(path, {method:'POST', cache:'no-store'});
-      downloadJson(config, project || vpcAccess ? 'vmotter-project.kubeconfig' : 'vmotter.kubeconfig');
+      downloadJson(config, project || vpcAccess ? 'vmotter-namespace.kubeconfig' : 'vmotter.kubeconfig');
     } catch (failure) {
       error = failure.message;
     } finally {
@@ -110,9 +110,9 @@
           <p class="muted">{t('Apply an HTTPRoute to a Service in this namespace to publish the URL.')}</p>
           <div><button onclick={downloadRoute}>{t('Download HTTPRoute example')}</button></div>
         {/if}
-        <p>{t('This credential grants deployment access in the project namespace for 15 minutes.')}</p>
-        <div><button class="primary" disabled={busy || !selection || !!loadError} onclick={() => download(true)}>{t('Download project kubeconfig')}</button></div>
-        <code>kubectl --kubeconfig ./vmotter-project.kubeconfig get deployments</code>
+        <p>{t('This credential grants deployment access in your namespace for 15 minutes.')}</p>
+        <div><button class="primary" disabled={busy || !selection || !!loadError} onclick={() => download(true)}>{t('Download namespace kubeconfig')}</button></div>
+        <code>kubectl --kubeconfig ./vmotter-namespace.kubeconfig get deployments</code>
       {:else if access}
         <p class="muted">{t('No VPC is configured for VKS access.')}</p>
       {/if}
@@ -123,10 +123,10 @@
     <code>kubectl --kubeconfig ./vmotter.kubeconfig get nodes</code>
     <code>kubectl --kubeconfig ./vmotter.kubeconfig get pods -A</code>
     {#if projectAccess}
-      <h3>{t('Project deployment access')}</h3>
-      <p>{t('This credential grants deployment access in the project namespace for 15 minutes.')}</p>
-      <div><button class="primary" disabled={busy || !endpoint} onclick={() => download(true)}>{t('Download project kubeconfig')}</button></div>
-      <code>kubectl --kubeconfig ./vmotter-project.kubeconfig get deployments</code>
+      <h3>{t('Deployment access')}</h3>
+      <p>{t('This credential grants deployment access in your namespace for 15 minutes.')}</p>
+      <div><button class="primary" disabled={busy || !endpoint} onclick={() => download(true)}>{t('Download namespace kubeconfig')}</button></div>
+      <code>kubectl --kubeconfig ./vmotter-namespace.kubeconfig get deployments</code>
     {/if}
     {/if}
     {#if error}<p class="error" role="alert">{t(error)}</p>{/if}

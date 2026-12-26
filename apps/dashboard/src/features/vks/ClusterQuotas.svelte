@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte';
   let { api, t } = $props();
   const path = '/api/settings/vks/quotas';
-  const scopes = { global: 'System-wide', user: 'User', project: 'Project', region: 'Region', vpc: 'VPC', zone: 'Zone' };
+  const scopes = { global: 'System-wide', user: 'User', project: 'Resource owner', region: 'Region', vpc: 'VPC', zone: 'Zone' };
   let report = $state(null);
   let busy = $state(false);
   let error = $state('');

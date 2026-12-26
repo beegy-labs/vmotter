@@ -35,17 +35,18 @@
 
 <PageHeader><h1>{t("Account")}</h1></PageHeader>
 {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
-{#if account?.projects.length}
+{#if account?.projects.length > 1}
   <section class="panel">
-    <div class="panel-heading"><h2>{t('Project membership')}</h2></div>
+    <div class="panel-heading"><h2>{t('Shared access')}</h2></div>
     <form class="create-form" onsubmit={switchProject}>
-      <label>{t('Active project')}
+      <label>{t('Active account')}
         <select bind:value={project}>
-          {#if !account.project}<option value="">{t('Select a project')}</option>{/if}
-          {#each account.projects as id (id)}<option value={id}>{id}</option>{/each}
+          {#each account.projects as id (id)}
+            <option value={id}>{id === account.personal ? t('My account') : t('Shared account') + ' · ' + (id === 'default' ? 'admin' : id)}</option>
+          {/each}
         </select>
       </label>
-      <button class="secondary" disabled={changing || !project || project === account.project}>{t('Switch project')}</button>
+      <button class="secondary" disabled={changing || !project || project === account.project}>{t('Switch account')}</button>
     </form>
   </section>
 {/if}

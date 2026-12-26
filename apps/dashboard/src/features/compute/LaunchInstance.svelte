@@ -33,7 +33,7 @@
       {#if subnets.length || managedOnly}
         <label>{t('Network')}
           <select bind:value={subnetId} required={managedOnly} disabled={busy || !subnets.length}>
-            <option value="" disabled={managedOnly}>{t(managedOnly ? 'Select a subnet in this project.' : 'Default guest network')}</option>
+            <option value="" disabled={managedOnly}>{t(managedOnly ? 'Select a subnet.' : 'Default guest network')}</option>
             {#each subnets as subnet (subnet.id)}
               <option value={subnet.id}>{subnet.name} · {subnet.prefix}</option>
             {/each}

@@ -186,7 +186,7 @@
       {@render stat('Shared VKS control plane ready / total', number(service?.masters?.ready) + ' / ' + number(service?.masters?.total))}
       {@render stat('Active worker groups', number(service?.active_groups))}
       {@render stat('Shared workers ready / target', number(service?.managed_workers?.ready) + ' / ' + number(service?.managed_workers?.desired))}
-      {@render stat('Running pods in shared project namespaces', number(service?.running_pods?.project))}
+      {@render stat('Running pods in shared namespaces', number(service?.running_pods?.project))}
       {@render stat('Running pods across all shared namespaces', number(service?.running_pods?.total))}
     </MetricStrip>
     <StoredHistory bind:this={chart} {api} {t} kind="vks" clusters={['default']} />
@@ -197,7 +197,7 @@
         </div>
         {#if groups.length}
           <div class="list-toolbar">
-            <label>{t('Search by project or group')}<input type="search" bind:value={groupSearch} /></label>
+            <label>{t('Search by account or group')}<input type="search" bind:value={groupSearch} /></label>
             <small>{visibleGroups.length} / {groups.length}</small>
           </div>
         {/if}

@@ -1,5 +1,8 @@
 <script>
   import { onMount } from 'svelte';
+  import OwnerSelect from '../identity/OwnerSelect.svelte';
+  import { loadOwners, ownerName } from '../identity/resource-owners.js';
+  let owners = $state([]);
   let { api, t } = $props();
   let project = $state('');
   let activeProject = $state('');
@@ -20,7 +23,7 @@
     provisioning_in_progress: 'Provisioning in progress',
     retirement_blocked: 'Retirement blocked',
     group_delete_failed: 'Failed deletion in this group',
-    project_delete_pending: 'Waiting for another deletion in this project',
+    project_delete_pending: 'Waiting for another deletion in this account',
     missing_vm_identity: 'VM identity missing',
     no_job_record: 'No job record',
     awaiting_retirement: 'Waiting for retirement',
@@ -29,7 +32,7 @@
   const nextActions = {
     verify_target_resources: 'Verify VM, Node and storage',
     review_rollout: 'Review worker rollout',
-    review_project_deletions: 'Review other project deletions',
+    review_project_deletions: 'Review other deletions',
     review_retirement_scope: 'Review retirement scope',
     verify_resource_absence: 'Verify resource removal',
     wait_for_reconciler: 'Waiting for the next cleanup check',
@@ -44,7 +47,7 @@
       if (filter) params.set('project', filter);
       const after = nextPages.at(-1);
       if (after) params.set('after', after);
-      report = await api('/api/settings/vks/cleanup-report?' + params);
+      [report, owners] = await Promise.all([api('/api/settings/vks/cleanup-report?' + params), loadOwners(api)]);
       pages = nextPages;
       activeProject = filter;
     } catch {
@@ -59,7 +62,7 @@
 <section class="panel" aria-busy={busy}>
   <div class="panel-heading"><h2>{t('VKS cleanup report')}</h2></div>
   <form onsubmit={event => { event.preventDefault(); load([null], project.trim()); }}>
-    <label>{t('Project ID')} <input type="text" bind:value={project} /></label>
+    <OwnerSelect {owners} {t} bind:value={project} all disabled={busy} />
     <button type="submit" class="secondary" disabled={busy}>{t('Load report')}</button>
   </form>
   {#if error}<p class="error" role="alert">{t('Failed to load the cleanup report.')}</p>{/if}
@@ -71,14 +74,14 @@
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th scope="col">{t('Project')}</th><th scope="col">{t('Worker group')}</th>
+            <th scope="col">{t('Resource owner')}</th><th scope="col">{t('Worker group')}</th>
             <th scope="col">{t('Status')}</th><th scope="col">{t('Target workers')}</th>
             <th scope="col">{t('Resources')}</th>
           </tr></thead>
           <tbody>
             {#each report.items as row (row.job_id ?? row.group_id)}
               <tr>
-                <td>{row.project}</td><td>{row.group}</td>
+                <td>{ownerName(owners, row.project, t)}</td><td>{row.group}</td>
                 <td>
                   {t(states[row.state] ?? 'Unknown')}
                   {#if nextActions[row.next_action]}<div class="muted">{t(nextActions[row.next_action])}</div>{/if}
@@ -120,7 +123,7 @@
 
 <style>
   form, .report-nav { display: flex; gap: .75rem; align-items: end; flex-wrap: wrap; padding: 1rem; }
-  form label { display: grid; gap: .35rem; }
+  form :global(label) { display: grid; gap: .35rem; }
   .report-nav { justify-content: flex-end; }
   .table-wrap { overflow-x: auto; }
   p { margin: 0; padding: .75rem 1rem; }

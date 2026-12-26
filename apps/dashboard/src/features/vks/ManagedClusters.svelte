@@ -12,9 +12,12 @@
   let placementReason = $state(null);
   const placementMessages = {
     admission_disabled: 'Managed VKS creation has not been enabled.',
-    operator_required: 'Creating clusters requires the project operator role.',
-    no_approved_network: 'No network has been approved for managed VKS in this project.',
-    no_available_control_plane: 'No verified control plane host is available for this network.',
+    operator_required: 'This account cannot create clusters.',
+    no_approved_network: 'No network is enabled for managed VKS.',
+    no_available_control_plane: 'No control plane capacity is available for a new cluster.',
+    user_limit: 'You have reached your cluster limit.',
+    zone_limit: 'The available zones have reached their cluster limit.',
+    cluster_limit: 'The cluster limit has been reached.',
   };
   let search = $state('');
   let notice = $state('');
@@ -77,6 +80,8 @@
         if (result) {
           options = Array.isArray(result) ? result : result.options;
           placementReason = result.reason ?? null;
+          if (options.length === 1) placement = optionId(options[0]);
+          else if (!options.some(option => optionId(option) === placement)) placement = '';
         }
       } else {
         options = [];
@@ -193,7 +198,7 @@
       <ManagedClusterDetails cluster={active} {api} {t} {readOnly} {download} {revoke} accessPending={pending.has(active.id)} refresh={load} stateLabel={states[active.observed_state] ?? 'Unknown'} />
     {/key}
   {:else if selected}
-    {#if clusters && !busy && !listError}<p class="empty">{t('Cluster unavailable in this project.')}</p>{/if}
+    {#if clusters && !busy && !listError}<p class="empty">{t('Cluster unavailable.')}</p>{/if}
   {:else if readOnly && !history}
     <p class="panel-text muted">{t('Read only')}</p>
   {:else if showCreate && canCreate && !history}
@@ -201,7 +206,7 @@
       <div class="form-grid">
         <label>{t('Cluster name')} <input required maxlength="63" bind:value={name} disabled={creating} /></label>
         <label>{t('Placement and Kubernetes version')}
-          <select required bind:value={placement} disabled={creating}>
+          <select required bind:value={placement} disabled={creating || options.length === 1}>
             <option value="">{t('Select placement')}</option>
             {#each options as option (optionId(option))}
               <option value={optionId(option)}>{option.region} / {option.zone} / {option.vpc} · {option.version}</option>
@@ -209,7 +214,7 @@
           </select>
         </label>
       </div>
-      <button type="submit" disabled={busy || creating}>{t(creating ? 'Submitting request…' : 'Create cluster')}</button>
+      <button type="submit" disabled={busy || creating || !placement || !name.trim()}>{t(creating ? 'Submitting request…' : 'Create cluster')}</button>
     </form>
   {/if}
   {#if !selected && !readOnly && !history && !options.length && !busy}
@@ -247,7 +252,7 @@
       </table>
     </div>
   {:else if !selected && clusters && !listError}
-    <p class="empty">{t(search.trim() ? 'No matching clusters.' : history ? 'No managed cluster deletions recorded.' : 'No managed VKS clusters in this project.')}</p>
+    <p class="empty">{t(search.trim() ? 'No matching clusters.' : history ? 'No managed cluster deletions recorded.' : 'No managed VKS clusters yet.')}</p>
   {:else if !clusters && busy}
     <p class="panel-text muted" role="status">{t('Loading…')}</p>
   {/if}

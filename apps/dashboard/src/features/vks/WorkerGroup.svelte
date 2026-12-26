@@ -28,7 +28,7 @@
 
   function qualifiedName(entry) {
     const project = entry.project_id ?? 'default';
-    return `${project === 'default' ? t('Default project') : project} / ${entry.name === 'default' ? t('Legacy worker group') : entry.name}`;
+    return `${project === 'default' ? t('Default account') : project} / ${entry.name === 'default' ? t('Legacy worker group') : entry.name}`;
   }
   let suffix = $derived('?group=' + encodeURIComponent(groupName));
   async function selectGroup(name) {
@@ -212,7 +212,7 @@
   async function deleteWorkers(allGroups = false) {
     if (busy || refreshing || (!allGroups && (!group || activeUpdate))) return;
     const message = allGroups
-      ? t('Delete all VKS worker groups in this project? Their Kubernetes Nodes and VMs will be removed.')
+      ? t('Delete all VKS worker groups in this account? Their Kubernetes Nodes and VMs will be removed.')
       : t('Delete worker group {name} and clean up its Kubernetes Nodes and VMs?', { name: groupLabel });
     if (!window.confirm(message)) return;
     busy = true;
@@ -283,7 +283,7 @@
     <div class="action-list">
       <button class="secondary" onclick={() => open('access')}>kubectl</button>
       {#if groups.length}
-        <button class="secondary" disabled={busy || refreshing} onclick={() => deleteWorkers(true)}>{t('Delete project VKS workers')}</button>
+        <button class="secondary" disabled={busy || refreshing} onclick={() => deleteWorkers(true)}>{t('Delete all VKS workers')}</button>
       {/if}
       <button class="primary" disabled={!canConfigure || !availableReleases.length || refreshing} onclick={() => open('create')}>{t('Create worker group')}</button>
     </div>

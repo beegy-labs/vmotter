@@ -62,7 +62,7 @@
             <option value="internal">{t('Internal only')}</option>
           </select>
         </label>
-        <p class="muted">{t(vpc ? 'Applies to Pods in this VPC namespace.' : 'Applies to Pods in the project. Internal DNS, project traffic, and public Gateway access stay available.')}</p>
+        <p class="muted">{t(vpc ? 'Applies to Pods in this VPC namespace.' : 'Applies to Pods in this namespace. Internal DNS, local traffic, and public Gateway access stay available.')}</p>
         <button class="primary" type="submit" disabled={pending || selected === current}>{t('Save')}</button>
       {/if}
       {#if error}<p class="error" role="alert">{t(error)}</p>{/if}
