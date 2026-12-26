@@ -103,7 +103,7 @@ pub(super) async fn download(
     }
     let disabled = (
         StatusCode::NOT_FOUND,
-        "Project Kubernetes access is not configured.",
+        "Shared Kubernetes access is not configured.",
     );
     let settings = app.config.project_access.as_ref().ok_or(disabled)?;
     let cluster = app.config.worker_cluster.as_ref().ok_or(disabled)?;

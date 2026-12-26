@@ -38,7 +38,7 @@ enum Command {
     #[cfg(feature = "ssh-client")]
     #[command(hide = true)]
     SshProxy,
-    /// Manage VKS through a project Console
+    /// Manage VKS clusters with a Console account
     #[cfg(feature = "ssh-client")]
     Vks(vks::ManagedVks),
     /// Plan or provision an independent Kubernetes cluster on dedicated inventory hosts
@@ -47,8 +47,9 @@ enum Command {
         inventory: PathBuf,
         #[arg(long)]
         state_dir: PathBuf,
-        #[arg(long)]
-        project: Uuid,
+        /// Resource owner UUID in the dedicated inventory
+        #[arg(long, alias = "project")]
+        owner: Uuid,
         #[arg(long)]
         cluster: Uuid,
         #[arg(long, default_value_t = 1)]
@@ -284,9 +285,9 @@ fn main() -> Result<()> {
         Command::SshProxy => return ssh::proxy(),
         #[cfg(feature = "ssh-client")]
         Command::Vks(options) => options.run()?,
-        Command::VksCreate { inventory, state_dir, project, cluster, workers, playbook, .. } =>
+        Command::VksCreate { inventory, state_dir, owner, cluster, workers, playbook, .. } =>
             vmotter_control::provision_cluster(
-                &inventory, &state_dir, project, cluster, workers, playbook.as_deref(),
+                &inventory, &state_dir, owner, cluster, workers, playbook.as_deref(),
             )?,
         Command::RegisterSite {
             config,
@@ -491,4 +492,20 @@ fn run_power(target: InstanceTarget, action: PowerAction) -> Result<serde_json::
         &target.storage,
         action,
     )?)?)
+}
+
+#[test]
+fn dedicated_inventory_preserves_the_previous_owner_argument() {
+    let owner_id = Uuid::new_v4();
+    let cluster_id = Uuid::new_v4();
+    for option in ["--owner", "--project"] {
+        let command = Cli::try_parse_from([
+            "vmotter", "vks-create", "--inventory", "inventory", "--state-dir", "state",
+            option, &owner_id.to_string(), "--cluster", &cluster_id.to_string(),
+        ]).unwrap().command;
+        assert!(matches!(command, Command::VksCreate { owner, cluster, .. }
+            if owner == owner_id && cluster == cluster_id));
+    }
+    let help = Cli::try_parse_from(["vmotter", "vks-create", "--help"]).err().unwrap().to_string();
+    assert!(help.contains("--owner") && !help.contains("--project"));
 }

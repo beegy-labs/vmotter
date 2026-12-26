@@ -12,6 +12,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 const POLICY: &str = "project-internet-egress";
+const NOT_CONFIGURED: ApiError = (StatusCode::NOT_FOUND, "Pod internet control is not configured.");
 const MANAGED_ANNOTATION: &str = "vmotter.io/pod-egress-managed";
 const MANIFEST: &str = include_str!("../../../../examples/kubernetes-project/internet-egress.json");
 
@@ -116,10 +117,7 @@ pub(super) struct Change {
 }
 
 fn settings(app: &App) -> Result<&Settings, ApiError> {
-    app.config.project_internet.as_ref().ok_or((
-        StatusCode::NOT_FOUND,
-        "Project internet control is not configured.",
-    ))
+    app.config.project_internet.as_ref().ok_or(NOT_CONFIGURED)
 }
 
 fn unavailable(error: anyhow::Error) -> ApiError {
@@ -180,10 +178,7 @@ async fn vpc_settings(app: &App, project: String, vpc: Uuid) -> Result<&Settings
             .await?
             .is_empty()
     {
-        return Err((
-            StatusCode::NOT_FOUND,
-            "Project internet control is not configured.",
-        ));
+        return Err(NOT_CONFIGURED);
     }
     Ok(settings)
 }

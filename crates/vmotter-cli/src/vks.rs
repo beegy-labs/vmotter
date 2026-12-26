@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 #[derive(Args)]
 pub(crate) struct ManagedVks {
-    /// HTTPS origin of the project's Console
+    /// HTTPS origin of VMOtter Console
     #[arg(long)]
     console: String,
     /// VMOtter account username
@@ -20,7 +20,7 @@ pub(crate) struct ManagedVks {
 enum Action {
     /// List approved locations and Kubernetes versions
     Options,
-    /// List the current project's managed clusters
+    /// List managed clusters accessible to this account
     List,
     /// Read a cluster's current status, worker groups, and operation history
     Status { cluster: Uuid },
@@ -202,7 +202,7 @@ impl Action {
                 let id = cluster.to_string();
                 let current = listed.as_array().context("invalid cluster list")?.iter()
                     .find(|entry| entry["id"].as_str() == Some(id.as_str()))
-                    .context("cluster is unavailable in this project")?;
+                    .context("cluster is unavailable to this account")?;
                 Ok(json!({
                     "cluster":current,
                     "worker_groups":console.get(&format!("{base}/worker-groups"))?,

@@ -44,7 +44,7 @@ fn allocate(
 ) -> Result<Cluster> {
     ensure!(
         !id.is_nil() && !project.is_nil() && count > 0,
-        "invalid cluster, project or worker count"
+        "invalid cluster, resource owner or worker count"
     );
     let mut names = BTreeSet::new();
     let mut ips = BTreeSet::new();

@@ -18,7 +18,7 @@ pub(super) async fn save(
                 if error.downcast_ref::<postgres::Error>().is_some() {
                     unique_conflict(error, "This username is already in use.")
                 } else {
-                    (StatusCode::BAD_REQUEST, "Use a valid project, username, and password.")
+                    (StatusCode::BAD_REQUEST, "Use a valid shared account, username, and password.")
                 }
             })
     }).await.map_err(internal)?
@@ -30,6 +30,6 @@ pub(super) async fn remove(Path(project): Path<String>) -> Result<StatusCode, Ap
     {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err((StatusCode::NOT_FOUND, "Project account not found."))
+        Err((StatusCode::NOT_FOUND, "Shared account not found."))
     }
 }

@@ -15,7 +15,8 @@ const WAIT_WORKLOADS: &str = "Replacement is ready. Waiting to move workloads";
 const WAIT_WORKER_JOIN: &str = "Waiting for replacement worker to join";
 const WAIT_VM: &str = "Waiting for replacement VM provisioning";
 const WAIT_CONTROL_PLANE: &str = "Waiting for the kubeadm control plane upgrade to finish";
-const WAIT_PROJECT_APPROVAL: &str = "Waiting for project VKS worker approval";
+const WAIT_APPROVAL: &str = "Waiting for VKS worker approval";
+const LEGACY_WAIT_APPROVAL: &str = "Waiting for project VKS worker approval";
 
 fn project_message(message: &str) -> &str {
     match message {
@@ -26,7 +27,7 @@ fn project_message(message: &str) -> &str {
         | WAIT_WORKER_JOIN
         | WAIT_VM
         | WAIT_CONTROL_PLANE
-        | WAIT_PROJECT_APPROVAL
+        | WAIT_APPROVAL
         | super::worker_cluster::DRAIN_BLOCKED => message,
         _ if message.starts_with("Waiting for Kubernetes API compatible with ") => {
             "Waiting for a compatible Kubernetes API version"
@@ -54,7 +55,9 @@ pub(crate) struct Rollout {
 
 impl Rollout {
     pub(crate) fn for_project(mut self, project: &str) -> Self {
-        if project != jobs::DEFAULT_PROJECT {
+        if self.message.as_deref() == Some(LEGACY_WAIT_APPROVAL) {
+            self.message = Some(WAIT_APPROVAL.to_owned());
+        } else if project != jobs::DEFAULT_PROJECT {
             self.message = self.message.as_deref().map(|message| project_message(message).to_owned());
         }
         self
@@ -180,7 +183,7 @@ pub(crate) fn advance(catalog: &Catalog, server: &str, approved_vpcs: &std::coll
     };
     let project: String = group.get(7);
     if project != jobs::DEFAULT_PROJECT && !group.get::<_,Option<Uuid>>(8).is_some_and(|vpc| approved_vpcs.contains(&vpc)) {
-        tx.execute("UPDATE vmotter.worker_rollouts SET message=$2 WHERE id=$1", &[&run.id, &WAIT_PROJECT_APPROVAL])?;
+        tx.execute("UPDATE vmotter.worker_rollouts SET message=$2 WHERE id=$1", &[&run.id, &WAIT_APPROVAL])?;
         tx.commit()?;
         return Ok(());
     }
@@ -462,6 +465,24 @@ pub(crate) fn resume(id: Uuid, project: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_status_survives_upgrades_for_all_accounts() {
+        for account in [jobs::DEFAULT_PROJECT, "team"] {
+            for message in [LEGACY_WAIT_APPROVAL, WAIT_APPROVAL] {
+                let rollout = Rollout {
+                    id: Uuid::new_v4(),
+                    group_id: "workers".into(),
+                    target_release: "next".into(),
+                    releases: vec![],
+                    stage: 0,
+                    completed: false,
+                    message: Some(message.into()),
+                };
+                assert_eq!(rollout.for_project(account).message.as_deref(), Some(WAIT_APPROVAL));
+            }
+        }
+    }
 
     #[test]
     fn tenant_rollout_diagnostics_hide_infrastructure_details() {
