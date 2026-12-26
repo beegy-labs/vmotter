@@ -68,15 +68,6 @@ pub fn initialize() -> Result<()> {
     transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/110_vks_web_alias_targets.sql")))?;
     transaction.batch_execute(include_str!(concat!(env!("OUT_DIR"), "/111_personal_accounts.sql")))?;
 
-
-
-
-
-
-
-
-
-
     transaction.commit()?;
     Ok(())
 }

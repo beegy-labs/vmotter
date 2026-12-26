@@ -1279,6 +1279,58 @@ mod tests {
 
     #[test]
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn journal_triggers_survive_schema_replay_without_duplicate_or_direct_traffic() -> Result<()> {
+        crate::storage::initialize()?;
+        let mut db = crate::storage::connect()?;
+        let job = Uuid::new_v4();
+        let lb = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO vmotter.jobs(id,request_id,host,name,image,status,private_dns_label,public_dns_label)
+             VALUES ($1,$1,'first','audit-vm','test','queued','audit-vm','audit-vm')",
+            &[&job],
+        )?;
+        db.execute(
+            "INSERT INTO vmotter.observation_instance_policy(job_id) VALUES ($1)",
+            &[&job],
+        )?;
+        db.execute(
+            "INSERT INTO vmotter.load_balancer_identities(id,hostname) VALUES ($1,'journal.example.test')",
+            &[&lb],
+        )?;
+        db.execute(
+            "INSERT INTO vmotter.observation_balancer_policy(balancer_id,mode,direct_edge,direct_since_ms)
+             VALUES ($1,'monitor',true,120000)",
+            &[&lb],
+        )?;
+        crate::storage::initialize()?;
+        db.execute(
+            "UPDATE vmotter.observation_instance_policy SET store_serial=true WHERE job_id=$1",
+            &[&job],
+        )?;
+        db.execute(
+            "INSERT INTO vmotter.load_balancer_samples_pending(project_id,load_balancer_id,hostname,window_start,counters)
+             SELECT 'default',$1,'journal.example.test',minute,jsonb_build_object('requests',3) FROM (VALUES (60),(120)) AS times(minute)",
+            &[&lb],
+        )?;
+        let audit = db.query(
+            "SELECT data#>>'{before,serial_logs}',data#>>'{after,serial_logs}'
+             FROM vmotter.observation_journal WHERE resource_id=$1 AND action='instance_observation_policy_changed'
+             ORDER BY id",
+            &[&job],
+        )?;
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[1].get::<_, String>(0), "false");
+        assert_eq!(audit[1].get::<_, String>(1), "true");
+        let traffic = db.query_one(
+            "SELECT occurred_at_ms FROM vmotter.observation_journal WHERE resource_id=$1 AND action='closed_minute'",
+            &[&lb],
+        )?;
+        assert_eq!(traffic.get::<_, i64>(0), 60_000);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
     fn durable_placement_policy_and_session_revocation() -> Result<()> {
         crate::storage::initialize()?;
         crate::storage::initialize()?;

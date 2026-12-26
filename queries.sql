@@ -392,41 +392,6 @@ DROP TRIGGER IF EXISTS observation_resource_event ON vmotter.resource_events;
 CREATE TRIGGER observation_resource_event AFTER INSERT ON vmotter.resource_events
     FOR EACH ROW EXECUTE FUNCTION vmotter.copy_observation_resource_event();
 
-CREATE OR REPLACE FUNCTION vmotter.audit_observation_modes()
-RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF TG_OP = 'INSERT' OR ROW(OLD.store_metrics,OLD.metrics_mode,OLD.history_mode)
-                            IS DISTINCT FROM ROW(NEW.store_metrics,NEW.metrics_mode,NEW.history_mode) THEN
-        PERFORM vmotter.append_observation_journal('audit', p.observation_id, NEW.job_id, 'instance_observation_policy_changed')
-        FROM vmotter.jobs j JOIN vmotter.projects p ON p.id=j.project_id WHERE j.id=NEW.job_id;
-    END IF;
-    RETURN NULL;
-END;
-$$;
-
-DROP TRIGGER IF EXISTS audit_observation_modes ON vmotter.observation_instance_policy;
-CREATE TRIGGER audit_observation_modes AFTER INSERT OR UPDATE ON vmotter.observation_instance_policy
-    FOR EACH ROW EXECUTE FUNCTION vmotter.audit_observation_modes();
-
-CREATE OR REPLACE FUNCTION vmotter.copy_observation_traffic()
-RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM vmotter.append_observation_journal(
-        'traffic', p.observation_id, NEW.load_balancer_id, 'closed_minute',
-        NEW.window_start*1000, jsonb_build_object(
-            'requests', NEW.counters->>'requests',
-            'errors_5xx', NEW.counters->>'errors_5xx',
-            'received_bytes', NEW.counters->>'received_bytes',
-            'sent_bytes', NEW.counters->>'sent_bytes'))
-    FROM vmotter.projects p WHERE p.id=NEW.project_id;
-    RETURN NULL;
-END;
-$$;
-
-DROP TRIGGER IF EXISTS observation_traffic_window ON vmotter.load_balancer_samples_pending;
-CREATE TRIGGER observation_traffic_window AFTER INSERT ON vmotter.load_balancer_samples_pending
-    FOR EACH ROW EXECUTE FUNCTION vmotter.copy_observation_traffic();
-
 CREATE OR REPLACE FUNCTION vmotter.copy_observation_instance_event()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE action text;
@@ -553,25 +518,6 @@ CREATE TABLE IF NOT EXISTS vmotter.observation_balancer_policy (
     balancer_id uuid PRIMARY KEY REFERENCES vmotter.load_balancer_identities(id) ON DELETE CASCADE,
     mode text NOT NULL CHECK (mode IN ('disabled','legacy','shadow','monitor'))
 );
-
--- The legacy Edge archive retains its own compatibility window. Only explicit
--- shadow and Monitor policies publish to the new observation journal.
-CREATE OR REPLACE FUNCTION vmotter.copy_observation_traffic()
-RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM vmotter.append_observation_journal(
-        'traffic', p.observation_id, NEW.load_balancer_id, 'closed_minute',
-        NEW.window_start*1000, jsonb_build_object(
-            'requests', NEW.counters->>'requests',
-            'errors_5xx', NEW.counters->>'errors_5xx',
-            'received_bytes', NEW.counters->>'received_bytes',
-            'sent_bytes', NEW.counters->>'sent_bytes'))
-    FROM vmotter.projects p JOIN vmotter.observation_balancer_policy b
-         ON b.balancer_id=NEW.load_balancer_id AND b.mode IN ('shadow','monitor')
-    WHERE p.id=NEW.project_id;
-    RETURN NULL;
-END;
-$$;
 -- vmotter-query: postgresql/065_observation_transition_history.sql
 ALTER TABLE vmotter.observation_instance_policy
     ADD COLUMN IF NOT EXISTS legacy_history_allowed boolean NOT NULL DEFAULT false;
@@ -690,23 +636,6 @@ ALTER TABLE vmotter.observation_registration
 ALTER TABLE vmotter.observation_balancer_policy
     ADD COLUMN IF NOT EXISTS direct_edge boolean NOT NULL DEFAULT false,
     ADD COLUMN IF NOT EXISTS direct_since_ms bigint;
-
-CREATE OR REPLACE FUNCTION vmotter.copy_observation_traffic()
-RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM vmotter.append_observation_journal(
-        'traffic', p.observation_id, NEW.load_balancer_id, 'closed_minute',
-        NEW.window_start*1000, jsonb_build_object(
-            'requests', NEW.counters->>'requests',
-            'errors_5xx', NEW.counters->>'errors_5xx',
-            'received_bytes', NEW.counters->>'received_bytes',
-            'sent_bytes', NEW.counters->>'sent_bytes'))
-    FROM vmotter.projects p JOIN vmotter.observation_balancer_policy b
-         ON b.balancer_id=NEW.load_balancer_id AND b.mode IN ('shadow','monitor') AND NOT b.direct_edge
-    WHERE p.id=NEW.project_id;
-    RETURN NULL;
-END;
-$$;
 -- vmotter-query: postgresql/068_observation_audit_fields.sql
 CREATE OR REPLACE FUNCTION vmotter.audit_observation_modes()
 RETURNS trigger LANGUAGE plpgsql AS $$
@@ -731,6 +660,10 @@ BEGIN
     RETURN NULL;
 END;
 $$;
+
+DROP TRIGGER IF EXISTS audit_observation_modes ON vmotter.observation_instance_policy;
+CREATE TRIGGER audit_observation_modes AFTER INSERT OR UPDATE ON vmotter.observation_instance_policy
+    FOR EACH ROW EXECUTE FUNCTION vmotter.audit_observation_modes();
 -- vmotter-query: postgresql/069_observation_traffic_routes.sql
 CREATE TABLE IF NOT EXISTS vmotter.observation_direct_traffic_routes (
     balancer_id uuid NOT NULL REFERENCES vmotter.observation_balancer_policy(balancer_id) ON DELETE CASCADE,
@@ -799,6 +732,10 @@ BEGIN
     RETURN NULL;
 END;
 $$;
+
+DROP TRIGGER IF EXISTS observation_traffic_window ON vmotter.load_balancer_samples_pending;
+CREATE TRIGGER observation_traffic_window AFTER INSERT ON vmotter.load_balancer_samples_pending
+    FOR EACH ROW EXECUTE FUNCTION vmotter.copy_observation_traffic();
 -- vmotter-query: postgresql/070_initial_guest_login.sql
 ALTER TABLE vmotter.jobs ADD COLUMN IF NOT EXISTS initial_guest_login jsonb;
 -- vmotter-query: postgresql/071_instance_worker_name.sql
@@ -1112,109 +1049,6 @@ CREATE TABLE IF NOT EXISTS vmotter.vks_control_plane_reservations (
     host_id uuid NOT NULL UNIQUE REFERENCES vmotter.vks_control_plane_hosts(id),
     reserved_at timestamptz NOT NULL DEFAULT now()
 );
-
--- Admission for a managed control plane with zero workers. Operator verification
--- is persisted separately. This transaction never makes an infrastructure call.
-CREATE OR REPLACE FUNCTION vmotter.admit_vks_cluster(
-    actor uuid, project text, request_key text, cluster_name text,
-    region uuid, vpc uuid, version text, fixed_zone uuid
-) RETURNS TABLE (cluster_id uuid, operation_id uuid)
-LANGUAGE plpgsql AS $$
-DECLARE
-    candidate record;
-    previous record;
-    digest bytea;
-    selected_cluster uuid;
-    selected_operation uuid;
-    rejected_scope text;
-BEGIN
-    IF current_setting('transaction_isolation') <> 'read committed' THEN
-        RAISE EXCEPTION 'VKS admission requires read committed isolation' USING ERRCODE = '25000';
-    END IF;
-    IF actor IS NULL OR project IS NULL OR request_key IS NULL OR cluster_name IS NULL
-        OR region IS NULL OR vpc IS NULL OR version IS NULL
-        OR length(request_key) NOT BETWEEN 1 AND 128 OR length(btrim(cluster_name)) NOT BETWEEN 1 AND 63
-        OR version !~ '^[0-9]+\.[0-9]+\.[0-9]+$' THEN
-        RAISE EXCEPTION 'Invalid VKS create request' USING ERRCODE = '22023';
-    END IF;
-
-    PERFORM 1 FROM vmotter.vks_quota_policies p WHERE p.scope='global' AND p.target='' FOR UPDATE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'VKS installation quota is missing' USING ERRCODE = '55000';
-    END IF;
-    PERFORM 1 FROM vmotter.users u JOIN vmotter.project_members m ON m.user_id=u.id
-    WHERE u.id=actor AND u.enabled AND m.project_id=project AND m.role='operator' FOR SHARE OF u,m;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'VKS requires an active project operator' USING ERRCODE = '42501';
-    END IF;
-
-    digest := sha256(convert_to(jsonb_build_object(
-        'name',btrim(cluster_name),'region',region,'vpc',vpc,'version',version,'zone',fixed_zone
-    )::text,'UTF8'));
-    SELECT op.id,op.cluster_id,op.kind,op.request_hash,c.owner_user_id INTO previous
-    FROM vmotter.vks_cluster_operations op JOIN vmotter.vks_clusters c ON c.id=op.cluster_id
-    WHERE op.project_id=project AND op.idempotency_key=request_key;
-    IF FOUND THEN
-        IF previous.kind <> 'create' OR previous.owner_user_id <> actor OR previous.request_hash <> digest THEN
-            RAISE EXCEPTION 'VKS idempotency key already used' USING ERRCODE = 'P7402';
-        END IF;
-        RETURN QUERY SELECT previous.cluster_id,previous.id;
-        RETURN;
-    END IF;
-
-    PERFORM 1 FROM vmotter.vpcs v WHERE v.id=vpc AND v.project_id=project AND v.region_id=region FOR KEY SHARE;
-    IF NOT FOUND OR (fixed_zone IS NOT NULL AND NOT EXISTS (
-        SELECT 1 FROM vmotter.subnets s WHERE s.vpc_id=vpc AND s.region_id=region AND s.zone_id=fixed_zone
-    )) THEN
-        RAISE EXCEPTION 'Invalid VKS network placement' USING ERRCODE = '22023';
-    END IF;
-
-    FOR candidate IN
-        SELECT h.id,h.zone_id FROM vmotter.vks_control_plane_hosts h
-        WHERE h.region_id=region AND (fixed_zone IS NULL OR h.zone_id=fixed_zone)
-          AND h.kubernetes_version=version AND h.state='eligible'
-          AND h.verified_at > now()-interval '24 hours'
-          AND EXISTS (SELECT 1 FROM vmotter.subnets s
-              WHERE s.vpc_id=vpc AND s.region_id=region AND s.zone_id=h.zone_id)
-          AND NOT EXISTS (SELECT 1 FROM vmotter.vks_control_plane_reservations r WHERE r.host_id=h.id)
-        ORDER BY h.zone_id,h.id FOR UPDATE OF h
-    LOOP
-        BEGIN
-            INSERT INTO vmotter.vks_clusters(kind,name,project_id,owner_user_id,region_id,vpc_id,kubernetes_version,desired_state)
-            VALUES ('managed',btrim(cluster_name),project,actor,region,vpc,version,'present')
-            RETURNING id INTO selected_cluster;
-            PERFORM vmotter.reserve_vks_quota(selected_cluster,ARRAY[candidate.zone_id]);
-            INSERT INTO vmotter.vks_control_plane_reservations(cluster_id,host_id)
-            VALUES (selected_cluster,candidate.id);
-            INSERT INTO vmotter.vks_cluster_operations(cluster_id,project_id,actor_user_id,idempotency_key,request_hash,generation,kind)
-            VALUES (selected_cluster,project,actor,request_key,digest,1,'create') RETURNING id INTO selected_operation;
-            RETURN QUERY SELECT selected_cluster,selected_operation;
-            RETURN;
-        EXCEPTION WHEN SQLSTATE 'P7401' THEN
-            GET STACKED DIAGNOSTICS rejected_scope = PG_EXCEPTION_DETAIL;
-            -- The failed candidate's cluster and claims were rolled back with the subtransaction.
-            IF rejected_scope IS DISTINCT FROM 'zone' THEN
-                RAISE;
-            END IF;
-        END;
-    END LOOP;
-    IF rejected_scope IS NOT NULL THEN
-        RAISE EXCEPTION 'VKS cluster quota exceeded for zone' USING ERRCODE = 'P7401', DETAIL = 'zone';
-    END IF;
-    IF EXISTS (
-        SELECT 1 FROM vmotter.vks_control_plane_hosts h
-        WHERE h.region_id=region AND (fixed_zone IS NULL OR h.zone_id=fixed_zone)
-          AND h.kubernetes_version=version AND h.state IN ('registered','eligible')
-          AND (h.verified_at IS NULL OR h.verified_at <= now()-interval '24 hours')
-          AND EXISTS (SELECT 1 FROM vmotter.subnets s
-              WHERE s.vpc_id=vpc AND s.region_id=region AND s.zone_id=h.zone_id)
-          AND NOT EXISTS (SELECT 1 FROM vmotter.vks_control_plane_reservations r WHERE r.host_id=h.id)
-    ) THEN
-        RAISE EXCEPTION 'VKS control plane host evidence is unavailable' USING ERRCODE = '55000';
-    END IF;
-    RAISE EXCEPTION 'No eligible VKS control plane host available' USING ERRCODE = 'P7403';
-END;
-$$;
 -- vmotter-query: postgresql/077_vks_operation_execution.sql
 ALTER TABLE vmotter.vks_cluster_operations
     ADD COLUMN IF NOT EXISTS phase text NOT NULL DEFAULT 'preflight'
@@ -1308,15 +1142,6 @@ CREATE INDEX IF NOT EXISTS vks_worker_reservation_budget
 
 -- Both VM paths consume the existing project quota. Standard workers stay out
 -- of the shared executor while their port and compute budget remain reserved.
-CREATE OR REPLACE VIEW vmotter.project_compute_allocations AS
-    SELECT j.project_id,j.vcpus,j.memory_mib,j.root_disk_gib,j.data_disk_gib
-    FROM vmotter.jobs j WHERE j.monitoring_slot IS NULL AND j.deletion_state IS DISTINCT FROM 'deleted'
-    UNION ALL
-    SELECT r.project_id,g.vcpus,g.memory_mib,g.root_disk_gib,g.data_disk_gib
-    FROM vmotter.vks_worker_reservations r
-    JOIN vmotter.vks_worker_groups g ON g.id=r.group_id AND g.project_id=r.project_id
-    WHERE r.state<>'released';
-
 -- The calling transaction locks the subnet row before allocating its addresses.
 CREATE OR REPLACE FUNCTION vmotter.reserve_vm_address(subnet uuid, request uuid)
 RETURNS uuid LANGUAGE plpgsql AS $$
@@ -1348,140 +1173,6 @@ BEGIN
     RETURN port;
 END;
 $$;
-
-CREATE OR REPLACE FUNCTION vmotter.reserve_vks_worker_group(
-    actor uuid, project text, cluster uuid, group_name text, subnet uuid,
-    release text, template uuid, template_rev integer, workers integer, expected_revision bigint
-) RETURNS TABLE (group_id uuid, revision bigint)
-LANGUAGE plpgsql AS $$
-DECLARE
-    target vmotter.vks_clusters%ROWTYPE;
-    sizing vmotter.instance_templates%ROWTYPE;
-    current_group vmotter.vks_worker_groups%ROWTYPE;
-    budget vmotter.project_compute_quotas%ROWTYPE;
-    used record;
-    delta integer;
-    worker uuid;
-    zone uuid;
-    port uuid;
-BEGIN
-    IF current_setting('transaction_isolation') <> 'read committed' THEN
-        RAISE EXCEPTION 'VKS reservations require read committed isolation' USING ERRCODE = '25000';
-    END IF;
-    IF workers IS NULL OR workers<0 OR group_name IS NULL
-       OR group_name !~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' THEN
-        RAISE EXCEPTION 'Invalid VKS worker group' USING ERRCODE = '22023';
-    END IF;
-    PERFORM 1 FROM vmotter.vks_quota_policies p WHERE p.scope='global' AND p.target='' FOR UPDATE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'VKS installation quota is missing' USING ERRCODE = '55000';
-    END IF;
-    PERFORM 1 FROM vmotter.users u JOIN vmotter.project_members m ON m.user_id=u.id
-    WHERE u.id=actor AND u.enabled AND m.project_id=project AND m.role='operator' FOR SHARE OF u,m;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'VKS requires an active project operator' USING ERRCODE = '42501';
-    END IF;
-    PERFORM 1 FROM vmotter.projects p WHERE p.id=project FOR UPDATE;
-    SELECT * INTO target FROM vmotter.vks_clusters c
-    WHERE c.id=cluster AND c.project_id=project AND c.kind='managed'
-      AND c.desired_state='present' AND c.observed_state='ready' FOR UPDATE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'Managed VKS cluster is unavailable' USING ERRCODE = 'P7403';
-    END IF;
-
-    SELECT * INTO current_group FROM vmotter.vks_worker_groups g
-    WHERE g.cluster_id=cluster AND g.name=group_name AND g.retired_at IS NULL FOR UPDATE;
-    IF FOUND THEN
-        IF current_group.retirement_requested_at IS NOT NULL THEN
-            RAISE EXCEPTION 'VKS worker group is retiring' USING ERRCODE = 'P7402';
-        END IF;
-        IF (current_group.subnet_id,current_group.release_id,current_group.template_id,current_group.template_revision)
-            IS DISTINCT FROM (subnet,release,template,template_rev) THEN
-            RAISE EXCEPTION 'VKS worker group placement or release changed' USING ERRCODE = 'P7402';
-        END IF;
-        IF workers=current_group.desired_count THEN
-            RETURN QUERY SELECT current_group.id,current_group.revision;
-            RETURN;
-        END IF;
-        IF current_group.revision IS DISTINCT FROM expected_revision THEN
-            RAISE EXCEPTION 'VKS worker group revision changed' USING ERRCODE = 'P7402';
-        END IF;
-        IF workers<current_group.desired_count THEN
-            RAISE EXCEPTION 'VKS worker scale-in requires retirement' USING ERRCODE = 'P7402';
-        END IF;
-    ELSIF expected_revision IS NOT NULL THEN
-        RAISE EXCEPTION 'VKS worker group no longer exists' USING ERRCODE = 'P7402';
-    END IF;
-
-    SELECT s.zone_id INTO zone FROM vmotter.subnets s
-    WHERE s.id=subnet AND s.vpc_id=target.vpc_id AND s.region_id=target.region_id AND NOT s.external_dhcp FOR UPDATE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'Invalid VKS worker subnet' USING ERRCODE = '22023';
-    END IF;
-    SELECT t.* INTO sizing FROM vmotter.instance_templates t
-    JOIN vmotter.vks_worker_releases r ON r.image=t.image
-    WHERE t.id=template AND t.revision=template_rev AND t.enabled
-      AND r.id=release AND r.enabled AND (
-        r.kubernetes_version=target.kubernetes_version
-        OR (current_group.id IS NOT NULL
-            AND split_part(r.kubernetes_version,'.',2)=split_part(target.kubernetes_version,'.',2)
-            AND split_part(r.kubernetes_version,'.',3)::numeric<split_part(target.kubernetes_version,'.',3)::numeric)
-      );
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'Invalid VKS worker release or template' USING ERRCODE = '22023';
-    END IF;
-    delta := workers-coalesce(current_group.desired_count,0);
-    IF delta>0 THEN
-        SELECT * INTO budget FROM vmotter.project_compute_quotas q WHERE q.project_id=project;
-        SELECT count(*) AS workers,coalesce(sum(a.vcpus),0) AS cpu,
-               coalesce(sum(a.memory_mib),0) AS memory,coalesce(sum(a.root_disk_gib::bigint+a.data_disk_gib),0) AS disk
-        INTO used FROM vmotter.project_compute_allocations a WHERE a.project_id=project;
-        IF used.workers+delta>budget.vm_limit OR used.cpu+delta::bigint*sizing.vcpus>budget.vcpu_limit
-           OR used.memory+delta::bigint*sizing.memory_mib>budget.memory_mib_limit
-           OR used.disk+delta::bigint*(sizing.root_disk_gib::bigint+sizing.data_disk_gib)>budget.storage_gib_limit THEN
-            RAISE EXCEPTION 'Project compute quota exceeded' USING ERRCODE = 'P7401', DETAIL = 'compute';
-        END IF;
-        PERFORM vmotter.reserve_vks_quota(cluster,ARRAY[zone]);
-    END IF;
-
-    IF current_group.id IS NULL THEN
-        INSERT INTO vmotter.vks_worker_groups(cluster_id,project_id,name,subnet_id,release_id,template_id,
-            template_revision,desired_count,vcpus,memory_mib,root_disk_gib,data_disk_gib)
-        VALUES (cluster,project,group_name,subnet,release,template,template_rev,workers,
-                sizing.vcpus,sizing.memory_mib,sizing.root_disk_gib,sizing.data_disk_gib)
-        RETURNING * INTO current_group;
-    ELSE
-        UPDATE vmotter.vks_worker_groups g SET desired_count=workers,revision=g.revision+1
-        WHERE g.id=current_group.id RETURNING * INTO current_group;
-    END IF;
-
-    FOR i IN 1..delta LOOP
-        worker := gen_random_uuid();
-        port := vmotter.reserve_vm_address(subnet,worker);
-        IF port IS NULL THEN
-            RAISE EXCEPTION 'VKS worker subnet has no available address' USING ERRCODE = 'P7403';
-        END IF;
-        INSERT INTO vmotter.vks_worker_reservations(id,group_id,project_id,port_id)
-        VALUES (worker,current_group.id,project,port);
-    END LOOP;
-    RETURN QUERY SELECT current_group.id,current_group.revision;
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION vmotter.protect_vks_worker_port()
-RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF NEW.released_at IS DISTINCT FROM OLD.released_at
-        AND EXISTS (SELECT 1 FROM vmotter.vks_worker_reservations r WHERE r.port_id=OLD.id AND r.state<>'released') THEN
-        RAISE EXCEPTION 'VKS worker reservation still holds this port' USING ERRCODE = '23514';
-    END IF;
-    RETURN NEW;
-END;
-$$;
-DROP TRIGGER IF EXISTS protect_vks_worker_port ON vmotter.network_ports;
-CREATE TRIGGER protect_vks_worker_port
-    BEFORE UPDATE OF released_at,withdrawn_at ON vmotter.network_ports
-    FOR EACH ROW EXECUTE FUNCTION vmotter.protect_vks_worker_port();
 -- vmotter-query: postgresql/079_vks_worker_vm_jobs.sql
 ALTER TABLE vmotter.jobs
     ADD COLUMN IF NOT EXISTS managed_vks_worker_id uuid UNIQUE REFERENCES vmotter.vks_worker_reservations(id)
@@ -1633,6 +1324,10 @@ BEGIN
     RETURN NEW;
 END;
 $$;
+DROP TRIGGER IF EXISTS protect_vks_worker_port ON vmotter.network_ports;
+CREATE TRIGGER protect_vks_worker_port
+    BEFORE UPDATE OF released_at,withdrawn_at ON vmotter.network_ports
+    FOR EACH ROW EXECUTE FUNCTION vmotter.protect_vks_worker_port();
 
 -- All callers lock the cluster and the group before selecting victims.
 CREATE OR REPLACE FUNCTION vmotter.plan_vks_worker_retirement(
@@ -1803,64 +1498,6 @@ BEGIN
     RETURN op_id;
 END;
 $$;
-
-CREATE OR REPLACE FUNCTION vmotter.advance_vks_retirement_ledger()
-RETURNS void LANGUAGE plpgsql AS $$
-BEGIN
-    PERFORM 1 FROM vmotter.vks_quota_policies p WHERE p.scope='global' AND p.target='' FOR UPDATE;
-    IF NOT FOUND THEN RETURN; END IF;
-
-    UPDATE vmotter.vks_worker_retirements t
-    SET phase=CASE WHEN j.status='failed' THEN 'inspect_vm' ELSE 'awaiting_drain' END,updated_at=now()
-    FROM vmotter.jobs j, vmotter.vks_clusters c
-    WHERE t.phase='awaiting_provisioning' AND t.reservation_id=j.managed_vks_worker_id
-      AND c.id=t.cluster_id AND c.generation=t.cluster_generation
-      AND j.status IN ('succeeded','failed');
-
-    WITH proven AS (
-        SELECT t.reservation_id
-        FROM vmotter.vks_worker_retirements t
-        JOIN vmotter.vks_clusters c ON c.id=t.cluster_id AND c.generation=t.cluster_generation
-        JOIN vmotter.vks_worker_reservations r ON r.id=t.reservation_id AND r.state='reclaiming'
-        JOIN vmotter.network_ports p ON p.id=r.port_id
-        WHERE t.phase='awaiting_port' AND p.released_at IS NOT NULL
-          AND (NOT p.edge_withdrawal_required OR p.edge_withdrawn_at >= p.withdrawn_at)
-          AND NOT EXISTS (SELECT 1 FROM vmotter.network_port_bindings b WHERE b.port_id=p.id)
-          AND NOT EXISTS (SELECT 1 FROM vmotter.jobs j WHERE j.network_port_id=p.id AND j.deletion_state IS DISTINCT FROM 'deleted')
-        FOR UPDATE OF t,r,p
-    ), released AS (
-        UPDATE vmotter.vks_worker_reservations r SET state='released' FROM proven
-        WHERE r.id=proven.reservation_id RETURNING r.id
-    )
-    UPDATE vmotter.vks_worker_retirements t SET phase='released',updated_at=now()
-    FROM released WHERE t.reservation_id=released.id;
-
-    UPDATE vmotter.vks_worker_groups g SET retired_at=now()
-    WHERE g.retired_at IS NULL AND g.retirement_requested_at IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM vmotter.vks_worker_reservations r WHERE r.group_id=g.id AND r.state<>'released');
-
-    -- Retain all cluster claims during full teardown. For a live cluster,
-    -- return only worker-only zones whose last reservation was recovered.
-    WITH empty_zone AS (
-        SELECT p.cluster_id,p.zone_id
-        FROM vmotter.vks_cluster_placements p JOIN vmotter.vks_clusters c ON c.id=p.cluster_id
-        JOIN vmotter.vks_control_plane_reservations master ON master.cluster_id=c.id
-        JOIN vmotter.vks_control_plane_hosts h ON h.id=master.host_id
-        WHERE c.desired_state='present' AND p.zone_id<>h.zone_id
-            AND NOT EXISTS (
-                SELECT 1 FROM vmotter.vks_worker_groups g
-                JOIN vmotter.subnets s ON s.id=g.subnet_id
-                JOIN vmotter.vks_worker_reservations r ON r.group_id=g.id
-                WHERE g.cluster_id=c.id AND s.zone_id=p.zone_id AND r.state<>'released'
-            )
-    ), withdrawn AS (
-        DELETE FROM vmotter.vks_cluster_placements p USING empty_zone z
-        WHERE p.cluster_id=z.cluster_id AND p.zone_id=z.zone_id RETURNING p.cluster_id,p.zone_id
-    )
-    DELETE FROM vmotter.vks_quota_claims q USING withdrawn w
-    WHERE q.cluster_id=w.cluster_id AND q.scope='zone' AND q.target=w.zone_id::text;
-END;
-$$;
 -- vmotter-query: postgresql/084_vks_worker_drain.sql
 ALTER TABLE vmotter.vks_worker_retirements
     ADD COLUMN IF NOT EXISTS node_drained_at timestamptz,
@@ -1868,34 +1505,6 @@ ALTER TABLE vmotter.vks_worker_retirements
     ADD COLUMN IF NOT EXISTS node_removed_at timestamptz,
     ADD COLUMN IF NOT EXISTS edge_checked_at timestamptz,
     ADD COLUMN IF NOT EXISTS blocked_reason text;
-
--- A drain offer must be confirmed on the currently applied Edge generation.
--- Refuse to delete with a stale report, or while the address is still routed.
-CREATE OR REPLACE VIEW vmotter.ready_vks_worker_deletions AS
-SELECT j.id,j.created_at
-FROM vmotter.jobs j
-JOIN vmotter.vks_worker_reservations r ON r.id=j.managed_vks_worker_id AND r.project_id=j.project_id
-JOIN vmotter.vks_worker_retirements t ON t.reservation_id=r.id AND t.phase='awaiting_drain'
-JOIN vmotter.vks_clusters c ON c.id=t.cluster_id AND c.generation=t.cluster_generation
-JOIN vmotter.network_ports p ON p.id=r.port_id AND p.id=j.network_port_id
-CROSS JOIN vmotter.edge_policy e
-LEFT JOIN vmotter.gateway_applied gateway ON gateway.id AND gateway.generation=e.generation
-WHERE e.id AND c.desired_state='present' AND j.status='succeeded' AND j.deletion_edge_generation IS NOT NULL
-  AND (j.deletion_state IN ('queued','running')
-       OR (j.deletion_state='failed' AND j.last_finished_at<now()-interval '60 seconds'))
-  AND r.node_uid IS NOT NULL AND r.join_token_id IS NULL
-  AND (
-      (p.withdrawn_at IS NOT NULL AND t.node_drained_at IS NOT NULL AND t.vm_removed_at IS NOT NULL AND t.node_removed_at IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM vmotter.network_port_bindings b WHERE b.port_id=p.id))
-      OR
-      (p.withdrawn_at IS NULL AND e.generation>=j.deletion_edge_generation AND e.status->>'applied'='true'
-       AND p.id=ANY(gateway.drained_ports) AND gateway.complete_until>extract(epoch FROM clock_timestamp())
-       AND NOT EXISTS (
-           SELECT 1 FROM jsonb_each(gateway.routes) AS route
-           CROSS JOIN LATERAL jsonb_array_elements_text(route.value->'targets') AS target(socket)
-           WHERE split_part(target.socket,':',1)=host(p.address)
-       ))
-  );
 -- vmotter-query: postgresql/085_vks_api_drain.sql
 ALTER TABLE vmotter.vks_cluster_operations
     ADD COLUMN IF NOT EXISTS api_drained_at timestamptz,
@@ -1953,15 +1562,6 @@ WHERE op.credentials_retired_at IS NULL;
 ALTER TABLE vmotter.vks_cluster_operations
     ADD COLUMN IF NOT EXISTS backup_verified_at timestamptz,
     ADD COLUMN IF NOT EXISTS backup_evidence jsonb;
-
-CREATE OR REPLACE VIEW vmotter.vks_retirement_preflight_work AS
-SELECT deletion_id,work FROM vmotter.vks_credential_retirement_work
-UNION ALL
-SELECT w.deletion_id,(w.work-'retire_credentials')
-    || jsonb_build_object('backup',w.work->'retire_credentials')
-FROM vmotter.vks_retirement_preflight_hosts w
-JOIN vmotter.vks_cluster_operations op ON op.id=w.deletion_id
-WHERE op.credentials_retired_at IS NOT NULL AND op.backup_verified_at IS NULL;
 -- vmotter-query: postgresql/088_vks_cluster_worker_reclamation.sql
 -- The installation generation identifies the physical Master even after the
 -- desired-state generation changes to fence further placement and issuance.
@@ -1975,33 +1575,6 @@ FROM vmotter.vks_cluster_operations op
 JOIN vmotter.vks_retirement_preflight_hosts host ON host.deletion_id=op.id
 WHERE op.credentials_retired_at IS NOT NULL AND op.backup_verified_at IS NOT NULL
   AND op.backup_evidence IS NOT NULL;
-
-CREATE OR REPLACE VIEW vmotter.ready_vks_worker_deletions AS
-SELECT j.id,j.created_at
-FROM vmotter.jobs j
-JOIN vmotter.vks_worker_reservations r ON r.id=j.managed_vks_worker_id AND r.project_id=j.project_id
-JOIN vmotter.vks_worker_retirements t ON t.reservation_id=r.id AND t.phase='awaiting_drain'
-JOIN vmotter.vks_worker_retirement_scope c ON c.cluster_id=t.cluster_id AND c.generation=t.cluster_generation
-JOIN vmotter.network_ports p ON p.id=r.port_id AND p.id=j.network_port_id
-CROSS JOIN vmotter.edge_policy e
-LEFT JOIN vmotter.gateway_applied gateway ON gateway.id AND gateway.generation=e.generation
-WHERE e.id AND j.status='succeeded' AND j.deletion_edge_generation IS NOT NULL
-  AND (j.deletion_state IN ('queued','running')
-       OR (j.deletion_state='failed' AND j.last_finished_at<now()-interval '60 seconds'))
-  AND r.node_uid IS NOT NULL AND r.join_token_id IS NULL
-  AND (
-      (p.withdrawn_at IS NOT NULL AND t.node_drained_at IS NOT NULL AND t.vm_removed_at IS NOT NULL AND t.node_removed_at IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM vmotter.network_port_bindings b WHERE b.port_id=p.id))
-      OR
-      (p.withdrawn_at IS NULL AND e.generation>=j.deletion_edge_generation AND e.status->>'applied'='true'
-       AND p.id=ANY(gateway.drained_ports) AND gateway.complete_until>extract(epoch FROM clock_timestamp())
-       AND NOT EXISTS (
-           SELECT 1 FROM jsonb_each(gateway.routes) AS route
-           CROSS JOIN LATERAL jsonb_array_elements_text(route.value->'targets') AS target(socket)
-           WHERE split_part(target.socket,':',1)=host(p.address)
-       ))
-  );
-
 -- Resource recovery begins with a verified, fully drained worker inventory.
 -- A port that remains reserved, or a worker with unknown ownership, holds this gate.
 CREATE OR REPLACE VIEW vmotter.vks_reclaimed_cluster_workers AS
@@ -2298,6 +1871,8 @@ CREATE TRIGGER remember_vks_worker_join_intent
     BEFORE INSERT OR UPDATE OF join_token_id,node_uid,join_may_have_started ON vmotter.vks_worker_reservations
     FOR EACH ROW EXECUTE FUNCTION vmotter.remember_vks_worker_join_intent();
 
+-- A drain offer must be confirmed on the currently applied Edge generation.
+-- Refuse to delete with a stale report, or while the address is still routed.
 CREATE OR REPLACE VIEW vmotter.ready_vks_worker_deletions AS
 SELECT j.id,j.created_at
 FROM vmotter.jobs j
