@@ -265,6 +265,11 @@ pub(super) fn run_claim(app: &App, runtime: &runtime::Handle, claim: jobs::JobCl
         ))?;
         if let Some(attachment) = &attachment {
             managed_network::bind(client, attachment, &result)?;
+            // Managed join checks both leases before issuing a bootstrap token.
+            // Save the VM identity and release the subnet lock while Edge catches up.
+            if managed_digest.is_some() {
+                return Ok(result);
+            }
             let worker = app
                 .config
                 .workers

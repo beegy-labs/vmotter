@@ -39,6 +39,13 @@ impl std::fmt::Display for GuestBootstrapExit {
 
 impl std::error::Error for GuestBootstrapExit {}
 
+fn worker_script(body: &str) -> String {
+    format!(
+        "sudo -n flock -w 5 /run/vmotter-kubeadm.lock /bin/sh -c '{}'",
+        body.replace('\'', "'\"'\"'"),
+    )
+}
+
 fn spawn_guest_stdin(command: &mut Command, script: &str) -> std::io::Result<tokio::process::Child> {
     command
         .arg(script)
@@ -305,6 +312,25 @@ impl Access {
         Ok(address)
     }
 
+    pub(crate) async fn prepare_worker_network(
+        &self,
+        target: &Target,
+        management_mac: &str,
+        data_mac: &str,
+        data_ip: Ipv4Addr,
+    ) -> Result<()> {
+        ensure!(
+            [management_mac, data_mac].iter().all(|mac| mac.len() == 17
+                && mac.split(':').all(|octet| octet.len() == 2 && octet.bytes().all(|b| b.is_ascii_hexdigit()))),
+            "invalid worker network identity"
+        );
+        let input = format!("{management_mac}\n{}\n{data_mac}\n{data_ip}\n", target.ip);
+        let script = worker_script(include_str!("guest_worker_network.sh"));
+        self.worker_bootstrap(target, &script, input.as_bytes(), 20)
+            .await
+            .context("worker network does not yet match the reserved interfaces")
+    }
+
     pub(crate) async fn check_worker_management_routes(
         &self,
         target: &Target,
@@ -492,11 +518,7 @@ impl Access {
                 && ca_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "invalid worker bootstrap identity"
         );
-        let body = include_str!("guest_worker_join.sh");
-        let script = format!(
-            "sudo -n flock -w 5 /run/vmotter-kubeadm.lock /bin/sh -c '{}'",
-            body.replace('\'', "'\"'\"'"),
-        );
+        let script = worker_script(include_str!("guest_worker_join.sh"));
         let mut input = format!("{name}\n{}\n{}\n", target.id, ca_sha256.to_ascii_lowercase())
             .into_bytes();
         input.extend_from_slice(config);
@@ -702,4 +724,64 @@ Match User ubuntu
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn managed_worker_repairs_only_the_seeded_data_device() -> Result<()> {
+    use std::process::Command;
+    let root = tempfile::tempdir()?;
+    let write = |path: &str, value: &str| -> Result<()> {
+        let file = root.path().join(path);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, value)?;
+        Ok(())
+    };
+    write("sys/class/net/management0/address", "0a:11:22:33:44:55")?;
+    write("sys/class/net/ens2/address", "02:11:22:33:44:55")?;
+    write("sys/class/net/ens2/mtu", "1500")?;
+    write("run/cloud-init/result.json", "{}")?;
+    write(
+        "run/systemd/network/10-netplan-data.network",
+        "PermanentMACAddress=02:11:22:33:44:55\nName=data0\nMTUBytes=1450\n",
+    )?;
+    let script = include_str!("guest_worker_network.sh")
+        .replace("/sys/", "./sys/")
+        .replace("/run/", "./run/")
+        .replace("/etc/", "./etc/");
+    let run = |data_mac: &str, data_address: &str| -> Result<bool> {
+        let mock = r#"
+            ip() {
+                case "$*" in
+                    '-o -4 address show dev management0 scope global') echo '1: management0 inet 10.1.0.4/24' ;;
+                    '-o -4 address show dev ens2 scope global'|'-o -4 address show dev data0 scope global') echo '2: data inet 10.2.0.4/24' ;;
+                    'link set dev ens2 down') touch changed ;;
+                    'link set dev ens2 name data0 mtu 1450') mv sys/class/net/ens2 sys/class/net/data0 ;;
+                    'link set dev data0 up') : ;;
+                    *) exit 2 ;;
+                esac
+            }
+            networkctl() {
+                test "$*" = 'reconfigure data0'
+                echo 1450 > sys/class/net/data0/mtu
+            }
+        "#;
+        let input = format!("0a:11:22:33:44:55\n10.1.0.4\n{data_mac}\n{data_address}\n");
+        Ok(Command::new("sh")
+            .current_dir(root.path())
+            .args(["-c", &format!("{mock}\n(\n{script}\n) <<'INPUT'\n{input}INPUT")])
+            .status()?
+            .success())
+    };
+    let mac = "02:11:22:33:44:55";
+    assert!(!run("02:aa:bb:cc:dd:ee", "10.2.0.4")?);
+    assert!(!run(mac, "10.2.0.9")?);
+    write("etc/kubernetes/kubelet.conf", "occupied")?;
+    assert!(!run(mac, "10.2.0.4")?);
+    assert!(!root.path().join("changed").exists());
+    fs::remove_file(root.path().join("etc/kubernetes/kubelet.conf"))?;
+    assert!(run(mac, "10.2.0.4")?);
+    assert!(root.path().join("changed").exists());
+    assert!(run(mac, "10.2.0.4")?);
+    Ok(())
 }

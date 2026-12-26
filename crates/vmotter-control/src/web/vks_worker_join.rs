@@ -60,6 +60,8 @@ struct Candidate {
     target: ssh::Target,
     subnet: Uuid,
     port: Uuid,
+    management_mac: String,
+    data_mac: String,
     data_ip: Ipv4Addr,
     ca: String,
     previous_token: Option<String>,
@@ -122,7 +124,8 @@ impl Candidate {
                AND b.vm_id=$6 AND j.result->>'id'=$6::uuid::text AND j.status='succeeded' AND j.deletion_state IS NULL
                AND r.state='joining' AND NOT EXISTS (SELECT 1 FROM vmotter.vks_worker_retirements t WHERE t.reservation_id=r.id)
                AND r.join_token_id IS NOT DISTINCT FROM $7 AND p.released_at IS NULL
-               AND p.withdrawn_at IS NULL AND g.retired_at IS NULL AND h.state='eligible'
+               AND p.withdrawn_at IS NULL AND g.retired_at IS NULL AND g.retirement_requested_at IS NULL
+               AND g.subnet_id=p.subnet_id AND h.state='eligible'
                AND c.desired_state='present' AND c.observed_state='ready' AND c.control_plane_ca_fingerprint=$8
              FOR UPDATE OF r,c,h,g,j,p,b",
             &[&self.id,&self.master.cluster_id,&self.master.generation,&self.master.host_id,
@@ -140,7 +143,7 @@ fn candidate(
         "SELECT r.id,j.name,j.result,p.subnet_id,p.id,host(p.address),c.control_plane_ca_fingerprint,
                 r.join_token_id,r.join_retry_after<=now(),
                 o.id,c.id,c.project_id,c.generation,c.vpc_id,h.id,h.machine_id,host(h.management_address),
-                h.host_key_fingerprint,c.kubernetes_version,h.revision,o.attempts
+                h.host_key_fingerprint,c.kubernetes_version,h.revision,o.attempts,p.mac::text
          FROM vmotter.vks_worker_reservations r
          JOIN vmotter.jobs j ON j.managed_vks_worker_id=r.id AND j.id=r.id AND j.project_id=r.project_id
          JOIN vmotter.vks_worker_groups g ON g.id=r.group_id AND g.project_id=r.project_id
@@ -154,7 +157,8 @@ fn candidate(
          JOIN vmotter.subnets s ON s.id=p.subnet_id AND s.vpc_id=c.vpc_id
          WHERE r.state='joining' AND NOT EXISTS (SELECT 1 FROM vmotter.vks_worker_retirements t WHERE t.reservation_id=r.id)
            AND j.status='succeeded' AND j.deletion_state IS NULL
-           AND g.retired_at IS NULL AND h.state='eligible' AND b.vm_id::text=j.result->>'id'
+           AND g.retired_at IS NULL AND g.retirement_requested_at IS NULL AND h.state='eligible'
+           AND b.vm_id::text=j.result->>'id' AND g.subnet_id=p.subnet_id
            AND p.released_at IS NULL AND p.withdrawn_at IS NULL AND s.id=ANY($1)
            AND c.desired_state='present' AND c.observed_state='ready' AND c.control_plane_ca_fingerprint IS NOT NULL
          ORDER BY r.join_checked_at NULLS FIRST,r.id LIMIT 1",
@@ -190,6 +194,8 @@ fn candidate(
         },
         subnet: row.get(3),
         port: row.get(4),
+        management_mac: mac.to_ascii_lowercase(),
+        data_mac: row.get(21),
         data_ip: row.get::<_, String>(5).parse()?,
         ca: row.get(6),
         previous_token: row.get(7),
@@ -251,17 +257,11 @@ pub(super) fn tick(app: &App, runtime: &runtime::Handle) -> Result<()> {
     if !work.retry_due {
         return Ok(());
     }
-    ensure!(
-        crate::edge::managed_lease_confirmed(work.port)?,
-        "worker data lease is not confirmed"
-    );
     let _permit = runtime.block_on(access.slots.clone().acquire_owned())?;
     runtime.block_on(async {
-        ensure!(
-            access.worker_node_ip(&work.target, "management0").await? == work.target.ip
-                && access.worker_node_ip(&work.target, "data0").await? == work.data_ip,
-            "worker network differs from inventory"
-        );
+        access
+            .prepare_worker_network(&work.target, &work.management_mac, &work.data_mac, work.data_ip)
+            .await?;
         access
             .check_worker_management_routes(
                 &work.target,
@@ -270,6 +270,12 @@ pub(super) fn tick(app: &App, runtime: &runtime::Handle) -> Result<()> {
             )
             .await
     })?;
+    // The guest may first need to apply its seeded profile to obtain DHCP.
+    // Never issue a join token until Edge has independently confirmed the lease.
+    ensure!(
+        crate::edge::managed_lease_confirmed(work.port)?,
+        "worker data lease is not confirmed"
+    );
     let token_id = Uuid::new_v4().simple().to_string()[..6].to_owned();
     {
         let mut tx = db.transaction()?;
@@ -423,14 +429,22 @@ pub(super) fn verify_saved_join(
     );
     let vm = Uuid::new_v4();
     let mac = "02:12:23:34:45:56";
-    let result = serde_json::json!({"id":vm,"ssh_host_key":key,"management_mac":mac});
+    let port = db.query_one(
+        "SELECT p.id,p.mac::text,r.fleet_host_id FROM vmotter.vks_worker_reservations r
+         JOIN vmotter.network_ports p ON p.id=r.port_id WHERE r.id=$1",
+        &[&reservation],
+    )?;
+    let host: Uuid = port.get(2);
+    let result = serde_json::json!({
+        "id":vm, "ssh_host_key":key, "management_mac":mac, "private_mac":port.get::<_,String>(1)
+    });
     db.execute(
         "UPDATE vmotter.jobs SET result=$2 WHERE id=$1",
         &[&reservation, &result],
     )?;
     db.execute("INSERT INTO vmotter.network_port_bindings(port_id,host_id,vm_id,bridge,tap)
-                SELECT port_id,fleet_host_id,$2,'vmo_test','vmt_test' FROM vmotter.vks_worker_reservations WHERE id=$1",
-        &[&reservation,&vm])?;
+                SELECT port_id,fleet_host_id,$2,'vmo_test',$3 FROM vmotter.vks_worker_reservations WHERE id=$1",
+        &[&reservation,&vm,&managed_network::tap(port.get(0))])?;
     let leases = tempfile::NamedTempFile::new()?;
     fs::write(
         leases.path(),
@@ -443,10 +457,41 @@ pub(super) fn verify_saved_join(
     let work = candidate(db, leases.path(), &[subnet])?.context("expected joining worker")?;
     assert_eq!(work.id, reservation);
     assert_eq!(work.target.id, vm);
+    assert_eq!(work.data_mac, port.get::<_, String>(1));
+    assert_eq!(work.management_mac, mac);
+    let check_link = |tx: &mut postgres::Transaction<'_>| {
+        managed_network::inactive_worker(tx, subnet, host, "vmo_test")
+    };
+    {
+        let mut tx = db.transaction()?;
+        assert!(check_link(&mut tx)?.is_none());
+        tx.execute(
+            "INSERT INTO vmotter.network_port_evidence(binding_id,state,observed_at)
+             SELECT id,'inactive',now() FROM vmotter.network_port_bindings WHERE port_id=$1",
+            &[&work.port],
+        )?;
+        assert_eq!(check_link(&mut tx)?, Some((work.name.clone(), vm)));
+        assert!(managed_network::inactive_worker(&mut tx, subnet, host, "vmo_other")?.is_none());
+        tx.commit()?;
+    }
     let node = Uuid::new_v4();
     record_node(db, &work, node, false)?;
     assert!(record_node(db, &work, Uuid::new_v4(), true).is_err());
     record_node(db, &work, node, true)?;
+    {
+        let mut tx = db.transaction()?;
+        assert_eq!(check_link(&mut tx)?, Some((work.name.clone(), vm)));
+        tx.execute("UPDATE vmotter.network_port_evidence SET observed_at=now()-interval '2 minutes'", &[])?;
+        assert!(check_link(&mut tx)?.is_none());
+        for state in ["connected", "unknown", "missing", "mismatch"] {
+            tx.execute("UPDATE vmotter.network_port_evidence SET state=$1,observed_at=now()", &[&state])?;
+            assert!(check_link(&mut tx)?.is_none());
+        }
+        tx.execute("UPDATE vmotter.network_port_evidence SET state='inactive'", &[])?;
+        tx.execute("UPDATE vmotter.network_port_bindings SET node_uid=gen_random_uuid() WHERE port_id=$1", &[&work.port])?;
+        assert!(check_link(&mut tx)?.is_none());
+        tx.rollback()?;
+    }
     let row = db.query_one(
         "SELECT r.node_uid,r.state,j.worker_node_ready FROM vmotter.vks_worker_reservations r
          JOIN vmotter.jobs j ON j.id=r.id WHERE r.id=$1",

@@ -425,6 +425,43 @@ pub(super) async fn gateway_port(app: &App, subnet: Uuid) -> Option<u16> {
     super::project_gateway::verified_node_port(app, subnet).await.ok()
 }
 
+// Persistent bridge links boot disconnected. Repair one freshly observed
+// inactive worker per pass, only after installing the current bridge policy.
+pub(super) fn inactive_worker(
+    tx: &mut Transaction<'_>,
+    subnet: Uuid,
+    host: Uuid,
+    bridge: &str,
+) -> Result<Option<(String, Uuid)>> {
+    let row = tx.query_opt(
+        "SELECT j.name,b.vm_id,p.id,b.tap
+         FROM vmotter.network_port_evidence e
+         JOIN vmotter.network_port_bindings b ON b.id=e.binding_id
+         JOIN vmotter.network_ports p ON p.id=b.port_id
+         JOIN vmotter.vks_worker_reservations r ON r.port_id=p.id AND r.fleet_host_id=b.host_id
+         JOIN vmotter.jobs j ON j.id=r.id AND j.managed_vks_worker_id=r.id
+             AND j.project_id=r.project_id AND j.network_port_id=p.id
+         JOIN vmotter.fleet_hosts h ON h.id=b.host_id AND h.worker_name=j.host
+         JOIN vmotter.vks_worker_groups g ON g.id=r.group_id AND g.project_id=r.project_id
+         JOIN vmotter.vks_clusters c ON c.id=g.cluster_id AND c.project_id=g.project_id
+         JOIN vmotter.subnets s ON s.id=p.subnet_id AND s.vpc_id=c.vpc_id
+         WHERE p.subnet_id=$1 AND g.subnet_id=$1 AND b.host_id=$2 AND b.bridge=$3
+           AND p.withdrawn_at IS NULL AND p.released_at IS NULL
+           AND e.state='inactive' AND e.observed_at BETWEEN now()-interval '90 seconds' AND now()
+           AND j.status='succeeded' AND j.deletion_state IS NULL AND b.vm_id::text=j.result->>'id'
+           AND p.mac::text=lower(j.result->>'private_mac')
+           AND b.node_uid IS NOT DISTINCT FROM r.node_uid
+           AND (b.cluster_id IS NULL OR b.cluster_id=c.id::text)
+           AND r.state IN ('joining','ready') AND g.retired_at IS NULL AND g.retirement_requested_at IS NULL
+           AND c.kind='managed' AND c.desired_state='present' AND c.observed_state='ready'
+           AND NOT EXISTS (SELECT 1 FROM vmotter.vks_worker_retirements t WHERE t.reservation_id=r.id)
+         ORDER BY random() LIMIT 1 FOR NO KEY UPDATE OF r,j,p,b SKIP LOCKED",
+        &[&subnet, &host, &bridge],
+    )?;
+    Ok(row.filter(|r| r.get::<_, &str>(3) == tap(r.get(2)))
+        .map(|r| (r.get(0), r.get(1))))
+}
+
 pub(super) async fn reconcile(app: App) {
     let aliases = app.config.managed_vks_executor.as_ref()
         .is_some_and(|settings| !settings.web_alias_edge_addresses.is_empty());
@@ -472,6 +509,15 @@ pub(super) async fn reconcile(app: App) {
                        AND t.node_port=applied.port AND t.observed_until>=applied.until",
                     &[&subnet,&applied["gateway_ports"],&attached.host],
                 )?;
+                if config.managed_vks_executor.as_ref().is_some_and(|s| s.worker_subnets.contains(&subnet))
+                    && vks_worker(&config, subnet) == Some(job.host.as_str())
+                {
+                    let mut tx = db.transaction()?;
+                    if let Some((name, vm)) = inactive_worker(&mut tx, subnet, attached.host, &attached.config.bridge)? {
+                        runtime.block_on(ensure_worker_running(&config, worker, &name, vm))?;
+                    }
+                    tx.commit()?;
+                }
                 Ok(())
             }).await;
             match result {
