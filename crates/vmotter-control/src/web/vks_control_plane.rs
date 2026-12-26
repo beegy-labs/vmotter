@@ -1446,7 +1446,7 @@ mod worker_tests {
             let hostname = format!("vks-{}.{suffix}",cluster.simple());
             db.execute("UPDATE vmotter.vks_clusters SET web_hostname=$2 WHERE id=$1",&[&cluster,&hostname])?;
             let port = db.query_one(
-                "SELECT p.id,host(p.address),p.mac::text,b.host_id,b.tap FROM vmotter.vks_worker_reservations r
+                "SELECT p.id,host(p.address),p.mac::text,b.host_id,b.tap,b.node_uid,b.vm_id FROM vmotter.vks_worker_reservations r
                  JOIN vmotter.network_ports p ON p.id=r.port_id JOIN vmotter.network_port_bindings b ON b.port_id=p.id
                  WHERE r.id=$1",&[&reservation],
             )?;
@@ -1457,11 +1457,16 @@ mod worker_tests {
                 "managed_leases":[{"subnet":subnet,"address":port.get::<_,String>(1),
                     "mac":port.get::<_,String>(2),"expires_at":now+120}]
             }))?,false,false,None,&[subnet].into())?;
-            db.execute(
-                "INSERT INTO vmotter.vks_web_targets(port_id,cluster_id,generation,vm_id,node_uid,node_port,observed_until)
-                 SELECT port_id,$2,1,vm_id,node_uid,31872,$3 FROM vmotter.network_port_bindings WHERE port_id=$1",
-                &[&port_id,&cluster,&i64::try_from(now+45)?],
+            let proof = json!({
+                "uid": port.get::<_, Uuid>(5),
+                "vm_id": port.get::<_, Uuid>(6),
+                "subnet_id": subnet,
+            });
+            let mut tx = db.transaction()?;
+            super::super::vks_web::reconcile_gateway(
+                &mut tx, cluster, 31872, &json!([proof, proof]), &[subnet],
             )?;
+            tx.commit()?;
             let settings: crate::vks::managed_execution::Settings = serde_json::from_value(json!({
                 "helper":"/unused","api_suffix":"api.example.net","web_suffix":suffix,"worker_subnets":[subnet]
             }))?;

@@ -134,27 +134,38 @@ async fn refresh(settings: &Settings) -> Result<()> {
             tx.commit()?;
             return Ok(());
         };
-        tx.execute("UPDATE vmotter.vks_web_targets SET observed_until=0 WHERE cluster_id=$1",&[&cluster])?;
-        tx.execute(
-            "INSERT INTO vmotter.vks_web_targets(port_id,cluster_id,generation,vm_id,node_uid,node_port,observed_until)
-             SELECT DISTINCT i.port_id,i.cluster_id,i.generation,i.vm_id,i.node_uid,$2,
-                least(i.expires_at,floor(extract(epoch FROM clock_timestamp()))::bigint+45)
-             FROM vmotter.vks_web_inventory i
-             JOIN jsonb_to_recordset($3::jsonb) AS n(uid uuid,vm_id uuid,subnet_id uuid)
-               ON n.uid=i.node_uid AND n.vm_id=i.vm_id AND n.subnet_id=i.subnet_id
-             WHERE i.cluster_id=$1 AND i.subnet_id=ANY($4)
-             ON CONFLICT (port_id) DO UPDATE SET generation=excluded.generation,vm_id=excluded.vm_id,node_uid=excluded.node_uid,
-                node_port=excluded.node_port,observed_until=excluded.observed_until,
-                bridge_until=CASE WHEN (vmotter.vks_web_targets.generation,vmotter.vks_web_targets.vm_id,
-                    vmotter.vks_web_targets.node_uid,vmotter.vks_web_targets.node_port)
-                  =(excluded.generation,excluded.vm_id,excluded.node_uid,excluded.node_port)
-                  THEN vmotter.vks_web_targets.bridge_until ELSE 0 END
-             WHERE vmotter.vks_web_targets.cluster_id=excluded.cluster_id",
-            &[&cluster,&node_port,&workers,&subnets],
-        )?;
+        reconcile_gateway(&mut tx, cluster, node_port, &workers, &subnets)?;
         tx.commit()?;
         Ok(())
     }).await??;
+    Ok(())
+}
+
+pub(super) fn reconcile_gateway(
+    tx: &mut postgres::Transaction<'_>,
+    cluster: Uuid,
+    node_port: i32,
+    workers: &Value,
+    subnets: &[Uuid],
+) -> Result<()> {
+    tx.execute("UPDATE vmotter.vks_web_targets SET observed_until=0 WHERE cluster_id=$1",&[&cluster])?;
+    tx.execute(
+        "INSERT INTO vmotter.vks_web_targets(port_id,cluster_id,generation,vm_id,node_uid,node_port,observed_until)
+         SELECT DISTINCT i.port_id,i.cluster_id,i.generation,i.vm_id,i.node_uid,$2::integer,
+            least(i.expires_at,floor(extract(epoch FROM clock_timestamp()))::bigint+45)
+         FROM vmotter.vks_web_inventory i
+         JOIN jsonb_to_recordset($3::jsonb) AS n(uid uuid,vm_id uuid,subnet_id uuid)
+           ON n.uid=i.node_uid AND n.vm_id=i.vm_id AND n.subnet_id=i.subnet_id
+         WHERE i.cluster_id=$1 AND i.subnet_id=ANY($4)
+         ON CONFLICT (port_id) DO UPDATE SET generation=excluded.generation,vm_id=excluded.vm_id,node_uid=excluded.node_uid,
+            node_port=excluded.node_port,observed_until=excluded.observed_until,
+            bridge_until=CASE WHEN (vmotter.vks_web_targets.generation,vmotter.vks_web_targets.vm_id,
+                vmotter.vks_web_targets.node_uid,vmotter.vks_web_targets.node_port)
+              =(excluded.generation,excluded.vm_id,excluded.node_uid,excluded.node_port)
+              THEN vmotter.vks_web_targets.bridge_until ELSE 0 END
+         WHERE vmotter.vks_web_targets.cluster_id=excluded.cluster_id",
+        &[&cluster, &node_port, workers, &subnets],
+    )?;
     Ok(())
 }
 
