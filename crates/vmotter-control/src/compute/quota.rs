@@ -34,9 +34,7 @@ impl std::error::Error for Exceeded {}
 
 pub(crate) fn usage(db: &mut impl GenericClient, project: &str) -> Result<Usage> {
     let row = db.query_one(
-        "SELECT count(*),COALESCE(sum(vcpus),0),COALESCE(sum(memory_mib),0),
-                COALESCE(sum(root_disk_gib::bigint + data_disk_gib),0)::bigint
-         FROM vmotter.project_compute_allocations WHERE project_id=$1",
+        "SELECT instances,vcpus,memory_mib,storage_gib FROM vmotter.project_compute_usage($1)",
         &[&project],
     )?;
     Ok(Usage {
@@ -79,35 +77,20 @@ pub(crate) fn reserve(
     size: VmSize,
 ) -> Result<()> {
     lock(tx, project)?;
-    let limits = limits(tx, project)?;
-    let maximum = [
-        limits.vm_limit,
-        limits.vcpu_limit,
-        limits.memory_mib_limit,
-        limits.storage_gib_limit,
-    ];
-    if maximum.iter().all(Option::is_none)
-        || tx
-            .query_opt(
-                "SELECT id FROM vmotter.jobs WHERE request_id=$1 AND project_id=$2",
-                &[&request, &project],
-            )?
-            .is_some()
-    {
-        return Ok(());
-    }
-    let allocated = usage(tx, project)?;
-    let next = [
-        allocated.instances + 1,
-        allocated.vcpus + i64::from(size.vcpus),
-        allocated.memory_mib + i64::from(size.memory_mib),
-        allocated.storage_gib + i64::from(size.root_disk_gib) + i64::from(size.data_disk_gib),
-    ];
-    if maximum
-        .into_iter()
-        .zip(next)
-        .any(|(limit, total)| limit.is_some_and(|limit| total > limit))
-    {
+    let allowed: bool = tx
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM vmotter.jobs WHERE request_id=$1 AND project_id=$2)
+                OR vmotter.compute_quota_allows($2,1,$3,$4,$5) IS NOT FALSE",
+            &[
+                &request,
+                &project,
+                &i64::from(size.vcpus),
+                &i64::from(size.memory_mib),
+                &(i64::from(size.root_disk_gib) + i64::from(size.data_disk_gib)),
+            ],
+        )?
+        .get(0);
+    if !allowed {
         return Err(Exceeded.into());
     }
     Ok(())
@@ -142,6 +125,44 @@ pub(crate) fn set(tx: &mut Transaction<'_>, project: &str, limits: Limits) -> Re
 mod tests {
     use super::*;
     use crate::jobs::{LaunchOptions, queue_sized_in};
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn compute_budget_distinguishes_no_policy_and_checks_every_dimension() -> Result<()> {
+        crate::storage::initialize()?;
+        let mut db = crate::storage::connect()?;
+        fn check(
+            db: &mut postgres::Client,
+            count: i32,
+            cpu: i64,
+            ram: i64,
+            disk: i64,
+        ) -> Result<Option<bool>> {
+            Ok(db
+                .query_one(
+                    "SELECT vmotter.compute_quota_allows('default',$1,$2,$3,$4)",
+                    &[&count, &cpu, &ram, &disk],
+                )?
+                .get(0))
+        }
+        assert_eq!(check(&mut db, 1, 1, 1024, 24)?, None);
+        db.execute(
+            "INSERT INTO vmotter.project_compute_quotas(project_id,vm_limit,vcpu_limit,memory_mib_limit,storage_gib_limit)
+             VALUES ('default',2,8,8192,248)",
+            &[],
+        )?;
+        assert_eq!(check(&mut db, 2, 4, 4096, 124)?, Some(true));
+        assert_eq!(check(&mut db, 3, 1, 1024, 24)?, Some(false));
+        assert_eq!(check(&mut db, 2, 5, 4096, 124)?, Some(false));
+        assert_eq!(check(&mut db, 2, 4, 5120, 124)?, Some(false));
+        assert_eq!(check(&mut db, 2, 4, 4096, 125)?, Some(false));
+        db.execute(
+            "UPDATE vmotter.project_compute_quotas SET vm_limit=0 WHERE project_id='default'",
+            &[],
+        )?;
+        assert_eq!(check(&mut db, 1, 1, 1024, 24)?, Some(false));
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]

@@ -2,7 +2,7 @@ use super::*;
 use axum::Extension;
 use serde_json::json;
 
-type Failure = (StatusCode, Json<Value>);
+pub(super) type Failure = (StatusCode, Json<Value>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +20,27 @@ pub(super) struct DeleteCluster {
     generation: i64,
     confirm_cluster_id: Uuid,
     preserve_data: bool,
+}
+
+pub(super) async fn remove_node(
+    State(app): State<App>,
+    Path((cluster, node)): Path<(Uuid, Uuid)>,
+    Extension(auth::ProjectScope(project)): Extension<auth::ProjectScope>,
+    principal: Option<Extension<auth::Principal>>,
+) -> Result<StatusCode, Failure> {
+    let actor = verified_actor(&app, principal)?;
+    task::spawn_blocking(move || {
+        crate::storage::connect()
+            .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "retirement_unavailable"))?
+            .query_one(
+                "SELECT * FROM vmotter.retire_vks_nodes($1,$2,$3,NULL,NULL,NULL,NULL,NULL,$4)",
+                &[&actor, &project, &cluster, &node],
+            )
+            .map_err(map_error)?;
+        Ok(StatusCode::ACCEPTED)
+    })
+    .await
+    .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "retirement_unavailable"))?
 }
 
 pub(super) async fn scale_in(
@@ -81,7 +102,7 @@ pub(super) async fn delete_cluster(
     .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE, "retirement_unavailable"))?
 }
 
-fn verified_actor(
+pub(super) fn verified_actor(
     app: &App,
     principal: Option<Extension<auth::Principal>>,
 ) -> Result<Uuid, Failure> {
@@ -105,7 +126,7 @@ fn verified_actor(
     Ok(actor)
 }
 
-fn failure(status: StatusCode, code: &str) -> Failure {
+pub(super) fn failure(status: StatusCode, code: &str) -> Failure {
     (status, Json(json!({"code":code})))
 }
 
@@ -114,6 +135,7 @@ fn map_error(error: postgres::Error) -> Failure {
         Some("42501") => failure(StatusCode::FORBIDDEN, "managed_vks_operator_required"),
         Some("22023") => failure(StatusCode::BAD_REQUEST, "invalid_vks_retirement_request"),
         Some("P7402") => failure(StatusCode::CONFLICT, "vks_retirement_conflict"),
+        Some("P7404") => failure(StatusCode::NOT_FOUND, "vks_node_not_found"),
         Some("P7403") => failure(StatusCode::CONFLICT, "managed_vks_unavailable"),
         _ => failure(StatusCode::SERVICE_UNAVAILABLE, "retirement_unavailable"),
     }
@@ -146,12 +168,9 @@ pub(super) fn advance_ledger() -> Result<()> {
               SELECT 1 FROM vmotter.vks_managed_worker_rollouts rollout
               WHERE rollout.victim=r.id AND rollout.state='draining'
                 AND NOT EXISTS (
-                  SELECT 1 FROM vmotter.vks_worker_reservations replacement
-                  JOIN vmotter.vks_node_observations o ON o.cluster_id=rollout.cluster_id
-                      AND o.generation=rollout.generation AND o.checked_at>now()-interval '90 seconds'
-                  WHERE replacement.id=rollout.replacement AND replacement.state='ready'
-                    AND EXISTS (SELECT 1 FROM jsonb_to_recordset(o.nodes) AS n(uid uuid,ready boolean,master boolean)
-                       WHERE n.uid=replacement.node_uid AND n.ready AND NOT n.master)
+                  SELECT 1 FROM vmotter.vks_node_health n
+                  WHERE n.id=rollout.replacement AND n.group_id=rollout.group_id
+                    AND n.generation=rollout.generation AND n.confirmed_ready
                 )
            )
            AND r.join_token_id IS NULL AND j.status='succeeded' AND j.deletion_state IS NULL
@@ -170,9 +189,8 @@ pub(super) fn advance_ledger() -> Result<()> {
     let now = crate::clock::epoch_seconds()?;
     let block = if policy.references_vm(vm) {
         Some("worker_has_edge_route")
-    } else if !crate::gateway_publication::current(&mut tx, edge.get(0))?
-        .as_ref()
-        .is_some_and(|report| report.ensure_worker_unused(address, now).is_ok())
+    } else if crate::gateway_publication::current(&mut tx, edge.get(0))?
+        .is_none_or(|report| report.ensure_worker_unused(address, now).is_err())
     {
         Some("waiting_for_unused_address_report")
     } else {

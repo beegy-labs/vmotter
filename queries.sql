@@ -1193,6 +1193,28 @@ CREATE OR REPLACE VIEW vmotter.project_compute_allocations AS
     JOIN vmotter.vks_worker_groups g ON g.id=r.group_id AND g.project_id=r.project_id
     WHERE r.state<>'released';
 
+CREATE OR REPLACE FUNCTION vmotter.project_compute_usage(account text)
+RETURNS TABLE (instances bigint, vcpus bigint, memory_mib bigint, storage_gib bigint)
+LANGUAGE sql STABLE AS $$
+    SELECT count(*), coalesce(sum(a.vcpus),0), coalesce(sum(a.memory_mib),0),
+           coalesce(sum(a.root_disk_gib::bigint+a.data_disk_gib),0)::bigint
+    FROM vmotter.project_compute_allocations a WHERE a.project_id=account;
+$$;
+
+-- Callers hold the account row lock. NULL means no quota policy exists.
+-- A rolling replacement requires an explicit policy for its temporary VM.
+CREATE OR REPLACE FUNCTION vmotter.compute_quota_allows(
+    account text, copies integer, cores bigint, ram_mib bigint, disk_gib bigint
+) RETURNS boolean LANGUAGE sql STABLE AS $$
+    SELECT (q.vm_limit IS NULL OR u.instances+copies<=q.vm_limit)
+       AND (q.vcpu_limit IS NULL OR u.vcpus+copies*cores<=q.vcpu_limit)
+       AND (q.memory_mib_limit IS NULL OR u.memory_mib+copies*ram_mib<=q.memory_mib_limit)
+       AND (q.storage_gib_limit IS NULL OR u.storage_gib+copies*disk_gib<=q.storage_gib_limit)
+    FROM vmotter.project_compute_quotas q
+    CROSS JOIN LATERAL vmotter.project_compute_usage(q.project_id) u
+    WHERE q.project_id=account;
+$$;
+
 ALTER TABLE vmotter.vks_worker_reservations
     ADD COLUMN IF NOT EXISTS rollout_release_id text REFERENCES vmotter.vks_worker_releases(id),
     ADD COLUMN IF NOT EXISTS rollout_template_id uuid REFERENCES vmotter.instance_templates(id);
@@ -1331,7 +1353,7 @@ CREATE TRIGGER protect_vks_worker_port
 
 -- All callers lock the cluster and the group before selecting victims.
 CREATE OR REPLACE FUNCTION vmotter.plan_vks_worker_retirement(
-    actor uuid, group_ref uuid, cluster_ref uuid, epoch bigint, amount integer
+    actor uuid, group_ref uuid, cluster_ref uuid, epoch bigint, amount integer, selected_node uuid
 ) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     target record;
@@ -1346,6 +1368,7 @@ BEGIN
         LEFT JOIN vmotter.jobs j ON j.managed_vks_worker_id=r.id
         LEFT JOIN vmotter.vks_worker_retirements retired ON retired.reservation_id=r.id
         WHERE r.group_id=group_ref AND r.state<>'released' AND retired.reservation_id IS NULL
+          AND (selected_node IS NULL OR r.id=selected_node)
         ORDER BY CASE r.state WHEN 'awaiting_host' THEN 0 WHEN 'failed' THEN 1 WHEN 'provisioning' THEN 2
                  WHEN 'joining' THEN 3 ELSE 4 END,r.created_at DESC,r.id
         LIMIT amount FOR UPDATE OF r,p
@@ -1377,19 +1400,18 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION vmotter.request_vks_worker_scale_in(
-    actor uuid, project text, cluster uuid, group_name text, expected_group uuid, workers integer,
-    expected_revision bigint, remove_group boolean
-) RETURNS TABLE (group_id uuid, revision bigint)
-LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION vmotter.plan_vks_worker_retirement(
+    actor uuid, group_ref uuid, cluster_ref uuid, epoch bigint, amount integer
+) RETURNS void LANGUAGE sql AS $$
+    SELECT vmotter.plan_vks_worker_retirement(actor,group_ref,cluster_ref,epoch,amount,NULL);
+$$;
+
+-- Lock admission, the actor and the account before reading a node target or a desired count.
+CREATE OR REPLACE FUNCTION vmotter.lock_vks_node_scope(actor uuid, project text, cluster uuid)
+RETURNS vmotter.vks_clusters LANGUAGE plpgsql AS $$
 DECLARE
     target vmotter.vks_clusters%ROWTYPE;
-    grp vmotter.vks_worker_groups%ROWTYPE;
 BEGIN
-    IF workers IS NULL OR workers<0 OR expected_revision IS NULL OR expected_group IS NULL
-       OR remove_group IS NULL OR (remove_group AND workers<>0) THEN
-        RAISE EXCEPTION 'Invalid VKS retirement scope' USING ERRCODE = '22023';
-    END IF;
     PERFORM 1 FROM vmotter.vks_quota_policies p WHERE p.scope='global' AND p.target='' FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'VKS installation quota is missing' USING ERRCODE = '55000';
@@ -1406,11 +1428,48 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Managed VKS cluster is unavailable' USING ERRCODE = 'P7403';
     END IF;
-    SELECT * INTO grp FROM vmotter.vks_worker_groups g
-    WHERE g.cluster_id=cluster AND g.project_id=project AND g.name=group_name
-      AND g.id=expected_group AND g.retired_at IS NULL FOR UPDATE;
-    IF NOT FOUND OR workers>grp.desired_count OR (grp.retirement_requested_at IS NOT NULL AND NOT remove_group) THEN
-        RAISE EXCEPTION 'VKS worker retirement scope changed' USING ERRCODE = 'P7402';
+    RETURN target;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION vmotter.retire_vks_nodes(
+    actor uuid, project text, cluster uuid, group_name text, expected_group uuid, workers integer,
+    expected_revision bigint, remove_group boolean, selected_node uuid
+) RETURNS TABLE (group_id uuid, revision bigint)
+LANGUAGE plpgsql AS $$
+DECLARE
+    target vmotter.vks_clusters%ROWTYPE;
+    grp vmotter.vks_worker_groups%ROWTYPE;
+BEGIN
+    target := vmotter.lock_vks_node_scope(actor,project,cluster);
+    IF selected_node IS NOT NULL THEN
+        SELECT g.* INTO grp FROM vmotter.vks_worker_groups g
+        JOIN vmotter.vks_worker_reservations r ON r.group_id=g.id AND r.project_id=g.project_id
+        WHERE g.cluster_id=cluster AND g.project_id=project AND r.id=selected_node FOR UPDATE OF g,r;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Unknown VKS node' USING ERRCODE = 'P7404';
+        END IF;
+        IF EXISTS (SELECT 1 FROM vmotter.vks_worker_retirements WHERE reservation_id=selected_node) THEN
+            RETURN QUERY SELECT grp.id,grp.revision;
+            RETURN;
+        END IF;
+        IF grp.desired_count=0 OR grp.retirement_requested_at IS NOT NULL OR grp.retired_at IS NOT NULL THEN
+            RAISE EXCEPTION 'Node is no longer active' USING ERRCODE = 'P7402';
+        END IF;
+        workers := grp.desired_count-1;
+        expected_revision := grp.revision;
+        remove_group := workers=0;
+    ELSE
+        IF workers IS NULL OR workers<0 OR expected_revision IS NULL OR expected_group IS NULL
+            OR remove_group IS NULL OR (remove_group AND workers<>0) THEN
+            RAISE EXCEPTION 'Invalid VKS retirement scope' USING ERRCODE = '22023';
+        END IF;
+        SELECT * INTO grp FROM vmotter.vks_worker_groups g
+        WHERE g.cluster_id=cluster AND g.project_id=project AND g.name=group_name
+          AND g.id=expected_group AND g.retired_at IS NULL FOR UPDATE;
+        IF NOT FOUND OR workers>grp.desired_count OR (grp.retirement_requested_at IS NOT NULL AND NOT remove_group) THEN
+            RAISE EXCEPTION 'VKS worker retirement scope changed' USING ERRCODE = 'P7402';
+        END IF;
     END IF;
     IF workers=grp.desired_count AND (NOT remove_group OR grp.retirement_requested_at IS NOT NULL) THEN
         RETURN QUERY SELECT grp.id,grp.revision;
@@ -1419,12 +1478,21 @@ BEGIN
     IF grp.revision<>expected_revision THEN
         RAISE EXCEPTION 'VKS worker group revision changed' USING ERRCODE = 'P7402';
     END IF;
-    PERFORM vmotter.plan_vks_worker_retirement(actor,grp.id,cluster,target.generation,grp.desired_count-workers);
+    PERFORM vmotter.plan_vks_worker_retirement(actor,grp.id,cluster,target.generation,grp.desired_count-workers,selected_node);
     UPDATE vmotter.vks_worker_groups g SET desired_count=workers,revision=g.revision+1,
         retirement_requested_at=CASE WHEN remove_group THEN now() END
     WHERE g.id=grp.id RETURNING * INTO grp;
     RETURN QUERY SELECT grp.id,grp.revision;
 END;
+$$;
+
+CREATE OR REPLACE FUNCTION vmotter.request_vks_worker_scale_in(
+    actor uuid, project text, cluster uuid, group_name text, expected_group uuid, workers integer,
+    expected_revision bigint, remove_group boolean
+) RETURNS TABLE (group_id uuid, revision bigint)
+LANGUAGE sql AS $$
+    SELECT * FROM vmotter.retire_vks_nodes(actor,project,cluster,group_name,expected_group,workers,
+                                          expected_revision,remove_group,NULL);
 $$;
 
 CREATE OR REPLACE FUNCTION vmotter.request_vks_cluster_deletion(
@@ -2180,6 +2248,77 @@ CREATE TABLE IF NOT EXISTS vmotter.vks_node_observations (
     checked_at timestamptz NOT NULL,
     nodes jsonb NOT NULL CHECK (jsonb_typeof(nodes)='array' AND jsonb_array_length(nodes)<=64)
 );
+
+-- A reservation is usable only when its own current cluster generation has a
+-- recent worker observation. Keep unknown distinct from an observed empty set.
+CREATE OR REPLACE VIEW vmotter.vks_observed_workers AS
+SELECT c.id AS cluster_id, c.generation, o.checked_at,
+    CASE WHEN o.checked_at>now()-interval '90 seconds' AND o.checked_at<=clock_timestamp() THEN
+        ARRAY(SELECT n.uid FROM jsonb_to_recordset(o.nodes) AS n(uid uuid,ready boolean,master boolean)
+              WHERE n.ready AND NOT n.master AND n.uid IS NOT NULL)
+    END AS ready_uids
+FROM vmotter.vks_clusters c
+LEFT JOIN vmotter.vks_node_observations o ON o.cluster_id=c.id AND o.generation=c.generation
+WHERE c.kind='managed';
+
+CREATE OR REPLACE VIEW vmotter.vks_node_health AS
+SELECT g.cluster_id, g.project_id, g.id AS group_id, r.id, r.node_uid, r.created_at,
+    r.state, t.phase AS retirement, t.blocked_reason AS retirement_error, r.join_failure_code,
+    o.generation, o.checked_at,
+    CASE WHEN t.reservation_id IS NULL AND r.state='ready'
+         THEN r.node_uid=ANY(o.ready_uids) ELSE false END AS confirmed_ready,
+    CASE WHEN j.deletion_state IS DISTINCT FROM 'deleted' THEN b.vm_id END AS provisioned_vm
+FROM vmotter.vks_worker_reservations r
+JOIN vmotter.vks_worker_groups g ON r.group_id=g.id AND r.project_id=g.project_id
+JOIN vmotter.vks_observed_workers o ON o.cluster_id=g.cluster_id
+LEFT JOIN vmotter.vks_worker_retirements t ON t.reservation_id=r.id
+LEFT JOIN vmotter.jobs j ON j.id=r.id AND j.managed_vks_worker_id=r.id AND j.project_id=g.project_id
+LEFT JOIN vmotter.network_port_bindings b ON b.port_id=r.port_id AND b.host_id=r.fleet_host_id
+    AND b.vm_id::text=j.result->>'id'
+WHERE r.state<>'released' AND g.retired_at IS NULL;
+
+-- Only pass worker details needed by the node screens. Never pass host credentials or VM job payloads.
+CREATE OR REPLACE VIEW vmotter.vks_node_inventory AS
+SELECT h.*, jsonb_build_object(
+    'id',h.id,'name','w-'||replace(h.id::text,'-',''),'zone',z.name,'subnet_id',g.subnet_id,
+    'private_ip',host(p.address),'version',l.kubernetes_version,
+    'vcpus',g.vcpus,'memory_mib',g.memory_mib,
+    'root_disk_gib',g.root_disk_gib,'data_disk_gib',g.data_disk_gib,
+    'release_id',l.id,'release_enabled',l.enabled,
+    'state',CASE WHEN h.retirement IS NOT NULL THEN 'reclaiming'
+        WHEN h.state='ready' AND h.confirmed_ready IS NULL THEN 'unknown'
+        WHEN h.state='ready' AND NOT h.confirmed_ready THEN 'not_ready'
+        ELSE h.state END,
+    'retirement',h.retirement,'blocked',h.retirement_error IS NOT NULL OR
+        (h.retirement IS NULL AND h.state='joining' AND h.join_failure_code IS NOT NULL),
+    'created_at',h.created_at,'observed_at',h.checked_at
+) AS data
+FROM vmotter.vks_node_health h
+JOIN vmotter.vks_worker_reservations r ON r.id=h.id
+JOIN vmotter.vks_worker_groups g ON g.id=h.group_id
+JOIN vmotter.vks_worker_releases l ON l.id=coalesce(r.rollout_release_id,g.release_id)
+JOIN vmotter.network_ports p ON p.id=r.port_id
+JOIN vmotter.subnets s ON s.id=g.subnet_id
+JOIN vmotter.network_zones z ON z.id=s.zone_id;
+
+CREATE OR REPLACE VIEW vmotter.vks_cluster_node_counts AS
+SELECT c.id AS cluster_id, observation.checked_at, coalesce(groups.desired,0) AS desired,
+    groups.active, workers.reserved, workers.provisioned, workers.ready, workers.reclaiming, workers.failed,
+    CASE WHEN observation.ready_uids IS NOT NULL THEN workers.confirmed END AS confirmed
+FROM vmotter.vks_clusters c
+JOIN vmotter.vks_observed_workers observation ON observation.cluster_id=c.id
+LEFT JOIN LATERAL (
+    SELECT sum(g.desired_count) AS desired,count(*) FILTER (WHERE g.desired_count>0) AS active
+    FROM vmotter.vks_worker_groups g WHERE g.cluster_id=c.id AND g.project_id=c.project_id AND g.retired_at IS NULL
+) groups ON true
+LEFT JOIN LATERAL (
+    SELECT count(*) AS reserved, count(DISTINCT n.provisioned_vm) AS provisioned,
+        count(*) FILTER (WHERE n.state='ready' AND n.retirement IS NULL) AS ready,
+        count(*) FILTER (WHERE n.confirmed_ready) AS confirmed,
+        count(*) FILTER (WHERE n.retirement IS NOT NULL) AS reclaiming,
+        count(*) FILTER (WHERE n.state='failed' AND n.retirement IS NULL) AS failed
+    FROM vmotter.vks_node_health n WHERE n.cluster_id=c.id AND n.project_id=c.project_id
+) workers ON true;
 -- vmotter-query: postgresql/100_vks_credential_reconciliation.sql
 ALTER TABLE vmotter.vks_api_credentials ADD COLUMN IF NOT EXISTS revocation_checked_at timestamptz;
 
@@ -2204,36 +2343,6 @@ CREATE TABLE IF NOT EXISTS vmotter.vks_control_plane_patches (
 CREATE UNIQUE INDEX IF NOT EXISTS vks_one_control_plane_patch ON vmotter.vks_control_plane_patches(cluster_id)
 WHERE state IN ('queued','backing_up','prepared','inspecting');
 
-CREATE OR REPLACE FUNCTION vmotter.guard_vks_patch_lifecycle()
-RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE target uuid;
-BEGIN
-    IF TG_TABLE_NAME='vks_clusters' THEN
-        IF (NEW.desired_state,NEW.generation) IS NOT DISTINCT FROM (OLD.desired_state,OLD.generation) THEN
-            RETURN NEW;
-        END IF;
-        target := NEW.id;
-    ELSE
-        target := NEW.cluster_id;
-    END IF;
-    IF EXISTS (SELECT 1 FROM vmotter.vks_control_plane_patches WHERE cluster_id=target AND state IN ('backing_up','prepared','inspecting')) THEN
-        RAISE EXCEPTION 'A VKS control plane patch is active' USING ERRCODE='P7402';
-    END IF;
-    IF TG_TABLE_NAME='vks_clusters' THEN
-        IF NEW.desired_state='absent' THEN
-            UPDATE vmotter.vks_control_plane_patches SET state='cancelled',updated_at=now()
-            WHERE cluster_id=target AND state='queued';
-        END IF;
-    END IF;
-    RETURN NEW;
-END;
-$$;
-DROP TRIGGER IF EXISTS guard_vks_patch_lifecycle ON vmotter.vks_clusters;
-CREATE TRIGGER guard_vks_patch_lifecycle BEFORE UPDATE OF desired_state,generation ON vmotter.vks_clusters
-FOR EACH ROW EXECUTE FUNCTION vmotter.guard_vks_patch_lifecycle();
-DROP TRIGGER IF EXISTS guard_vks_patch_groups ON vmotter.vks_worker_groups;
-CREATE TRIGGER guard_vks_patch_groups BEFORE INSERT OR UPDATE OF desired_count,retirement_requested_at
-ON vmotter.vks_worker_groups FOR EACH ROW EXECUTE FUNCTION vmotter.guard_vks_patch_lifecycle();
 -- vmotter-query: postgresql/102_managed_vks_worker_rollouts.sql
 CREATE TABLE IF NOT EXISTS vmotter.vks_managed_worker_rollouts (
     id uuid PRIMARY KEY,
@@ -2252,33 +2361,50 @@ CREATE TABLE IF NOT EXISTS vmotter.vks_managed_worker_rollouts (
     updated_at timestamptz NOT NULL DEFAULT now(),
     CHECK ((victim IS NULL)=(replacement IS NULL))
 );
+ALTER TABLE vmotter.vks_managed_worker_rollouts ADD COLUMN IF NOT EXISTS requested_nodes uuid[];
 CREATE UNIQUE INDEX IF NOT EXISTS vks_one_managed_worker_rollout ON vmotter.vks_managed_worker_rollouts(cluster_id)
 WHERE state IN ('waiting','joining','draining','reverting');
 
-CREATE OR REPLACE FUNCTION vmotter.guard_managed_worker_rollout()
+-- Existing installations used separate triggers that only guarded the group being replaced.
+DROP TRIGGER IF EXISTS vks_managed_worker_rollout_cluster_guard ON vmotter.vks_clusters;
+DROP TRIGGER IF EXISTS vks_managed_worker_rollout_group_guard ON vmotter.vks_worker_groups;
+DROP FUNCTION IF EXISTS vmotter.guard_managed_worker_rollout();
+
+CREATE OR REPLACE FUNCTION vmotter.guard_vks_patch_lifecycle()
 RETURNS trigger LANGUAGE plpgsql AS $$
-DECLARE active boolean;
+DECLARE target uuid;
 BEGIN
     IF TG_TABLE_NAME='vks_clusters' THEN
-        active := (NEW.desired_state,NEW.generation) IS DISTINCT FROM (OLD.desired_state,OLD.generation)
-            AND EXISTS (SELECT 1 FROM vmotter.vks_managed_worker_rollouts w WHERE w.cluster_id=NEW.id
-                AND w.state IN ('waiting','joining','draining','reverting'));
+        IF (NEW.desired_state,NEW.generation) IS NOT DISTINCT FROM (OLD.desired_state,OLD.generation) THEN
+            RETURN NEW;
+        END IF;
+        target := NEW.id;
     ELSE
-        active := EXISTS (SELECT 1 FROM vmotter.vks_managed_worker_rollouts w WHERE w.group_id=NEW.id
-                AND w.state IN ('waiting','joining','draining','reverting'));
+        target := NEW.cluster_id;
     END IF;
-    IF active THEN
+    IF EXISTS (SELECT 1 FROM vmotter.vks_control_plane_patches WHERE cluster_id=target AND state IN ('backing_up','prepared','inspecting')) THEN
+        RAISE EXCEPTION 'A VKS control plane patch is active' USING ERRCODE='P7402';
+    END IF;
+    -- Every profile in this cluster competes for the same replacement budget.
+    IF EXISTS (SELECT 1 FROM vmotter.vks_managed_worker_rollouts WHERE cluster_id=target
+               AND state IN ('waiting','joining','draining','reverting')) THEN
         RAISE EXCEPTION 'A managed VKS worker rollout is active' USING ERRCODE='P7402';
+    END IF;
+    IF TG_TABLE_NAME='vks_clusters' THEN
+        IF NEW.desired_state='absent' THEN
+            UPDATE vmotter.vks_control_plane_patches SET state='cancelled',updated_at=now()
+            WHERE cluster_id=target AND state='queued';
+        END IF;
     END IF;
     RETURN NEW;
 END;
 $$;
-DROP TRIGGER IF EXISTS vks_managed_worker_rollout_cluster_guard ON vmotter.vks_clusters;
-CREATE TRIGGER vks_managed_worker_rollout_cluster_guard BEFORE UPDATE OF desired_state,generation ON vmotter.vks_clusters
-FOR EACH ROW EXECUTE FUNCTION vmotter.guard_managed_worker_rollout();
-DROP TRIGGER IF EXISTS vks_managed_worker_rollout_group_guard ON vmotter.vks_worker_groups;
-CREATE TRIGGER vks_managed_worker_rollout_group_guard BEFORE UPDATE OF desired_count,retirement_requested_at
-ON vmotter.vks_worker_groups FOR EACH ROW EXECUTE FUNCTION vmotter.guard_managed_worker_rollout();
+DROP TRIGGER IF EXISTS guard_vks_patch_lifecycle ON vmotter.vks_clusters;
+CREATE TRIGGER guard_vks_patch_lifecycle BEFORE UPDATE OF desired_state,generation ON vmotter.vks_clusters
+FOR EACH ROW EXECUTE FUNCTION vmotter.guard_vks_patch_lifecycle();
+DROP TRIGGER IF EXISTS guard_vks_patch_groups ON vmotter.vks_worker_groups;
+CREATE TRIGGER guard_vks_patch_groups BEFORE INSERT OR UPDATE OF desired_count,retirement_requested_at
+ON vmotter.vks_worker_groups FOR EACH ROW EXECUTE FUNCTION vmotter.guard_vks_patch_lifecycle();
 
 CREATE OR REPLACE FUNCTION vmotter.advance_managed_worker_rollout(allowed_subnets uuid[])
 RETURNS void LANGUAGE plpgsql AS $$
@@ -2288,7 +2414,6 @@ DECLARE
     replacement_id uuid;
     surge_port uuid;
     confirmed bigint;
-    budget record;
 BEGIN
     PERFORM 1 FROM vmotter.vks_quota_policies WHERE scope='global' AND target='' FOR UPDATE;
     IF NOT FOUND THEN RETURN; END IF;
@@ -2316,15 +2441,8 @@ BEGIN
         END IF;
         RETURN;
     END IF;
-    SELECT count(DISTINCT r.node_uid) INTO confirmed
-    FROM vmotter.vks_worker_reservations r
-    JOIN vmotter.vks_node_observations o ON o.cluster_id=work.cluster_id AND o.generation=work.generation
-         AND o.checked_at>now()-interval '90 seconds'
-    WHERE r.group_id=work.group_id AND r.state='ready'
-      AND EXISTS (
-        SELECT 1 FROM jsonb_to_recordset(o.nodes) AS n(uid uuid,ready boolean,master boolean)
-        WHERE n.uid=r.node_uid AND n.ready AND NOT n.master
-      );
+    SELECT count(DISTINCT node_uid) INTO confirmed FROM vmotter.vks_node_health
+    WHERE group_id=work.group_id AND generation=work.generation AND confirmed_ready;
 
     IF work.state='joining' THEN
         IF EXISTS (SELECT 1 FROM vmotter.vks_worker_reservations WHERE id=work.replacement AND state='failed') THEN
@@ -2335,13 +2453,8 @@ BEGIN
             RETURN;
         END IF;
         IF confirmed < work.desired_count::bigint+1 OR NOT EXISTS (
-            SELECT 1 FROM vmotter.vks_worker_reservations r
-            JOIN vmotter.vks_node_observations o ON o.cluster_id=work.cluster_id AND o.generation=work.generation
-              AND o.checked_at>now()-interval '90 seconds'
-            WHERE r.id=work.replacement AND r.state='ready' AND EXISTS (
-                SELECT 1 FROM jsonb_to_recordset(o.nodes) AS n(uid uuid,ready boolean,master boolean)
-                WHERE n.uid=r.node_uid AND n.ready AND NOT n.master
-            )
+            SELECT 1 FROM vmotter.vks_node_health
+            WHERE id=work.replacement AND group_id=work.group_id AND generation=work.generation AND confirmed_ready
         ) THEN
             UPDATE vmotter.vks_managed_worker_rollouts SET reason='replacement_not_confirmed' WHERE id=work.id;
             RETURN;
@@ -2382,15 +2495,8 @@ BEGIN
         RETURN;
     END IF;
     PERFORM 1 FROM vmotter.projects WHERE id=work.project_id FOR UPDATE;
-    SELECT q.vm_limit,q.vcpu_limit,q.memory_mib_limit,q.storage_gib_limit,
-       count(a.project_id) AS workers,coalesce(sum(a.vcpus),0) AS cpu,
-       coalesce(sum(a.memory_mib),0) AS memory,coalesce(sum(a.root_disk_gib::bigint+a.data_disk_gib),0) AS disk
-    INTO budget FROM vmotter.project_compute_quotas q
-    LEFT JOIN vmotter.project_compute_allocations a ON a.project_id=q.project_id
-    WHERE q.project_id=work.project_id GROUP BY q.project_id;
-    IF NOT FOUND OR budget.workers+1>budget.vm_limit OR budget.cpu+work.vcpus>budget.vcpu_limit
-       OR budget.memory+work.memory_mib>budget.memory_mib_limit
-       OR budget.disk+work.root_disk_gib+work.data_disk_gib>budget.storage_gib_limit THEN
+    IF vmotter.compute_quota_allows(work.project_id,1,work.vcpus,work.memory_mib,
+            work.root_disk_gib::bigint+work.data_disk_gib) IS NOT TRUE THEN
         UPDATE vmotter.vks_managed_worker_rollouts SET reason='surge_budget_unavailable' WHERE id=work.id;
         RETURN;
     END IF;
@@ -2785,49 +2891,72 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION vmotter.reserve_vks_worker_group(
+CREATE TABLE IF NOT EXISTS vmotter.vks_node_additions (
+    cluster_id uuid NOT NULL REFERENCES vmotter.vks_clusters(id),
+    actor_id uuid NOT NULL REFERENCES vmotter.users(id),
+    request_id uuid NOT NULL,
+    request_hash bytea NOT NULL,
+    node_ids uuid[] NOT NULL CHECK (cardinality(node_ids)>0),
+    PRIMARY KEY (cluster_id,actor_id,request_id)
+);
+
+CREATE OR REPLACE FUNCTION vmotter.allocate_vks_nodes(
     actor uuid, project text, cluster uuid, group_name text, subnet uuid,
-    release text, template uuid, template_rev integer, workers integer, expected_revision bigint
-) RETURNS TABLE (group_id uuid, revision bigint)
+    release text, template uuid, template_rev integer, workers integer, expected_revision bigint,
+    request uuid, available_images text[]
+) RETURNS TABLE (group_id uuid, revision bigint, added uuid[])
 LANGUAGE plpgsql AS $$
 DECLARE
     target vmotter.vks_clusters%ROWTYPE;
     sizing vmotter.instance_templates%ROWTYPE;
     current_group vmotter.vks_worker_groups%ROWTYPE;
-    budget vmotter.project_compute_quotas%ROWTYPE;
-    used record;
     delta integer;
     worker uuid;
     zone uuid;
     port uuid;
+    payload bytea;
+    previous vmotter.vks_node_additions%ROWTYPE;
+    allocated uuid[] := '{}';
 BEGIN
     IF current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'VKS reservations require read committed isolation' USING ERRCODE = '25000';
     END IF;
-    IF workers IS NULL OR workers<0 OR group_name IS NULL
-       OR group_name !~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' THEN
-        RAISE EXCEPTION 'Invalid VKS worker group' USING ERRCODE = '22023';
-    END IF;
-    PERFORM 1 FROM vmotter.vks_quota_policies p WHERE p.scope='global' AND p.target='' FOR UPDATE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'VKS installation quota is missing' USING ERRCODE = '55000';
-    END IF;
-    PERFORM 1 FROM vmotter.users u JOIN vmotter.project_members m ON m.user_id=u.id
-    WHERE u.id=actor AND u.enabled AND m.project_id=project AND m.role='operator' FOR SHARE OF u,m;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'VKS requires an active project operator' USING ERRCODE = '42501';
-    END IF;
-    PERFORM 1 FROM vmotter.projects p WHERE p.id=project FOR UPDATE;
-    SELECT * INTO target FROM vmotter.vks_clusters c
-    WHERE c.id=cluster AND c.project_id=project AND c.kind='managed'
-      AND c.desired_state='present' AND c.observed_state='ready' FOR UPDATE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'Managed VKS cluster is unavailable' USING ERRCODE = 'P7403';
+    target := vmotter.lock_vks_node_scope(actor,project,cluster);
+    IF request IS NOT NULL THEN
+        IF available_images IS NULL OR workers IS NULL OR workers<1 OR group_name IS NOT NULL OR expected_revision IS NOT NULL THEN
+            RAISE EXCEPTION 'Invalid node count or placement' USING ERRCODE='22023';
+        END IF;
+        payload := sha256(convert_to(jsonb_build_array(subnet,release,template,template_rev,workers)::text,'UTF8'));
+        SELECT * INTO previous FROM vmotter.vks_node_additions a
+        WHERE a.cluster_id=cluster AND a.actor_id=actor AND a.request_id=request;
+        IF FOUND THEN
+            IF payload IS DISTINCT FROM previous.request_hash THEN
+                RAISE EXCEPTION 'Node request identifier was already used' USING ERRCODE='P7402';
+            END IF;
+            RETURN QUERY SELECT NULL::uuid,NULL::bigint,previous.node_ids;
+            RETURN;
+        END IF;
+        SELECT * INTO current_group FROM vmotter.vks_worker_groups g
+        WHERE g.cluster_id=cluster AND g.project_id=project AND g.retired_at IS NULL
+          AND g.retirement_requested_at IS NULL
+          AND (g.subnet_id,g.release_id,g.template_id,g.template_revision)=(subnet,release,template,template_rev)
+        ORDER BY g.id LIMIT 1 FOR UPDATE;
+        group_name := coalesce(current_group.name,'nodes-'||gen_random_uuid()::text);
+        IF workers::bigint+coalesce(current_group.desired_count,0)>2147483647 THEN
+            RAISE EXCEPTION 'Invalid node count' USING ERRCODE='22023';
+        END IF;
+        workers := workers+coalesce(current_group.desired_count,0);
+        expected_revision := current_group.revision;
+    ELSE
+        IF workers IS NULL OR workers<0 OR group_name IS NULL
+           OR group_name !~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' THEN
+            RAISE EXCEPTION 'Invalid VKS worker group' USING ERRCODE = '22023';
+        END IF;
+        SELECT * INTO current_group FROM vmotter.vks_worker_groups g
+        WHERE g.cluster_id=cluster AND g.project_id=project AND g.name=group_name AND g.retired_at IS NULL FOR UPDATE;
     END IF;
 
-    SELECT * INTO current_group FROM vmotter.vks_worker_groups g
-    WHERE g.cluster_id=cluster AND g.name=group_name AND g.retired_at IS NULL FOR UPDATE;
-    IF FOUND THEN
+    IF current_group.id IS NOT NULL THEN
         IF current_group.retirement_requested_at IS NOT NULL THEN
             RAISE EXCEPTION 'VKS worker group is retiring' USING ERRCODE = 'P7402';
         END IF;
@@ -2836,7 +2965,7 @@ BEGIN
             RAISE EXCEPTION 'VKS worker group placement or release changed' USING ERRCODE = 'P7402';
         END IF;
         IF workers=current_group.desired_count THEN
-            RETURN QUERY SELECT current_group.id,current_group.revision;
+            RETURN QUERY SELECT current_group.id,current_group.revision,allocated;
             RETURN;
         END IF;
         IF current_group.revision IS DISTINCT FROM expected_revision THEN
@@ -2857,9 +2986,10 @@ BEGIN
     SELECT t.* INTO sizing FROM vmotter.instance_templates t
     JOIN vmotter.vks_worker_releases r ON r.image=t.image
     WHERE t.id=template AND t.revision=template_rev AND t.enabled
+      AND (available_images IS NULL OR r.image=ANY(available_images))
       AND r.id=release AND r.enabled AND (
         r.kubernetes_version=target.kubernetes_version
-        OR (current_group.id IS NOT NULL
+        OR (request IS NULL AND current_group.id IS NOT NULL
             AND split_part(r.kubernetes_version,'.',2)=split_part(target.kubernetes_version,'.',2)
             AND split_part(r.kubernetes_version,'.',3)::numeric<split_part(target.kubernetes_version,'.',3)::numeric)
       );
@@ -2868,13 +2998,12 @@ BEGIN
     END IF;
     delta := workers-coalesce(current_group.desired_count,0);
     IF delta>0 THEN
-        SELECT * INTO budget FROM vmotter.project_compute_quotas q WHERE q.project_id=project;
-        SELECT count(*) AS workers,coalesce(sum(a.vcpus),0) AS cpu,
-               coalesce(sum(a.memory_mib),0) AS memory,coalesce(sum(a.root_disk_gib::bigint+a.data_disk_gib),0) AS disk
-        INTO used FROM vmotter.project_compute_allocations a WHERE a.project_id=project;
-        IF used.workers+delta>budget.vm_limit OR used.cpu+delta::bigint*sizing.vcpus>budget.vcpu_limit
-           OR used.memory+delta::bigint*sizing.memory_mib>budget.memory_mib_limit
-           OR used.disk+delta::bigint*(sizing.root_disk_gib::bigint+sizing.data_disk_gib)>budget.storage_gib_limit THEN
+        -- The observer accepts 64 entries including the control plane and one rolling replacement.
+        IF (SELECT count(*) FROM vmotter.vks_node_health WHERE cluster_id=cluster)+delta>62 THEN
+            RAISE EXCEPTION 'Managed VKS node observation limit exceeded' USING ERRCODE='P7405';
+        END IF;
+        IF vmotter.compute_quota_allows(project,delta,sizing.vcpus,sizing.memory_mib,
+                sizing.root_disk_gib::bigint+sizing.data_disk_gib) IS FALSE THEN
             RAISE EXCEPTION 'Project compute quota exceeded' USING ERRCODE = 'P7401', DETAIL = 'compute';
         END IF;
         INSERT INTO vmotter.vks_cluster_placements(cluster_id,zone_id)
@@ -2900,9 +3029,24 @@ BEGIN
         END IF;
         INSERT INTO vmotter.vks_worker_reservations(id,group_id,project_id,port_id)
         VALUES (worker,current_group.id,project,port);
+        allocated := array_append(allocated,worker);
     END LOOP;
-    RETURN QUERY SELECT current_group.id,current_group.revision;
+    IF request IS NOT NULL THEN
+        INSERT INTO vmotter.vks_node_additions(cluster_id,actor_id,request_id,request_hash,node_ids)
+        VALUES (cluster,actor,request,payload,allocated);
+    END IF;
+    RETURN QUERY SELECT current_group.id,current_group.revision,allocated;
 END;
+$$;
+
+CREATE OR REPLACE FUNCTION vmotter.reserve_vks_worker_group(
+    actor uuid, project text, cluster uuid, group_name text, subnet uuid,
+    release text, template uuid, template_rev integer, workers integer, expected_revision bigint
+) RETURNS TABLE (group_id uuid, revision bigint)
+LANGUAGE sql AS $$
+    SELECT group_id,revision FROM vmotter.allocate_vks_nodes(
+        actor,project,cluster,group_name,subnet,release,template,template_rev,workers,expected_revision,NULL,NULL
+    );
 $$;
 
 
@@ -3665,7 +3809,7 @@ SELECT jsonb_build_object(
         JOIN vmotter.network_zones z ON z.id=s.zone_id JOIN vmotter.network_regions r ON r.id=s.region_id
         WHERE s.external_dhcp AND ($1::text IS NULL OR r.id::text=$1)))
 -- vmotter-query: postgresql/vks_cleanup.sql
--- Only the shared control plane has worker groups in this schema.
+-- Compatibility report for the shared control plane only.
 -- This query describes Master records. Missing IDs do not prove absence on a host.
 WITH targets AS (
     SELECT g.resource_id, g.cluster_id, g.id, g.project_id, coalesce(g.display_name, g.id) AS name,
@@ -3681,7 +3825,7 @@ WITH targets AS (
     LIMIT $5
 ), evidence AS (
     SELECT t.*, r.id AS rollout_id,
-           j.status, j.deletion_state, j.request_id, j.host, j.result->>'id' AS vm_id,
+           coalesce(j.worker_name,j.name) AS node_name, j.status, j.deletion_state, j.request_id, j.host, j.result->>'id' AS vm_id,
            j.worker_node_uid, j.worker_node_ready, j.network_port_id,
            j.root_disk_gib, j.data_disk_gib, j.dns_alias, j.public_hostname,
            j.last_finished_at, j.deletion_edge_generation,
@@ -3736,7 +3880,7 @@ SELECT resource_id, job_key, jsonb_build_object(
     'retirement_requested_at', retirement_requested_at, 'retirement_checked_at',retirement_checked_at,'retired_at', retired_at,
     'job_id', job_id, 'request_id', request_id, 'rollout_id', rollout_id,
     'provisioning_state', status, 'deletion_state', deletion_state,
-    'host', host, 'vm_id', vm_id, 'node_uid', worker_node_uid, 'last_recorded_node_ready', worker_node_ready,
+    'node_name', node_name, 'host', host, 'vm_id', vm_id, 'node_uid', worker_node_uid, 'last_recorded_node_ready', worker_node_ready,
     'port_id', network_port_id, 'address', address, 'port_released_at', port_released_at, 'subnet_id', subnet_id,
     'port_bound_vm', port_bound_vm, 'port_bound_node', port_bound_node,
     'port_observation_state', port_observation_state, 'port_observed_at', port_observed_at,
@@ -3758,6 +3902,69 @@ SELECT resource_id, job_key, jsonb_build_object(
 )
 FROM classified
 ORDER BY resource_id, job_key
+-- vmotter-query: postgresql/vks_node_options.sql
+WITH eligible AS (
+    SELECT c.vpc_id,c.region_id,c.kubernetes_version
+    FROM vmotter.vks_clusters c
+    JOIN vmotter.project_members m ON m.project_id=c.project_id AND m.user_id=$3 AND m.role='operator'
+    JOIN vmotter.users u ON u.id=m.user_id AND u.enabled
+    WHERE c.id=$1 AND c.project_id=$2 AND c.kind='managed' AND c.desired_state='present'
+), locations AS (
+    SELECT s.id,s.name,z.name AS zone,$4::jsonb->s.id::text AS images
+    FROM eligible c
+    JOIN vmotter.subnets s ON s.vpc_id=c.vpc_id AND s.region_id=c.region_id
+    JOIN vmotter.network_zones z ON z.id=s.zone_id
+    WHERE NOT s.external_dhcp AND $4::jsonb ? s.id::text
+), profiles AS (
+    SELECT r.id AS release_id,r.kubernetes_version AS version,t.id AS template_id,t.revision,t.name,
+        t.vcpus,t.memory_mib,t.root_disk_gib,t.data_disk_gib,array_agg(s.id ORDER BY s.id) AS subnet_ids
+    FROM eligible c
+    JOIN vmotter.vks_worker_releases r ON r.kubernetes_version=c.kubernetes_version AND r.enabled
+    JOIN vmotter.instance_templates t ON t.image=r.image AND t.enabled
+    JOIN locations s ON s.images ? r.image
+    GROUP BY r.id,r.kubernetes_version,t.id
+)
+SELECT jsonb_build_object(
+    'enabled',true,
+    'subnets',coalesce((SELECT jsonb_agg(to_jsonb(s)-'images' ORDER BY s.zone,s.name,s.id)
+                        FROM locations s WHERE EXISTS (SELECT 1 FROM profiles p WHERE s.id=ANY(p.subnet_ids))),'[]'::jsonb),
+    'profiles',coalesce((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.name,p.release_id,p.template_id) FROM profiles p),'[]'::jsonb)
+) FROM eligible;
+-- vmotter-query: postgresql/vks_nodes.sql
+WITH visible AS (
+    SELECT c.id,c.project_id,o.checked_at
+    FROM vmotter.vks_clusters c
+    JOIN vmotter.vks_observed_workers o ON o.cluster_id=c.id
+    JOIN vmotter.project_members m ON m.project_id=c.project_id AND m.user_id=$3
+    JOIN vmotter.users u ON u.id=m.user_id AND u.enabled
+    WHERE c.id=$1 AND c.project_id=$2 AND c.kind='managed'
+), nodes AS (
+    SELECT n.* FROM visible c JOIN vmotter.vks_node_inventory n
+        ON n.cluster_id=c.id AND n.project_id=c.project_id
+), updates AS (
+    SELECT targets.node_ids,g.revision,g.release_id,g.subnet_id,
+        active.rollout,active.retry
+    FROM (SELECT group_id,array_agg(id ORDER BY id) AS node_ids FROM nodes GROUP BY group_id) targets
+    JOIN vmotter.vks_worker_groups g ON g.id=targets.group_id
+    LEFT JOIN LATERAL (
+        SELECT jsonb_build_object('id',r.id,'state',r.state,'reason',r.reason,'release_id',r.release_id) AS rollout,
+            CASE WHEN p.id IS NOT NULL AND r.state IN ('failed','cancelled') THEN
+                jsonb_build_object('release_id',r.release_id,'template_id',r.template_id,
+                    'template_revision',r.template_revision,'patch_id',p.id)
+            END AS retry
+        FROM vmotter.vks_managed_worker_rollouts r
+        LEFT JOIN vmotter.vks_control_plane_patches p ON p.id=r.control_plane_upgrade_id
+            AND p.cluster_id=g.cluster_id AND p.state='prepared' AND p.upgrade_stage='workers'
+        WHERE r.group_id=g.id AND r.cluster_id=g.cluster_id
+          AND r.group_revision=g.revision-CASE WHEN r.state='succeeded' THEN 1 ELSE 0 END
+        ORDER BY r.updated_at DESC,r.id DESC LIMIT 1
+    ) active ON true
+)
+SELECT jsonb_build_object(
+    'nodes',coalesce((SELECT jsonb_agg(data ORDER BY created_at,id) FROM nodes),'[]'::jsonb),
+    'observed_at',c.checked_at,
+    'updates',coalesce((SELECT jsonb_agg(to_jsonb(u) ORDER BY u.node_ids) FROM updates u),'[]'::jsonb)
+) FROM visible c;
 -- vmotter-query: postgresql/vks_inventory.sql
 SELECT jsonb_build_object(
     'id',c.id,'name',c.name,'project',c.project_id,'region',region.name,'vpc',vpc.name,
@@ -3766,42 +3973,23 @@ SELECT jsonb_build_object(
     'state',c.observed_state,'phase',op.phase,'operation_state',op.state,'failure',op.failure_code,
     'observed_at',c.observed_at,'created_at',c.created_at,'operation_at',op.updated_at,
     'master_type',CASE WHEN master.host_id IS NULL THEN NULL WHEN internal.host_id IS NULL THEN 'external' ELSE 'internal' END,
-    'master_state',host.state,'desired_workers',coalesce(groups.desired,0),'active_groups',coalesce(groups.active,0),
+    'master_state',host.state,'desired_workers',workers.desired,'active_groups',workers.active,
     'reserved_workers',workers.reserved,'provisioned_workers',workers.provisioned,
-    'recorded_ready',workers.ready,'confirmed_ready',CASE WHEN observation.checked_at>now()-interval '90 seconds' THEN workers.confirmed END,
-    'nodes_observed_at',observation.checked_at,'reclaiming',workers.reclaiming,'failed_workers',workers.failed
+    'recorded_ready',workers.ready,'confirmed_ready',workers.confirmed,
+    'nodes',coalesce((SELECT jsonb_agg(n.data ORDER BY n.created_at,n.id) FROM vmotter.vks_node_inventory n
+        WHERE n.cluster_id=c.id AND n.project_id=c.project_id),'[]'::jsonb),
+    'nodes_observed_at',workers.checked_at,'reclaiming',workers.reclaiming,'failed_workers',workers.failed
 )
 FROM vmotter.vks_clusters c
 LEFT JOIN vmotter.resource_owners owner ON owner.id=c.project_id
 LEFT JOIN vmotter.users creator ON creator.id=c.owner_user_id
-LEFT JOIN vmotter.vks_node_observations observation ON observation.cluster_id=c.id AND observation.generation=c.generation
+JOIN vmotter.vks_cluster_node_counts workers ON workers.cluster_id=c.id
 LEFT JOIN vmotter.network_regions region ON region.id=c.region_id
 LEFT JOIN vmotter.vpcs vpc ON vpc.id=c.vpc_id
 LEFT JOIN vmotter.vks_cluster_operations op ON op.cluster_id=c.id AND op.generation=c.generation
 LEFT JOIN vmotter.vks_control_plane_reservations master ON master.cluster_id=c.id
 LEFT JOIN vmotter.vks_control_plane_hosts host ON host.id=master.host_id
 LEFT JOIN vmotter.vks_internal_master_vms internal ON internal.host_id=master.host_id
-LEFT JOIN LATERAL (
-    SELECT sum(g.desired_count) AS desired,count(*) FILTER (WHERE g.retired_at IS NULL AND g.desired_count>0) AS active
-    FROM vmotter.vks_worker_groups g WHERE g.cluster_id=c.id AND g.project_id=c.project_id AND g.retired_at IS NULL
-) groups ON true
-LEFT JOIN LATERAL (
-    SELECT count(r.id) FILTER (WHERE r.state<>'released') AS reserved,
-        count(DISTINCT b.vm_id) FILTER (WHERE j.deletion_state IS DISTINCT FROM 'deleted' AND r.state<>'released') AS provisioned,
-        count(r.id) FILTER (WHERE r.state='ready' AND retire.reservation_id IS NULL) AS ready,
-        count(r.id) FILTER (WHERE retire.reservation_id IS NULL AND EXISTS (
-            SELECT 1 FROM jsonb_to_recordset(observation.nodes) AS node(uid uuid, ready boolean, master boolean)
-            WHERE node.uid=r.node_uid AND node.ready AND NOT node.master
-        )) AS confirmed,
-        count(retire.reservation_id) FILTER (WHERE retire.phase<>'released') AS reclaiming,
-        count(r.id) FILTER (WHERE r.state='failed') AS failed
-    FROM vmotter.vks_worker_groups g
-    JOIN vmotter.vks_worker_reservations r ON r.group_id=g.id AND r.project_id=g.project_id
-    LEFT JOIN vmotter.jobs j ON j.id=r.id AND j.managed_vks_worker_id=r.id AND j.project_id=g.project_id
-    LEFT JOIN vmotter.network_port_bindings b ON b.port_id=r.port_id AND b.host_id=r.fleet_host_id AND b.vm_id::text=j.result->>'id'
-    LEFT JOIN vmotter.vks_worker_retirements retire ON retire.reservation_id=r.id
-    WHERE g.cluster_id=c.id AND g.project_id=c.project_id
-) workers ON true
 LEFT JOIN LATERAL (
     SELECT jsonb_agg(z.name ORDER BY z.name,z.id) AS zones FROM vmotter.vks_cluster_placements p
     JOIN vmotter.network_zones z ON z.id=p.zone_id WHERE p.cluster_id=c.id
@@ -3814,6 +4002,16 @@ WHERE c.kind='managed' AND (c.observed_state='absent')=$1
         SELECT cursor_row.created_at,cursor_row.id FROM vmotter.vks_clusters cursor_row
         WHERE cursor_row.id=$3 AND cursor_row.kind='managed'))
 ORDER BY c.created_at DESC,c.id DESC LIMIT 51
+-- vmotter-query: postgresql/vks_monitor_clusters.sql
+SELECT coalesce(jsonb_agg(jsonb_build_object(
+    'id', c.id, 'name', c.name, 'region', r.name, 'version', c.kubernetes_version,
+    'state', c.observed_state, 'ready', n.confirmed, 'target', n.desired, 'reclaiming', n.reclaiming,
+    'observed_at', n.checked_at
+) ORDER BY r.name,c.name,c.id),'[]'::jsonb)
+FROM vmotter.vks_clusters c
+JOIN vmotter.vks_cluster_node_counts n ON n.cluster_id=c.id
+JOIN vmotter.network_regions r ON r.id=c.region_id
+WHERE c.kind='managed' AND c.desired_state='present' AND ($1::text IS NULL OR c.region_id::text=$1);
 -- vmotter-query: postgresql/vks_quotas.sql
 WITH usage AS (
     SELECT scope,target,
@@ -3863,7 +4061,7 @@ SELECT jsonb_build_object(
 )
 FROM vmotter.vks_quota_policies g WHERE g.scope='global' AND g.target=''
 -- vmotter-query: postgresql/vks_supply.sql
--- Only the default managed cluster provisions worker groups. Other reports
+-- The shared cluster only. Independent managed clusters use vks_cluster_node_counts. Other reports
 -- describe external clusters and cannot prove delivery of these VMs.
 WITH active AS (
     SELECT j.*, count(*) OVER (PARTITION BY j.result->>'id') AS copies

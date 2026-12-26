@@ -24,27 +24,6 @@ fn supported_upgrade(source: &str, target: &str) -> bool {
     matches!((parse(source),parse(target)), (Some((1,a,b)),Some((1,c,d))) if (a==c && d>b) || a.checked_add(1)==Some(c))
 }
 
-fn available_worker_images(app: &App) -> Value {
-    let mut images = serde_json::Map::new();
-    if let Some(settings) = &app.config.managed_vks_executor {
-        for subnet in &settings.worker_subnets {
-            let worker = app
-                .config
-                .managed_subnets
-                .get(subnet)
-                .and_then(|profile| app.config.workers.get(&profile.worker))
-                .filter(|worker| worker.management_network.is_some());
-            if let Some(worker) = worker {
-                images.insert(
-                    subnet.to_string(),
-                    json!(worker.images.keys().collect::<Vec<_>>()),
-                );
-            }
-        }
-    }
-    Value::Object(images)
-}
-
 pub(super) async fn schedule(
     State(app): State<App>,
     Path(cluster): Path<Uuid>,
@@ -69,7 +48,7 @@ pub(super) async fn schedule(
     {
         return Err((StatusCode::BAD_REQUEST, "The VKS patch is not approved."));
     }
-    let images = available_worker_images(&app);
+    let images = json!(vks_workers::available_worker_images(&app));
     task::spawn_blocking(move || -> Result<_,ApiError> {
         let mut db = crate::storage::connect().map_err(internal)?;
         let mut tx = db.transaction().map_err(internal)?;
@@ -142,9 +121,10 @@ pub(super) async fn list(
         .filter(|settings| settings.accept_requests)
         .map(|settings| settings.control_plane_patches.clone())
         .unwrap_or_default();
-    let images = available_worker_images(&app);
+    let images = json!(vks_workers::available_worker_images(&app));
     task::spawn_blocking(move || -> Result<_,ApiError> {
-        let rows = crate::storage::connect().map_err(internal)?.query(
+        let mut db = crate::storage::connect().map_err(internal)?;
+        let rows = db.query(
             "SELECT jsonb_build_object('id',p.id,'state',p.state,'source_version',p.source_version,
                       'target_version',p.target_version,'upgrade_stage',p.upgrade_stage,
                       'worker_plan',CASE WHEN p.upgrade_stage='workers' THEN p.worker_plan END,'run_at',p.run_at,'updated_at',p.updated_at)
@@ -154,7 +134,6 @@ pub(super) async fn list(
              WHERE c.id=$1 AND c.project_id=$2 ORDER BY p.updated_at DESC,p.id LIMIT 50",
             &[&cluster,&project,&actor],
         ).map_err(internal)?;
-        let mut db = crate::storage::connect().map_err(internal)?;
         let current = db.query_opt(
             "SELECT c.kubernetes_version FROM vmotter.vks_clusters c
              JOIN vmotter.project_members m ON m.project_id=c.project_id AND m.user_id=$3 AND m.role='operator'
@@ -209,7 +188,8 @@ pub(super) async fn reconcile(app: App, settings: crate::vks::managed_execution:
     let mut interval = crate::clock::delayed_interval(Duration::from_secs(5));
     loop {
         interval.tick().await;
-        if let Err(error) = tick(&settings, available_worker_images(&app)).await {
+        if let Err(error) = tick(&settings, json!(vks_workers::available_worker_images(&app))).await
+        {
             eprintln!("VMOtter VKS control plane patch: {error:#}");
         }
     }

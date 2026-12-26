@@ -906,7 +906,7 @@ async fn region_registry(region: Option<&str>) -> Result<Registry, ApiError> {
     Ok(registry)
 }
 
-fn managed_supply(report: Option<&Value>) -> Result<Value> {
+fn shared_supply(report: Option<&Value>) -> Result<Value> {
     let nodes = report.map(|report| &report["nodes"]);
     let rows = crate::storage::connect()?.query(include_str!(concat!(env!("OUT_DIR"), "/vks_supply.sql")), &[&nodes])?;
     let groups: Vec<_> = rows
@@ -969,16 +969,33 @@ pub(super) async fn summary(
                 **id == "default" && state(std::slice::from_ref(*snapshot)) == "current"
             })
             .and_then(|(_, snapshot)| snapshot.report.clone());
-        tokio::task::spawn_blocking(move || managed_supply(report.as_deref()))
+        tokio::task::spawn_blocking(move || shared_supply(report.as_deref()))
             .await
             .map_err(internal)?
             .ok()
     } else {
         None
     };
-    let edge_bytes = tokio::task::spawn_blocking(|| {
-        super::edge::observed_edge_bytes(&mut crate::storage::connect()?)
-    }).await.map_err(internal)?.ok().flatten();
+    let all_clusters = scope.cluster.is_none();
+    let region = scope.region.clone();
+    let (edge_bytes, managed_clusters) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut db = crate::storage::connect()?;
+        let edge_bytes = super::edge::observed_edge_bytes(&mut db).ok().flatten();
+        let clusters = if all_clusters {
+            db.query_one(
+                include_str!(concat!(env!("OUT_DIR"), "/vks_monitor_clusters.sql")),
+                &[&region],
+            )
+            .ok()
+            .map(|row| row.get::<_, Value>(0))
+        } else {
+            None
+        };
+        Ok((edge_bytes, clusters))
+    })
+    .await
+    .map_err(internal)?
+    .unwrap_or_default();
     let network_scope = scope.cluster.clone();
     let network_region = scope.region.clone();
     let workers: Vec<_> = app.config.workers.keys().cloned().collect();
@@ -1138,7 +1155,7 @@ pub(super) async fn summary(
     Ok(Json(json!({
         "site_inventory": inventory,
         "edge_bytes_global":edge_bytes,
-        "managed_vks": managed, "vks_global": supply,
+        "managed_clusters": managed_clusters, "managed_vks": managed, "vks_global": supply,
         "configured_hosts": configured_hosts,
         "host_health": host_health,
         "host_issues": issues,
@@ -1332,10 +1349,12 @@ pub(super) async fn resources(
         return Err((StatusCode::NOT_FOUND, "Unknown fleet resource."));
     }
     let status = query.status.as_deref().unwrap_or("all");
-    if !matches!(status, "all" | "ready" | "not-ready")
-        && !(resource == "pods" && matches!(status, "running" | "pending"))
-        && !(resource == "nodes" && status == "current-not-ready")
-    {
+    if !matches!(
+        (resource.as_str(), status),
+        (_, "all" | "ready" | "not-ready")
+            | ("pods", "running" | "pending")
+            | ("nodes", "current-not-ready")
+    ) {
         return Err((StatusCode::BAD_REQUEST, "Unsupported status filter."));
     }
     if query

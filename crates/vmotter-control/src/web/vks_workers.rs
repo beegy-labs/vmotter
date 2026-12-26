@@ -1,6 +1,83 @@
+use super::vks_retirement::{Failure, failure, verified_actor};
 use super::*;
 use axum::Extension;
 use serde_json::json;
+
+pub(super) fn available_worker_images(app: &App) -> BTreeMap<Uuid, Vec<String>> {
+    app.config
+        .managed_vks_executor
+        .iter()
+        .flat_map(|settings| &settings.worker_subnets)
+        .filter_map(|subnet| {
+            let profile = app.config.managed_subnets.get(subnet)?;
+            let worker = app.config.workers.get(&profile.worker)?;
+            worker.management_network.as_ref()?;
+            Some((*subnet, worker.images.keys().cloned().collect()))
+        })
+        .collect()
+}
+
+pub(super) async fn list_nodes(
+    Path(cluster): Path<Uuid>,
+    Extension(auth::ProjectScope(project)): Extension<auth::ProjectScope>,
+    principal: Option<Extension<auth::Principal>>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(Extension(auth::Principal(actor))) = principal else {
+        return Err((StatusCode::FORBIDDEN, "A managed VKS account is required."));
+    };
+    task::spawn_blocking(move || {
+        let row = crate::storage::connect()
+            .map_err(internal)?
+            .query_opt(
+                include_str!(concat!(env!("OUT_DIR"), "/vks_nodes.sql")),
+                &[&cluster, &project, &actor],
+            )
+            .map_err(internal)?
+            .ok_or((StatusCode::NOT_FOUND, "Managed VKS cluster not found."))?;
+        Ok(Json(row.get(0)))
+    })
+    .await
+    .map_err(internal)?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AddNodes {
+    request_id: Uuid,
+    count: i32,
+    subnet_id: Uuid,
+    release_id: String,
+    template_id: Uuid,
+    template_revision: i32,
+}
+
+pub(super) async fn add_nodes(
+    State(app): State<App>,
+    Path(cluster): Path<Uuid>,
+    Extension(auth::ProjectScope(project)): Extension<auth::ProjectScope>,
+    principal: Option<Extension<auth::Principal>>,
+    Json(input): Json<AddNodes>,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let actor = verified_actor(&app, principal)?;
+    let request = GroupRequest {
+        subnet_id: input.subnet_id,
+        release_id: input.release_id,
+        template_id: input.template_id,
+        template_revision: input.template_revision,
+        desired: input.count,
+        revision: None,
+    };
+    allocate(
+        &app,
+        actor,
+        project,
+        cluster,
+        None,
+        Some(input.request_id),
+        request,
+    )
+    .await
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,119 +90,105 @@ pub(super) struct GroupRequest {
     revision: Option<i64>,
 }
 
-pub(super) const WORKER_OPTIONS_SQL: &str = "SELECT jsonb_build_object('enabled',true,'subnets',(
-                SELECT coalesce(jsonb_agg(jsonb_build_object('id',s.id,'name',s.name,'zone',z.name)
-                    ORDER BY z.name,s.name,s.id),'[]'::jsonb)
-                FROM vmotter.subnets s JOIN vmotter.network_zones z ON z.id=s.zone_id
-                WHERE s.id=ANY($4) AND s.vpc_id=c.vpc_id AND s.region_id=c.region_id AND NOT s.external_dhcp
-             ),'profiles',(
-                SELECT coalesce(jsonb_agg(jsonb_build_object('release_id',r.id,'template_id',t.id,
-                    'revision',t.revision,'name',t.name,'subnet_ids',locations.ids) ORDER BY t.name,r.id,t.id),'[]'::jsonb)
-                FROM vmotter.vks_worker_releases r JOIN vmotter.instance_templates t ON t.image=r.image AND t.enabled
-                CROSS JOIN LATERAL (
-                    SELECT coalesce(jsonb_agg(s.id ORDER BY s.id),'[]'::jsonb) AS ids
-                    FROM vmotter.subnets s
-                    WHERE s.id=ANY($4) AND s.vpc_id=c.vpc_id AND s.region_id=c.region_id
-                        AND NOT s.external_dhcp AND ($5::jsonb->s.id::text) ? r.image
-                ) locations
-                WHERE r.enabled AND r.kubernetes_version=c.kubernetes_version AND jsonb_array_length(locations.ids)>0
-             ))
-             FROM vmotter.vks_clusters c
-             JOIN vmotter.project_members m ON m.project_id=c.project_id AND m.user_id=$3 AND m.role='operator'
-             JOIN vmotter.users u ON u.id=m.user_id AND u.enabled
-             WHERE c.id=$1 AND c.project_id=$2 AND c.kind='managed' AND c.desired_state='present'";
-
-pub(super) async fn group_options(
-    State(app): State<App>,
-    Path(cluster): Path<Uuid>,
-    Extension(auth::ProjectScope(project)): Extension<auth::ProjectScope>,
-    principal: Option<Extension<auth::Principal>>,
-) -> Result<Json<Value>, ApiError> {
-    let Some((Extension(auth::Principal(actor)), settings)) = principal.zip(
-        app.config.managed_vks_executor.as_ref().filter(|s| s.accept_requests),
-    ) else {
-        return Ok(Json(json!({"enabled":false})));
-    };
-    let mut images = serde_json::Map::new();
-    let subnets: Vec<_> = settings.worker_subnets.iter().copied().filter(|id| {
-        let Some(worker) = app.config.managed_subnets.get(id)
-            .and_then(|profile| app.config.workers.get(&profile.worker))
-            .filter(|worker| worker.management_network.is_some())
-        else { return false };
-        images.insert(id.to_string(),json!(worker.images.keys().collect::<Vec<_>>()));
-        true
-    }).collect();
-    task::spawn_blocking(move || -> Result<_, ApiError> {
-        let row = crate::storage::connect().map_err(internal)?.query_opt(
-            WORKER_OPTIONS_SQL,
-            &[&cluster,&project,&actor,&subnets,&Value::Object(images)],
-        ).map_err(internal)?;
-        Ok(Json(row.map_or_else(|| json!({"enabled":false}), |row| row.get(0))))
-    }).await.map_err(internal)?
-}
-
+// Older clients set an absolute target using a name and revision. Node clients
+// increment capacity once per request ID. Both use the same locked allocation.
 pub(super) async fn reserve_group(
     State(app): State<App>,
     Path((cluster, name)): Path<(Uuid, String)>,
     Extension(auth::ProjectScope(project)): Extension<auth::ProjectScope>,
     principal: Option<Extension<auth::Principal>>,
     Json(request): Json<GroupRequest>,
-) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    fn error(status: StatusCode, code: &str) -> (StatusCode, Json<Value>) {
-        (status, Json(json!({"code":code})))
-    }
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let actor = verified_actor(&app, principal)?;
+    allocate(&app, actor, project, cluster, Some(name), None, request).await
+}
 
-    let Some(Extension(auth::Principal(actor))) = principal else {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "managed_vks_operator_required",
+async fn allocate(
+    app: &App,
+    actor: Uuid,
+    project: String,
+    cluster: Uuid,
+    name: Option<String>,
+    request_id: Option<Uuid>,
+    request: GroupRequest,
+) -> Result<(StatusCode, Json<Value>), Failure> {
+    let images = available_worker_images(app)
+        .remove(&request.subnet_id)
+        .unwrap_or_default();
+    if name.is_some() && images.is_empty() {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "invalid_vks_worker_subnet",
         ));
-    };
-    let settings = app
-        .config
-        .managed_vks_executor
-        .as_ref()
-        .filter(|s| s.accept_requests)
-        .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "managed_vks_unavailable"))?;
-    let worker = app.config.managed_subnets.get(&request.subnet_id)
-        .filter(|_| settings.worker_subnets.contains(&request.subnet_id))
-        .and_then(|profile| app.config.workers.get(&profile.worker))
-        .filter(|worker| worker.management_network.is_some())
-        .ok_or_else(|| error(StatusCode::BAD_REQUEST,"invalid_vks_worker_subnet"))?;
-    let images: Vec<_> = worker.images.keys().cloned().collect();
+    }
     task::spawn_blocking(move || {
-        let mut db = crate::storage::connect()
-            .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE,"capacity_unknown"))?;
-        let image_available: bool = db.query_one(
-            "SELECT EXISTS (SELECT 1 FROM vmotter.vks_worker_releases WHERE id=$1 AND image=ANY($2) AND enabled)",
-            &[&request.release_id,&images],
-        ).map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE,"capacity_unknown"))?.get(0);
-        if !image_available {
-            return Err(error(StatusCode::BAD_REQUEST,"invalid_vks_worker_group"));
-        }
-        let row = db.query_one(
-            "SELECT group_id,revision FROM vmotter.reserve_vks_worker_group($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
-            &[&actor,&project,&cluster,&name,&request.subnet_id,&request.release_id,&request.template_id,
-              &request.template_revision,&request.desired,&request.revision],
-        ).map_err(|failure| match failure.code().map(postgres::error::SqlState::code) {
-            Some("42501") => error(StatusCode::FORBIDDEN,"managed_vks_operator_required"),
-            Some("22023") => error(StatusCode::BAD_REQUEST,"invalid_vks_worker_group"),
-            Some("P7401") => error(StatusCode::CONFLICT,"quota_exceeded"),
-            Some("P7402") => error(StatusCode::CONFLICT,"vks_worker_group_conflict"),
-            Some("P7403") => error(StatusCode::CONFLICT,"capacity_unavailable"),
-            _ => error(StatusCode::SERVICE_UNAVAILABLE,"capacity_unknown"),
-        })?;
-        let id: Uuid = row.get(0);
-        let revision: i64 = row.get(1);
-        Ok((StatusCode::ACCEPTED,Json(json!({"group_id":id,"revision":revision}))))
-    }).await.map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE,"capacity_unknown"))?
+        let row = crate::storage::connect().map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE,"capacity_unknown"))?
+            .query_one(
+                "SELECT group_id,revision,added FROM vmotter.allocate_vks_nodes($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                &[&actor,&project,&cluster,&name,&request.subnet_id,&request.release_id,&request.template_id,
+                    &request.template_revision,&request.desired,&request.revision,&request_id,&images],
+            ).map_err(|error| match error.code().map(postgres::error::SqlState::code) {
+                Some("42501") => failure(StatusCode::FORBIDDEN,"managed_vks_operator_required"),
+                Some("22023") if name.is_some() => failure(StatusCode::BAD_REQUEST,"invalid_vks_worker_group"),
+                Some("22023") => failure(StatusCode::BAD_REQUEST,"invalid_vks_node_spec"),
+                Some("P7401") => failure(StatusCode::CONFLICT,"quota_exceeded"),
+                Some("P7402") if name.is_some() => failure(StatusCode::CONFLICT,"vks_worker_group_conflict"),
+                Some("P7402") => failure(StatusCode::CONFLICT,"vks_node_conflict"),
+                Some("P7403") => failure(StatusCode::CONFLICT,"capacity_unavailable"),
+                Some("P7405") => failure(StatusCode::CONFLICT,"vks_node_limit"),
+                _ => failure(StatusCode::SERVICE_UNAVAILABLE,"capacity_unknown"),
+            })?;
+        let result = if let Some(id) = request_id {
+            json!({"request_id":id,"node_ids":row.get::<_,Vec<Uuid>>(2)})
+        } else {
+            json!({"group_id":row.get::<_,Uuid>(0),"revision":row.get::<_,i64>(1)})
+        };
+        Ok((StatusCode::ACCEPTED,Json(result)))
+    }).await.map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE,"capacity_unknown"))?
+}
+
+pub(super) const NODE_OPTIONS_SQL: &str = include_str!(concat!(env!("OUT_DIR"), "/vks_node_options.sql"));
+
+pub(super) async fn node_options(
+    State(app): State<App>,
+    Path(cluster): Path<Uuid>,
+    Extension(auth::ProjectScope(project)): Extension<auth::ProjectScope>,
+    principal: Option<Extension<auth::Principal>>,
+) -> Result<Json<Value>, ApiError> {
+    let Ok(actor) = verified_actor(&app, principal) else {
+        return Ok(Json(json!({"enabled":false})));
+    };
+    let images = available_worker_images(&app);
+    task::spawn_blocking(move || -> Result<_, ApiError> {
+        let row = crate::storage::connect()
+            .map_err(internal)?
+            .query_opt(
+                NODE_OPTIONS_SQL,
+                &[&cluster, &project, &actor, &json!(images)],
+            )
+            .map_err(internal)?;
+        Ok(Json(row.map_or_else(
+            || json!({"enabled":false}),
+            |row| row.get(0),
+        )))
+    })
+    .await
+    .map_err(internal)?
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpdatePath {
+    id: Uuid,
+    name: Option<String>,
+    operation: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RolloutRequest {
     request_id: Uuid,
-    group_id: Uuid,
+    group_id: Option<Uuid>,
+    node_ids: Option<Vec<Uuid>>,
     revision: i64,
     release_id: String,
     template_id: Uuid,
@@ -134,97 +197,173 @@ pub(super) struct RolloutRequest {
 
 pub(super) async fn start_rollout(
     State(app): State<App>,
-    Path((cluster,name)): Path<(Uuid,String)>,
+    Path(path): Path<UpdatePath>,
     Extension(auth::ProjectScope(project)): Extension<auth::ProjectScope>,
     principal: Option<Extension<auth::Principal>>,
     Json(input): Json<RolloutRequest>,
-) -> Result<(StatusCode,Json<Value>),ApiError> {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let Some(Extension(auth::Principal(actor))) = principal else {
-        return Err((StatusCode::FORBIDDEN,"A managed VKS account is required."));
+        return Err((StatusCode::FORBIDDEN, "A managed VKS account is required."));
     };
-    let settings = app.config.managed_vks_executor.as_ref().filter(|s| s.accept_requests)
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE,"Managed VKS worker changes are unavailable."))?;
-    let images: BTreeMap<Uuid,Vec<String>> = settings.worker_subnets.iter().filter_map(|subnet| {
-        let profile = app.config.managed_subnets.get(subnet)?;
-        let worker = app.config.workers.get(&profile.worker)?;
-        worker.management_network.as_ref()?;
-        Some((*subnet,worker.images.keys().cloned().collect()))
-    }).collect();
-    task::spawn_blocking(move || -> Result<_,ApiError> {
+    if !app
+        .config
+        .managed_vks_executor
+        .as_ref()
+        .is_some_and(|s| s.accept_requests)
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Managed VKS node changes are unavailable.",
+        ));
+    }
+    let images = available_worker_images(&app);
+    task::spawn_blocking(move || {
         let mut db = crate::storage::connect().map_err(internal)?;
-        let mut tx = db.transaction().map_err(internal)?;
-        tx.query_one("SELECT 1 FROM vmotter.vks_quota_policies WHERE scope='global' AND target='' FOR UPDATE",&[])
-            .map_err(internal)?;
-        let group = tx.query_opt(
-            "SELECT c.generation,g.subnet_id,g.revision,g.release_id
-             FROM vmotter.vks_clusters c JOIN vmotter.vks_worker_groups g ON g.cluster_id=c.id AND g.project_id=c.project_id
-             JOIN vmotter.project_members m ON m.project_id=c.project_id AND m.user_id=$5 AND m.role='operator'
-             JOIN vmotter.users u ON u.id=m.user_id AND u.enabled
-             WHERE c.id=$1 AND c.project_id=$2 AND c.kind='managed' AND c.desired_state='present' AND c.observed_state='ready'
-               AND g.id=$3 AND g.name=$4 AND g.retired_at IS NULL AND g.retirement_requested_at IS NULL
-             FOR UPDATE OF c,g",
-            &[&cluster,&project,&input.group_id,&name,&actor],
-        ).map_err(internal)?.ok_or((StatusCode::NOT_FOUND,"Managed VKS worker group not found."))?;
-        if let Some(previous) = tx.query_opt(
-            "SELECT group_id=$2 AND actor_id=$3 AND group_revision=$4 AND release_id=$5 AND template_id=$6 AND template_revision=$7
-             FROM vmotter.vks_managed_worker_rollouts WHERE id=$1",
-            &[&input.request_id,&input.group_id,&actor,&input.revision,&input.release_id,&input.template_id,&input.template_revision],
-        ).map_err(internal)? {
-            if previous.get::<_,bool>(0) { return Ok((StatusCode::ACCEPTED,Json(json!({"operation_id":input.request_id})))); }
-            return Err((StatusCode::CONFLICT,"The rollout request ID is already in use."));
+        schedule_update(&mut db, actor, &project, path, input, &images)
+    })
+    .await
+    .map_err(internal)?
+}
+
+fn schedule_update(
+    db: &mut postgres::Client,
+    actor: Uuid,
+    project: &str,
+    path: UpdatePath,
+    mut input: RolloutRequest,
+    images: &BTreeMap<Uuid, Vec<String>>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let UpdatePath {
+        id: cluster, name, ..
+    } = path;
+    match (&name, input.group_id, &mut input.node_ids) {
+        (None, None, Some(ids)) if !ids.is_empty() && ids.len() <= 64 => {
+            ids.sort_unstable();
+            if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err((StatusCode::BAD_REQUEST, "Duplicate VKS node."));
+            }
         }
-        if group.get::<_,i64>(2)!=input.revision || group.get::<_,String>(3)==input.release_id {
-            return Err((StatusCode::CONFLICT,"Choose a different release for the current worker group."));
-        }
-        let available = images.get(&group.get::<_,Uuid>(1)).cloned().unwrap_or_default();
-        let inserted = tx.execute(
-            "INSERT INTO vmotter.vks_managed_worker_rollouts
-                 (id,cluster_id,group_id,actor_id,generation,group_revision,release_id,template_id,template_revision,control_plane_upgrade_id)
-             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,
-                (SELECT p.id FROM vmotter.vks_control_plane_patches p WHERE p.cluster_id=$2 AND p.state='prepared'
-                      AND p.upgrade_stage='workers')
-             FROM vmotter.vks_worker_groups g JOIN vmotter.vks_clusters c ON c.id=g.cluster_id
-             JOIN vmotter.vks_worker_releases l ON l.id=$7 AND l.enabled AND l.kubernetes_version=c.kubernetes_version
-             JOIN vmotter.instance_templates t ON t.id=$8 AND t.revision=$9 AND t.image=l.image AND t.enabled
-             WHERE g.id=$3 AND l.image=ANY($10)
-               AND (g.vcpus,g.memory_mib,g.root_disk_gib,g.data_disk_gib)=(t.vcpus,t.memory_mib,t.root_disk_gib,t.data_disk_gib)
-               AND NOT EXISTS (SELECT 1 FROM vmotter.vks_control_plane_patches p WHERE p.cluster_id=c.id
-                  AND p.state IN ('queued','backing_up','prepared','inspecting')
-                  AND NOT (p.upgrade_stage='workers' AND EXISTS (
-                      SELECT 1 FROM jsonb_to_recordset(p.worker_plan) AS plan(group_id uuid,release_id text,template_id uuid,template_revision integer)
-                      WHERE (plan.group_id,plan.release_id,plan.template_id,plan.template_revision)=(g.id,l.id,t.id,t.revision)
-                  )))
-               AND NOT EXISTS (SELECT 1 FROM vmotter.vks_worker_retirements r WHERE r.cluster_id=c.id AND r.phase<>'released')
-             ON CONFLICT DO NOTHING",
-            &[&input.request_id,&cluster,&input.group_id,&actor,&group.get::<_,i64>(0),&input.revision,
-                &input.release_id,&input.template_id,&input.template_revision,&available],
-        ).map_err(internal)?;
-        if inserted!=1 {
-            return Err((StatusCode::CONFLICT,"Choose an available release with the same worker size and no active maintenance."));
-        }
-        tx.commit().map_err(internal)?;
-        Ok((StatusCode::ACCEPTED,Json(json!({"operation_id":input.request_id}))))
-    }).await.map_err(internal)?
+        (Some(_), Some(_), None) => {}
+        _ => return Err((StatusCode::BAD_REQUEST, "Invalid VKS node selection.")),
+    }
+    let mut tx = db.transaction().map_err(internal)?;
+    let generation: i64 = tx
+        .query_one(
+            "SELECT (vmotter.lock_vks_node_scope($1,$2,$3)).generation",
+            &[&actor, &project, &cluster],
+        )
+        .map_err(
+            |error| match error.code().map(postgres::error::SqlState::code) {
+                Some("42501") => (StatusCode::FORBIDDEN, "A managed VKS operator is required."),
+                Some("P7403") => (StatusCode::NOT_FOUND, "Managed VKS cluster not found."),
+                _ => internal(error),
+            },
+        )?
+        .get(0);
+    let accepted = (
+        StatusCode::ACCEPTED,
+        Json(json!({"operation_id":input.request_id})),
+    );
+    if let Some(previous) = tx.query_opt(
+        "SELECT w.cluster_id=$2 AND w.actor_id=$3 AND w.group_revision=$4 AND w.release_id=$5
+             AND w.template_id=$6 AND w.template_revision=$7 AND w.requested_nodes IS NOT DISTINCT FROM $8
+             AND ($9::uuid IS NULL OR (g.id=$9 AND g.name=$10))
+         FROM vmotter.vks_managed_worker_rollouts w JOIN vmotter.vks_worker_groups g ON g.id=w.group_id
+         WHERE w.id=$1",
+        &[&input.request_id,&cluster,&actor,&input.revision,&input.release_id,&input.template_id,
+          &input.template_revision,&input.node_ids,&input.group_id,&name],
+    ).map_err(internal)? {
+        return if previous.get::<_,bool>(0) { Ok(accepted) } else {
+            Err((StatusCode::CONFLICT,"The rollout request ID is already in use."))
+        };
+    }
+    // Resolve the internal group only under the cluster lock. A replacement or
+    // resize since the user reviewed the node list invalidates the whole update.
+    let group = tx
+        .query_opt(
+            "SELECT g.id,g.subnet_id
+         FROM vmotter.vks_worker_groups g
+         WHERE g.cluster_id=$1 AND g.project_id=$2 AND g.revision=$3 AND g.release_id<>$4
+           AND g.retired_at IS NULL AND g.retirement_requested_at IS NULL
+           AND ((g.id=$5 AND g.name=$6) OR ($7::uuid[] IS NOT NULL AND
+                $7=(SELECT array_agg(n.id ORDER BY n.id) FROM vmotter.vks_node_health n
+                    WHERE n.group_id=g.id
+                    HAVING count(*)=g.desired_count AND bool_and(n.confirmed_ready IS TRUE))))
+         FOR UPDATE OF g",
+            &[
+                &cluster,
+                &project,
+                &input.revision,
+                &input.release_id,
+                &input.group_id,
+                &name,
+                &input.node_ids,
+            ],
+        )
+        .map_err(internal)?
+        .ok_or((
+            StatusCode::CONFLICT,
+            "Refresh the nodes and choose a different release.",
+        ))?;
+    let group_id: Uuid = group.get(0);
+    let available = images
+        .get(&group.get::<_, Uuid>(1))
+        .cloned()
+        .unwrap_or_default();
+    let inserted = tx.execute(
+        "INSERT INTO vmotter.vks_managed_worker_rollouts
+             (id,cluster_id,group_id,actor_id,generation,group_revision,release_id,template_id,template_revision,requested_nodes,control_plane_upgrade_id)
+         SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$11,
+            (SELECT p.id FROM vmotter.vks_control_plane_patches p WHERE p.cluster_id=$2 AND p.state='prepared'
+                  AND p.upgrade_stage='workers')
+         FROM vmotter.vks_worker_groups g JOIN vmotter.vks_clusters c ON c.id=g.cluster_id
+         JOIN vmotter.vks_worker_releases l ON l.id=$7 AND l.enabled AND l.kubernetes_version=c.kubernetes_version
+         JOIN vmotter.instance_templates t ON t.id=$8 AND t.revision=$9 AND t.image=l.image AND t.enabled
+         WHERE g.id=$3 AND l.image=ANY($10)
+           AND (g.vcpus,g.memory_mib,g.root_disk_gib,g.data_disk_gib)=(t.vcpus,t.memory_mib,t.root_disk_gib,t.data_disk_gib)
+           AND NOT EXISTS (SELECT 1 FROM vmotter.vks_control_plane_patches p WHERE p.cluster_id=c.id
+              AND p.state IN ('queued','backing_up','prepared','inspecting')
+              AND NOT (p.upgrade_stage='workers' AND EXISTS (
+                  SELECT 1 FROM jsonb_to_recordset(p.worker_plan) AS plan(group_id uuid,release_id text,template_id uuid,template_revision integer)
+                  WHERE (plan.group_id,plan.release_id,plan.template_id,plan.template_revision)=(g.id,l.id,t.id,t.revision)
+              )))
+           AND NOT EXISTS (SELECT 1 FROM vmotter.vks_worker_retirements r WHERE r.cluster_id=c.id AND r.phase<>'released')
+         ON CONFLICT DO NOTHING",
+        &[&input.request_id,&cluster,&group_id,&actor,&generation,&input.revision,
+            &input.release_id,&input.template_id,&input.template_revision,&available,&input.node_ids],
+    ).map_err(internal)?;
+    if inserted != 1 {
+        return Err((
+            StatusCode::CONFLICT,
+            "Choose an available release with the same node size and no active maintenance.",
+        ));
+    }
+    tx.commit().map_err(internal)?;
+    Ok(accepted)
 }
 
 pub(super) async fn cancel_rollout(
-    Path((cluster,name,operation)): Path<(Uuid,String,Uuid)>,
+    Path(UpdatePath {
+        id: cluster,
+        name,
+        operation,
+    }): Path<UpdatePath>,
     Extension(auth::ProjectScope(project)): Extension<auth::ProjectScope>,
     principal: Option<Extension<auth::Principal>>,
-) -> Result<StatusCode,ApiError> {
+) -> Result<StatusCode, ApiError> {
     let Some(Extension(auth::Principal(actor))) = principal else {
-        return Err((StatusCode::FORBIDDEN,"A managed VKS account is required."));
+        return Err((StatusCode::FORBIDDEN, "A managed VKS account is required."));
     };
     task::spawn_blocking(move || -> Result<_,ApiError> {
         let changed = crate::storage::connect().map_err(internal)?.execute(
             "UPDATE vmotter.vks_managed_worker_rollouts w SET state='cancelled',updated_at=now()
              FROM vmotter.vks_worker_groups g JOIN vmotter.project_members m ON m.project_id=g.project_id AND m.role='operator'
              JOIN vmotter.users u ON u.id=m.user_id AND u.enabled
-             WHERE w.id=$1 AND w.cluster_id=$2 AND w.group_id=g.id AND g.name=$3 AND g.project_id=$4 AND m.user_id=$5
+             WHERE w.id=$1 AND w.cluster_id=$2 AND w.group_id=g.id AND g.cluster_id=w.cluster_id AND ($3::text IS NULL OR g.name=$3) AND g.project_id=$4 AND m.user_id=$5
                AND w.state IN ('waiting','cancelled') AND w.replacement IS NULL",
             &[&operation,&cluster,&name,&project,&actor],
         ).map_err(internal)?;
-        if changed!=1 { return Err((StatusCode::CONFLICT,"The worker rollout has an active replacement.")); }
+        if changed!=1 { return Err((StatusCode::CONFLICT,"This node update cannot be cancelled.")); }
         Ok(StatusCode::NO_CONTENT)
     }).await.map_err(internal)?
 }
@@ -343,16 +482,54 @@ mod rollout_tests {
             "SELECT group_id FROM vmotter.reserve_vks_worker_group($1,'rollout',$2,'workers',$3,'source',$4,1,1,NULL)",
             &[&actor,&cluster,&subnet,&template],
         )?.get(0);
+        let idle: Uuid = db.query_one(
+            "SELECT group_id FROM vmotter.reserve_vks_worker_group($1,'rollout',$2,'idle',$3,'source',$4,1,0,NULL)",
+            &[&actor,&cluster,&subnet,&template],
+        )?.get(0);
         let old_uid = Uuid::new_v4();
         let original: Uuid = db.query_one(
             "UPDATE vmotter.vks_worker_reservations SET state='ready',node_uid=$2 WHERE group_id=$1 RETURNING id",
             &[&group,&old_uid],
         )?.get(0);
         let rollout = Uuid::new_v4();
-        db.execute(
-            "INSERT INTO vmotter.vks_managed_worker_rollouts(id,cluster_id,group_id,actor_id,generation,group_revision,release_id,template_id,template_revision)
-             VALUES ($1,$2,$3,$4,1,1,'target',$5,1)", &[&rollout,&cluster,&group,&actor,&template],
-        )?;
+        let update = |db: &mut postgres::Client, request_id: Uuid, ids: Vec<Uuid>| {
+            schedule_update(
+                db,
+                actor,
+                "rollout",
+                UpdatePath {
+                    id: cluster,
+                    name: None,
+                    operation: None,
+                },
+                RolloutRequest {
+                    request_id,
+                    node_ids: Some(ids),
+                    group_id: None,
+                    revision: 1,
+                    release_id: "target".into(),
+                    template_id: template,
+                    template_revision: 1,
+                },
+                &[(subnet, vec!["fixture".to_string()])].into(),
+            )
+        };
+        assert_eq!(
+            update(&mut db, rollout, vec![original, original])
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            update(&mut db, rollout, vec![original, Uuid::new_v4()])
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            update(&mut db, rollout, vec![original]).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
         let observe = |db: &mut postgres::Client, nodes: Value| -> Result<()> {
             db.execute(
                 "INSERT INTO vmotter.vks_node_observations VALUES ($1,1,now(),$2)
@@ -369,16 +546,46 @@ mod rollout_tests {
             Ok(db.query_one("SELECT reason FROM vmotter.vks_managed_worker_rollouts WHERE id=$1",&[&rollout])?.get(0))
         };
         let old = json!({"uid":old_uid,"ready":true,"master":false});
-        observe(&mut db,json!([old]))?;
+        observe(&mut db, json!([old]))?;
+        assert_eq!(
+            update(&mut db, rollout, vec![original, Uuid::new_v4()])
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            update(&mut db, rollout, vec![original]).unwrap().0,
+            StatusCode::ACCEPTED
+        );
         tick(&mut db)?;
         assert_eq!(reason(&mut db)?.as_deref(),Some("surge_budget_unavailable"));
-        assert!(db.execute("UPDATE vmotter.vks_worker_groups SET desired_count=2 WHERE id=$1",&[&group]).is_err());
         db.execute("UPDATE vmotter.project_compute_quotas SET vm_limit=2 WHERE project_id='rollout'",&[])?;
+        // A different profile must not take the slot needed by the replacement.
+        let request = Uuid::new_v4();
+        let add_sql = "SELECT added FROM vmotter.allocate_vks_nodes(
+            $1,'rollout',$2,NULL,$3,'target',$4,1,1,NULL,$5,ARRAY['fixture'])";
+        let add = db.query_one(add_sql, &[&actor, &cluster, &subnet, &template, &request]);
+        assert_eq!(add.unwrap_err().code().unwrap().code(), "P7402");
+        for id in [group, idle] {
+            let resize = db.execute(
+                "UPDATE vmotter.vks_worker_groups SET desired_count=desired_count+1 WHERE id=$1",
+                &[&id],
+            );
+            assert_eq!(resize.unwrap_err().code().unwrap().code(), "P7402");
+        }
         tick(&mut db)?;
         let replacement: Uuid = db.query_one(
             "SELECT replacement FROM vmotter.vks_managed_worker_rollouts WHERE id=$1 AND state='joining' AND victim=$2",
             &[&rollout,&original],
         )?.get(0);
+        assert_eq!(
+            update(&mut db, rollout, vec![original]).unwrap().0,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            update(&mut db, rollout, vec![replacement]).unwrap_err().0,
+            StatusCode::CONFLICT
+        );
         let new_uid = Uuid::new_v4();
         db.execute("UPDATE vmotter.vks_worker_reservations SET state='ready',node_uid=$2 WHERE id=$1",&[&replacement,&new_uid])?;
         tick(&mut db)?;
@@ -401,10 +608,37 @@ mod rollout_tests {
         assert_eq!(after.get::<_,String>(0),"target");
         assert_eq!(after.get::<_,i32>(1),1);
         assert_eq!(after.get::<_,String>(2),"succeeded");
+
+        // A rejected request has not consumed its identifier or the extra slot.
+        let mut tx = db.transaction()?;
+        let added: Vec<Uuid> = tx
+            .query_one(add_sql, &[&actor, &cluster, &subnet, &template, &request])?
+            .get(0);
+        assert_eq!(added.len(), 1);
+        tx.rollback()?;
+
+        // Later changes to the membership must not label new nodes as updated.
+        let history = |db: &mut postgres::Client| -> Result<Value> {
+            Ok(db
+                .query_one(
+                    include_str!(concat!(env!("OUT_DIR"), "/vks_nodes.sql")),
+                    &[&cluster, &"rollout", &actor],
+                )?
+                .get(0))
+        };
+        assert_eq!(
+            history(&mut db)?["updates"][0]["rollout"]["state"],
+            "succeeded"
+        );
+        db.execute(
+            "UPDATE vmotter.vks_worker_groups SET revision=revision+1 WHERE id=$1",
+            &[&group],
+        )?;
+        assert!(history(&mut db)?["updates"][0]["rollout"].is_null());
         let failing = Uuid::new_v4();
         db.execute(
             "INSERT INTO vmotter.vks_managed_worker_rollouts(id,cluster_id,group_id,actor_id,generation,group_revision,release_id,template_id,template_revision)
-             VALUES ($1,$2,$3,$4,1,2,'source',$5,1)", &[&failing,&cluster,&group,&actor,&template],
+             VALUES ($1,$2,$3,$4,1,3,'source',$5,1)", &[&failing,&cluster,&group,&actor,&template],
         )?;
         tick(&mut db)?;
         let failed_worker: Uuid = db.query_one(

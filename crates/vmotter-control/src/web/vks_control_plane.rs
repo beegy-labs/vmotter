@@ -467,7 +467,7 @@ pub(super) async fn list_worker_groups(
              FROM vmotter.vks_clusters c
              JOIN vmotter.project_members m ON m.project_id=c.project_id AND m.user_id=$3
              JOIN vmotter.users u ON u.id=m.user_id AND u.enabled
-             LEFT JOIN vmotter.vks_node_observations observation ON observation.cluster_id=c.id AND observation.generation=c.generation
+             JOIN vmotter.vks_observed_workers observation ON observation.cluster_id=c.id
              LEFT JOIN LATERAL (
                  SELECT w.name,jsonb_build_object('id',w.id,'name',w.name,'subnet_id',w.subnet_id,
                      'release_id',w.release_id,'template_id',w.template_id,'template_revision',w.template_revision,
@@ -477,27 +477,22 @@ pub(super) async fn list_worker_groups(
                      'rollout',(SELECT jsonb_build_object('id',rollout.id,'state',rollout.state,'reason',rollout.reason,'release_id',rollout.release_id)
                          FROM vmotter.vks_managed_worker_rollouts rollout WHERE rollout.group_id=w.id
                          ORDER BY rollout.updated_at DESC LIMIT 1),
-                     'provisioning',count(r.id) FILTER (WHERE r.state='provisioning' AND retire.reservation_id IS NULL),
-                     'joining',count(r.id) FILTER (WHERE r.state='joining' AND retire.reservation_id IS NULL),
+                     'provisioning',count(r.id) FILTER (WHERE r.state='provisioning' AND r.retirement IS NULL),
+                     'joining',count(r.id) FILTER (WHERE r.state='joining' AND r.retirement IS NULL),
                      'join_blocked',count(r.id) FILTER (WHERE r.state='joining' AND r.join_failure_code IS NOT NULL
-                         AND retire.reservation_id IS NULL),
-                     'reclaim_blocked',count(retire.reservation_id) FILTER (WHERE retire.phase<>'released'
-                         AND retire.blocked_reason IS NOT NULL),
+                         AND r.retirement IS NULL),
+                     'reclaim_blocked',count(r.id) FILTER (WHERE r.retirement_error IS NOT NULL),
                      'retiring',w.retirement_requested_at IS NOT NULL,
-                     'reclaiming',count(retire.reservation_id) FILTER (WHERE retire.phase<>'released'),
-                     'ready',count(r.id) FILTER (WHERE r.state='ready' AND retire.reservation_id IS NULL),
-                     'confirmed_ready',CASE WHEN observation.checked_at>now()-interval '90 seconds' THEN
-                         count(r.id) FILTER (WHERE retire.reservation_id IS NULL AND EXISTS (
-                             SELECT 1 FROM jsonb_to_recordset(observation.nodes) AS node(uid uuid,ready boolean,master boolean)
-                             WHERE node.uid=r.node_uid AND node.ready AND NOT node.master
-                         )) END,
+                     'reclaiming',count(r.retirement),
+                     'ready',count(r.id) FILTER (WHERE r.state='ready' AND r.retirement IS NULL),
+                     'confirmed_ready',CASE WHEN observation.ready_uids IS NOT NULL THEN
+                         count(r.id) FILTER (WHERE r.confirmed_ready) END,
                      'nodes_observed_at',observation.checked_at,
                      'awaiting_host',count(r.id) FILTER (WHERE r.state='awaiting_host'),
-                     'reserved',count(r.id) FILTER (WHERE r.state<>'released')) AS data
+                     'reserved',count(r.id)) AS data
                  FROM vmotter.vks_worker_groups w
                  JOIN vmotter.vks_worker_releases release ON release.id=w.release_id
-                 LEFT JOIN vmotter.vks_worker_reservations r ON r.group_id=w.id AND r.project_id=w.project_id
-                 LEFT JOIN vmotter.vks_worker_retirements retire ON retire.reservation_id=r.id
+                 LEFT JOIN vmotter.vks_node_health r ON r.group_id=w.id AND r.project_id=w.project_id
                  WHERE w.cluster_id=c.id AND w.project_id=c.project_id AND w.retired_at IS NULL
                  GROUP BY w.id,release.id
              ) g ON true
@@ -1239,7 +1234,16 @@ mod worker_tests {
         worker_reclamation(true,true,false,true)
     }
 
-    fn worker_reclamation(delete_cluster: bool, joined: bool, failed_vm: bool, internal_master: bool) -> anyhow::Result<()> {
+    struct Fixture {
+        db: postgres::Client,
+        user: Uuid,
+        cluster: Uuid,
+        template: Uuid,
+        subnet: Uuid,
+        zone: Uuid,
+    }
+
+    fn node_fixture() -> anyhow::Result<Fixture> {
         crate::storage::initialize()?;
         let mut db = crate::storage::connect()?;
         db.batch_execute(
@@ -1282,19 +1286,174 @@ mod worker_tests {
                     r.get::<_, Uuid>(4),
                 )
             })?;
+        Ok(Fixture {
+            db,
+            user,
+            cluster,
+            template,
+            subnet,
+            zone,
+        })
+    }
+
+    fn reserve_external_master(db: &mut postgres::Client) -> anyhow::Result<()> {
+        db.batch_execute(
+            "WITH host AS (
+                INSERT INTO vmotter.vks_control_plane_hosts
+                    (machine_id,management_address,host_key_fingerprint,region_id,zone_id,kubernetes_version,registered_by)
+                SELECT gen_random_uuid(),'10.200.0.1','SHA256:' || repeat('a',43),
+                       z.region_id,z.id,c.kubernetes_version,c.owner_user_id
+                FROM vmotter.network_zones z CROSS JOIN vmotter.vks_clusters c
+                WHERE z.name='b' AND c.kind='managed' RETURNING id
+            ) INSERT INTO vmotter.vks_control_plane_reservations(cluster_id,host_id)
+              SELECT c.id,h.id FROM vmotter.vks_clusters c CROSS JOIN host h WHERE c.kind='managed';
+              SELECT vmotter.reserve_vks_control_plane_quota(id) FROM vmotter.vks_clusters WHERE kind='managed';",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn node_requests_are_atomic_scoped_and_retire_only_the_selected_node() -> anyhow::Result<()> {
+        let Fixture {
+            mut db,
+            user,
+            cluster,
+            template,
+            subnet,
+            ..
+        } = node_fixture()?;
+        reserve_external_master(&mut db)?;
+        let add = |db: &mut postgres::Client, actor: Uuid, request: Uuid, count: i32| {
+            db.query_one(
+                "SELECT added FROM vmotter.allocate_vks_nodes($1,'alice',$2,NULL,$3,'standard',$4,1,$5,NULL,$6,ARRAY['worker'])",
+                &[&actor,&cluster,&subnet,&template,&count,&request],
+            ).map(|row| row.get::<_,Vec<Uuid>>(0))
+        };
+        let runtime = tokio::runtime::Runtime::new()?;
+        let nodes = |project: &str| {
+            runtime.block_on(super::super::vks_workers::list_nodes(
+                Path(cluster),
+                Extension(auth::ProjectScope(project.into())),
+                Some(Extension(auth::Principal(user))),
+            ))
+        };
+        let code = |error: postgres::Error| error.code().unwrap().code().to_owned();
+        assert_eq!(nodes("alice").unwrap().0["nodes"], json!([]));
+        assert_eq!(nodes("other").unwrap_err().0, StatusCode::NOT_FOUND);
+        let request = Uuid::new_v4();
+        assert_eq!(
+            code(add(&mut db, Uuid::new_v4(), request, 1).unwrap_err()),
+            "42501"
+        );
+        assert_eq!(code(add(&mut db, user, request, 0).unwrap_err()), "22023");
+        assert_eq!(code(add(&mut db, user, request, 63).unwrap_err()), "P7405");
+        let first = std::thread::scope(|scope| {
+            let concurrent = scope
+                .spawn(|| add(&mut crate::storage::connect().unwrap(), user, request, 1).unwrap());
+            let ids = add(&mut db, user, request, 1).unwrap();
+            assert_eq!(concurrent.join().unwrap(), ids);
+            assert_eq!(ids.len(), 1);
+            ids[0]
+        });
+        assert_eq!(code(add(&mut db, user, request, 2).unwrap_err()), "P7402");
+        let second = add(&mut db, user, Uuid::new_v4(), 1)?[0];
+        assert_ne!(first, second);
+        crate::storage::initialize()?;
+        assert_eq!(
+            code(add(&mut db, user, Uuid::new_v4(), 1).unwrap_err()),
+            "P7401"
+        );
+        let Json(inventory) = nodes("alice").unwrap();
+        let items = inventory["nodes"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["name"], format!("w-{}", first.simple()));
+        assert_eq!(items[0]["zone"], "a");
+        assert_ne!(items[0]["private_ip"], items[1]["private_ip"]);
+        assert_eq!(items[0]["state"], "awaiting_host");
+        assert_eq!(inventory["updates"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            inventory["updates"][0]["node_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(!inventory.to_string().contains("group_id"));
+        let uid = Uuid::new_v4();
+        db.execute(
+            "UPDATE vmotter.vks_worker_reservations SET state='ready',node_uid=$2 WHERE id=$1",
+            &[&second, &uid],
+        )?;
+        let status = || nodes("alice").unwrap().0["nodes"][1]["state"].clone();
+        assert_eq!(status(), "unknown");
+        db.execute(
+            "INSERT INTO vmotter.vks_node_observations VALUES ($1,1,now(),$2)",
+            &[&cluster, &json!([{"uid":uid,"master":true,"ready":true}])],
+        )?;
+        assert_eq!(status(), "not_ready");
+        db.execute(
+            "UPDATE vmotter.vks_node_observations SET nodes=$1",
+            &[&json!([{"uid":uid,"master":false,"ready":true}])],
+        )?;
+        assert_eq!(status(), "ready");
+        let monitor =
+            |db: &mut postgres::Client, region: Option<String>| -> anyhow::Result<Value> {
+                Ok(db
+                    .query_one(
+                        include_str!(concat!(env!("OUT_DIR"), "/vks_monitor_clusters.sql")),
+                        &[&region],
+                    )?
+                    .get(0))
+            };
+        let summary = monitor(&mut db, None)?;
+        assert_eq!(summary[0]["id"], cluster.to_string());
+        assert_eq!(summary[0]["ready"], 1);
+        assert_eq!(summary[0]["target"], 2);
+        assert_eq!(
+            monitor(&mut db, Some(Uuid::new_v4().to_string()))?,
+            json!([])
+        );
+        db.execute("UPDATE vmotter.vks_node_observations SET generation=2", &[])?;
+        assert_eq!(status(), "unknown");
+        db.execute("UPDATE vmotter.vks_node_observations SET generation=1,checked_at=now()-interval '91 seconds'",&[])?;
+        assert_eq!(status(), "unknown");
+        assert!(monitor(&mut db, None)?[0]["ready"].is_null());
+        let remove = |db: &mut postgres::Client, node: Uuid| {
+            db.query_one(
+            "SELECT revision FROM vmotter.retire_vks_nodes($1,'alice',$2,NULL,NULL,NULL,NULL,NULL,$3)",
+            &[&user,&cluster,&node],
+        ).map(|r|r.get::<_,i64>(0))
+        };
+        assert_eq!(code(remove(&mut db, Uuid::new_v4()).unwrap_err()), "P7404");
+        let revision = remove(&mut db, second)?;
+        assert_eq!(remove(&mut db, second)?, revision);
+        let Json(after) = nodes("alice").unwrap();
+        assert_eq!(after["nodes"][0]["id"], first.to_string());
+        assert_eq!(after["nodes"][0]["state"], "awaiting_host");
+        assert_eq!(after["nodes"][1]["state"], "reclaiming");
+        assert_eq!(add(&mut db, user, request, 1)?, vec![first]);
+        remove(&mut db, first)?;
+        assert!(db.query_one("SELECT desired_count=0 AND retirement_requested_at IS NOT NULL FROM vmotter.vks_worker_groups",&[])?.get::<_,bool>(0));
+        Ok(())
+    }
+
+    fn worker_reclamation(
+        delete_cluster: bool,
+        joined: bool,
+        failed_vm: bool,
+        internal_master: bool,
+    ) -> anyhow::Result<()> {
+        let Fixture {
+            mut db,
+            user,
+            cluster,
+            template,
+            subnet,
+            zone,
+        } = node_fixture()?;
         if failed_vm {
-            db.batch_execute(
-                "WITH host AS (
-                    INSERT INTO vmotter.vks_control_plane_hosts
-                        (machine_id,management_address,host_key_fingerprint,region_id,zone_id,kubernetes_version,registered_by)
-                    SELECT gen_random_uuid(),'10.200.0.1','SHA256:' || repeat('a',43),
-                           z.region_id,z.id,c.kubernetes_version,c.owner_user_id
-                    FROM vmotter.network_zones z CROSS JOIN vmotter.vks_clusters c
-                    WHERE z.name='b' AND c.kind='managed' RETURNING id
-                ) INSERT INTO vmotter.vks_control_plane_reservations(cluster_id,host_id)
-                  SELECT c.id,h.id FROM vmotter.vks_clusters c CROSS JOIN host h WHERE c.kind='managed';
-                  SELECT vmotter.reserve_vks_control_plane_quota(id) FROM vmotter.vks_clusters WHERE kind='managed';",
-            )?;
+            reserve_external_master(&mut db)?;
         }
         let request = |db: &mut postgres::Client, desired: i32, revision: Option<i64>| {
             db.query_one(
@@ -1383,13 +1542,19 @@ mod worker_tests {
         assert_eq!(listed.len(), 1);
         let image: String = db.query_one("SELECT image FROM vmotter.instance_templates WHERE id=$1",&[&template])?.get(0);
         let images = json!({subnet.to_string():[image]});
-        let options: Value = db.query_one(super::super::vks_workers::WORKER_OPTIONS_SQL,
-            &[&cluster,&"alice",&user,&vec![subnet],&images])?.get(0);
+        let options: Value = db.query_one(super::super::vks_workers::NODE_OPTIONS_SQL,
+            &[&cluster,&"alice",&user,&images])?.get(0);
         assert_eq!(options["subnets"].as_array().unwrap().len(), 1);
         assert_eq!(options["profiles"][0]["template_id"], template.to_string());
         assert_eq!(options["profiles"][0]["subnet_ids"][0], subnet.to_string());
-        assert!(db.query_opt(super::super::vks_workers::WORKER_OPTIONS_SQL,
-            &[&cluster,&"other",&user,&vec![subnet],&images])?.is_none());
+        assert!(db.query_opt(super::super::vks_workers::NODE_OPTIONS_SQL,
+            &[&cluster,&"other",&user,&images])?.is_none());
+        let unavailable: Value = db.query_one(
+            super::super::vks_workers::NODE_OPTIONS_SQL,
+            &[&cluster, &"alice", &user, &json!({subnet.to_string(): ["another-image"]})],
+        )?.get(0);
+        assert_eq!(unavailable["subnets"], json!([]));
+        assert_eq!(unavailable["profiles"], json!([]));
         let inventory = runtime.block_on(admin_inventory(Query(InventoryQuery {
             history:false,search:Some("ALI".into()),after:None,
         }))).unwrap().0;
