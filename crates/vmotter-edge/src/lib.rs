@@ -69,7 +69,7 @@ pub struct Policy {
     pub web_aliases: Vec<WebAliasRoute>,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebAliasRoute {
     pub hostname: String,
@@ -983,6 +983,28 @@ mod tests {
         assert!(nginx.contains("listen 127.0.0.1:18444 ssl proxy_protocol"));
         assert!(nginx.contains("real_ip_header proxy_protocol"));
         assert!(!policy.public_http_hosts().any(|name| name=="customer.example.org"));
+
+        // A newly approved control plane must not invalidate an existing alias
+        // when the web listener was started before the API upstream changed.
+        policy.kubernetes_tls.push(KubernetesTlsRoute {
+            hostname: "vks-00000000000000000000000000000002.api.example.net".into(),
+            target: "10.33.4.6:6443".parse().unwrap(),
+            validity: RouteValidity { from: 100, until: 130 },
+        });
+        assert!(policy.validate(&config).is_err());
+        let mut aliases = web_alias::listener_policy(&policy);
+        assert_eq!(aliases.web_aliases, policy.web_aliases);
+        assert!(aliases.kubernetes_tls.is_empty());
+        aliases.validate(&config).unwrap();
+        aliases.target_subnets.clear();
+        assert!(aliases.validate(&config).is_err());
+        config.kubernetes_tls = Some(KubernetesTls {
+            suffix: "api.example.net".into(),
+            _legacy_web_backend_port: None,
+            upstreams: ["10.33.4.6".parse().unwrap()].into(),
+        });
+        config.validate().unwrap();
+        policy.validate(&config).unwrap();
     }
 
     #[test]

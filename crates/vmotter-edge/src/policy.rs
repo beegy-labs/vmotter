@@ -6,6 +6,15 @@ use std::collections::BTreeSet;
 use std::net::SocketAddrV4;
 
 impl Policy {
+    // Local listeners revalidate only the routes they serve. The reconciler
+    // checks cross-protocol conflicts on the full snapshot before publishing.
+    pub(super) fn with_subnets_from(mut self, snapshot: &Policy) -> Self {
+        self.target_subnets = self.targets()
+            .filter_map(|target| snapshot.target_subnets.get(&target).map(|id| (target, *id)))
+            .collect();
+        self
+    }
+
     fn allows_target(&self, config: &Config, target: SocketAddrV4) -> bool {
         match self.target_subnets.get(&target) {
             None => config.allows_guest(target),

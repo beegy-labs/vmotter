@@ -49,14 +49,23 @@ fn binding(route: &WebAliasRoute) -> Binding {
     )
 }
 
+pub(super) fn listener_policy(policy: &Policy) -> Policy {
+    Policy {
+        web_aliases: policy.web_aliases.clone(),
+        ..Policy::default()
+    }
+    .with_subnets_from(policy)
+}
+
 pub(super) fn publish(config: &Config, policy: &Policy) -> Result<()> {
     if !config.web_aliases {
         return Ok(());
     }
+    let aliases = listener_policy(policy);
     let mut socket = UnixStream::connect(CONTROL)?;
     socket.set_write_timeout(Some(HANDSHAKE))?;
     socket.set_read_timeout(Some(HANDSHAKE))?;
-    socket.write_all(&serde_json::to_vec(policy)?)?;
+    socket.write_all(&serde_json::to_vec(&aliases)?)?;
     socket.shutdown(Shutdown::Write)?;
     let mut ack = [0; 2];
     socket.read_exact(&mut ack)?;

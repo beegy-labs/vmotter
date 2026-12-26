@@ -29,11 +29,9 @@ pub(super) fn publish(config: &Config, policy: &Policy) -> Result<()> {
     };
     let ssh_policy = Policy {
         ssh_tls: policy.ssh_tls.clone(),
-        target_subnets: policy.ssh_tls.iter().filter_map(|route| {
-            policy.target_subnets.get(&route.target).map(|subnet| (route.target, *subnet))
-        }).collect(),
         ..Policy::default()
-    };
+    }
+    .with_subnets_from(policy);
     let mut socket = UnixStream::connect(CONTROL)?;
     socket.set_write_timeout(Some(HANDSHAKE))?;
     socket.set_read_timeout(Some(HANDSHAKE))?;
