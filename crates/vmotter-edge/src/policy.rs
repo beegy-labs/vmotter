@@ -223,8 +223,10 @@ impl Policy {
     }
 
     pub(super) fn nginx(&self, config: &Config) -> String {
+        // A 253-byte DNS name plus nginx hash metadata must fit in one
+        // bucket for server_name and both HTTP and stream SNI maps.
         let mut result = format!(
-            "user www-data;\npid /run/vmotter-edge-nginx.pid;\nevents {{ worker_connections 256; }}\nhttp {{\n  log_format vmotter_traffic '$server_name $request_length $bytes_sent $status';\n  server {{ listen {} default_server; return 404; }}\n",
+            "user www-data;\npid /run/vmotter-edge-nginx.pid;\nevents {{ worker_connections 256; }}\nhttp {{\n  server_names_hash_bucket_size 512;\n  map_hash_bucket_size 512;\n  log_format vmotter_traffic '$server_name $request_length $bytes_sent $status';\n  server {{ listen {} default_server; return 404; }}\n",
             config.listen
         );
         let (public_tls, require_sni) = if let Some(tls) = &config.https {
@@ -349,7 +351,7 @@ impl Policy {
                 0,
                 "load_module /usr/lib/nginx/modules/ngx_stream_module.so;\n",
             );
-            result.push_str("stream {\n");
+            result.push_str("stream {\n  map_hash_bucket_size 512;\n");
             if config.web_aliases && let Some(tls) = &config.https {
                 let legacy = super::web_alias::LEGACY_PORT;
                 let alias = super::web_alias::PROXY_PORT;

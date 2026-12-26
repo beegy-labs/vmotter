@@ -983,6 +983,17 @@ mod tests {
         assert!(nginx.contains("listen 127.0.0.1:18444 ssl proxy_protocol"));
         assert!(nginx.contains("real_ip_header proxy_protocol"));
         assert!(!policy.public_http_hosts().any(|name| name=="customer.example.org"));
+        let long_host = format!("vks-{}.web.seoul.public.example.net", Uuid::new_v4().simple());
+        assert!(long_host.len() > 63 && valid_hostname(&long_host));
+        policy.http.push(HttpRoute {
+            hostname: long_host.clone(),
+            target: "10.72.0.4:80".parse().unwrap(),
+        });
+        policy.validate(&config).unwrap();
+        let nginx = policy.nginx(&config);
+        assert!(nginx.contains(&format!("server_name {long_host};")));
+        assert!(nginx.contains("server_names_hash_bucket_size 512;"));
+        assert_eq!(nginx.matches("map_hash_bucket_size 512;").count(), 2);
 
         // A newly approved control plane must not invalidate an existing alias
         // when the web listener was started before the API upstream changed.
