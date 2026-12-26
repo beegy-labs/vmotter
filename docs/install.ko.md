@@ -181,19 +181,44 @@ TCP 22 규칙과 그 VM의 전용 A 레코드를 사용한다. **내부 전용**
 공개 SSH 규칙을 연결할 수 없다.
 
 
-## 8. 선택 사항 — Kubernetes 현황 수집
+## 8. 관리형 VKS 노드
 
-VM만 실행한다면 클러스터 설정은 생략한다. 관리 대상은 `worker_cluster`, 추가 관측 대상은
-`admin_clusters`에 설정한다. 추가 항목의 ID는 `default`를 제외한 고유 DNS 레이블을 쓴다.
-각 항목에 `kubectl`과 `kubeconfig`의 절대 경로, `node_pool`, `join.admission_command`가 필요하다.
-컨트롤러는 이 명령에 `overview`를 인자로 전달하고 JSON 출력을 읽는다. kubeconfig만으로는
-이 보고서가 생성되지 않는다. [클러스터 설정](../crates/vmotter-control/src/vks/worker_cluster.rs)과
-[보고서 검증 코드](../crates/vmotter-control/src/web/admin_fleet.rs)를 참고한다.
-[프로젝트 접근](../examples/kubernetes-project/README.md)은 별도 설정이다.
+**VKS → 클러스터**에서 클러스터를 선택하고 **노드**를 연다. 운영 권한이 있는
+사용자는 준비된 클러스터에 서브넷, 호환되는 이미지와 사양, 수량을 선택해 노드를
+추가한다. VMOtter가 배치와 교체를 관리한다. 준비 중인 노드도 목록에 표시된다.
+현재 클러스터 세대의 관측이 없거나 마지막 관측이 90초 이상 지났으면 준비 여부를
+확인할 수 없다고 표시한다.
 
-`worker_template_release`에 `worker_releases`의 릴리스 ID를 지정하면 최초 워커
-템플릿의 이미지를 선택할 수 있다. 기존 템플릿과 워커 그룹의 릴리스는 유지된다.
-워커 그룹을 만들 때 사용할 릴리스를 선택한다.
+CLI에서 `CONSOLE`은 콘솔의 HTTPS 주소, `USERNAME`은 로그인 이름,
+`CLUSTER`는 목록에서 확인한 클러스터 UUID다. 비밀번호는 실행 후 입력한다.
+
+```sh
+vmotter vks --console "$CONSOLE" --username "$USERNAME" list
+vmotter vks --console "$CONSOLE" --username "$USERNAME" nodes "$CLUSTER"
+vmotter vks --console "$CONSOLE" --username "$USERNAME" node-options "$CLUSTER"
+```
+
+- `add-nodes`에는 `node-options`에서 확인한 서브넷, 릴리스, 템플릿과 버전을 사용한다.
+  응답을 받지 못해 다시 요청할 때는 요청 UUID와 입력값을 그대로 유지한다.
+- `update-nodes`를 실행하기 전에 `nodes`로 교체 대상을 모두 확인한다. 함께 표시된
+  노드 ID 전체와 구성 버전을 전달한다. 구성이 바뀌면 다시 조회한다.
+- `remove-node`에는 대상 노드 한 대의 UUID를 전달한다. 가동 중인 노드에서
+  워크로드를 내리고 로컬 디스크를 삭제하므로 먼저 워크로드와 데이터의 이전 가능
+  여부를 점검한다. 정리와 네트워크 경로 철회가 확인될 때까지 주소는 예약 상태로 남는다.
+
+### 기존 공유 클러스터 현황 수집
+
+VM만 실행한다면 클러스터 설정은 생략한다. 기존 공유 클러스터의 별도 현황은
+`worker_cluster`, 추가 관측 대상은 `admin_clusters`에 설정한다. 추가 항목의 ID는
+`default`를 제외한 고유 DNS 레이블을 쓴다. 각 항목에 `kubectl`과 `kubeconfig`의
+절대 경로, `node_pool`, `join.admission_command`가 필요하다. 컨트롤러는 이 명령에
+`overview`를 인자로 전달하고 JSON 출력을 읽는다.
+[클러스터 설정](../crates/vmotter-control/src/vks/worker_cluster.rs)과
+[보고서 검증 코드](../crates/vmotter-control/src/web/admin_fleet.rs),
+[공유 클러스터 접근](../examples/kubernetes-project/README.md)을 참고한다.
+
+`worker_template_release`에 `worker_releases`의 릴리스 ID를 지정하면 최초 템플릿의
+이미지를 선택할 수 있다. 기존 템플릿과 배포된 노드는 현재 릴리스를 유지한다.
 
 ## 문제 해결과 업데이트
 

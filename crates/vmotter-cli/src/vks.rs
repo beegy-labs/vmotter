@@ -16,13 +16,25 @@ pub(crate) struct ManagedVks {
     command: Action,
 }
 
+#[derive(Args)]
+struct NodeProfile {
+    #[arg(long)]
+    release: String,
+    #[arg(long)]
+    template: Uuid,
+    #[arg(long)]
+    template_revision: i32,
+    #[arg(long)]
+    request_id: Uuid,
+}
+
 #[derive(Subcommand)]
 enum Action {
     /// List approved locations and Kubernetes versions
     Options,
     /// List managed clusters accessible to this account
     List,
-    /// Read a cluster's current status, worker groups, and operation history
+    /// Read a cluster's current status, nodes, and operation history
     Status { cluster: Uuid },
     /// Request a cluster, or replay the same request with the same key
     Create {
@@ -60,7 +72,35 @@ enum Action {
         #[arg(long)]
         request_id: Uuid,
     },
-    /// Roll a worker group to a compatible release while retaining its desired size
+    /// List nodes and the exact node IDs affected by each available update
+    Nodes { cluster: Uuid },
+    /// List approved node profiles and subnets for a cluster
+    NodeOptions { cluster: Uuid },
+    /// Add nodes once per request ID
+    AddNodes {
+        cluster: Uuid,
+        #[arg(long)]
+        subnet: Uuid,
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..))]
+        count: i32,
+        #[command(flatten)]
+        profile: NodeProfile,
+    },
+    /// Drain and remove the selected node
+    RemoveNode { cluster: Uuid, node: Uuid },
+    /// Replace the exact set of nodes listed by the nodes command
+    UpdateNodes {
+        cluster: Uuid,
+        #[arg(long, value_delimiter = ',', required = true)]
+        nodes: Vec<Uuid>,
+        #[arg(long)]
+        revision: i64,
+        #[command(flatten)]
+        profile: NodeProfile,
+    },
+    /// Cancel a pending node update before its next replacement
+    CancelNodeUpdate { cluster: Uuid, operation: Uuid },
+    #[command(hide = true)]
     Rollout {
         cluster: Uuid,
         group: String,
@@ -68,14 +108,8 @@ enum Action {
         group_id: Uuid,
         #[arg(long)]
         revision: i64,
-        #[arg(long)]
-        release: String,
-        #[arg(long)]
-        template: Uuid,
-        #[arg(long)]
-        template_revision: i32,
-        #[arg(long)]
-        request_id: Uuid,
+        #[command(flatten)]
+        profile: NodeProfile,
     },
     /// List your currently recorded kubeconfig credentials
     Credentials { cluster: Uuid },
@@ -176,6 +210,16 @@ impl Console<'_> {
         )
     }
 
+    fn delete(&self, path: &str) -> Result<()> {
+        self.agent
+            .delete(format!("{}{path}", self.origin))
+            .header("Origin", self.origin)
+            .header("Cookie", self.cookie)
+            .call()
+            .context("VMOtter Console request failed")?;
+        Ok(())
+    }
+
     fn decode(
         &self,
         response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
@@ -203,9 +247,12 @@ impl Action {
                 let current = listed.as_array().context("invalid cluster list")?.iter()
                     .find(|entry| entry["id"].as_str() == Some(id.as_str()))
                     .context("cluster is unavailable to this account")?;
+                let inventory = console.get(&format!("{base}/nodes"))?;
                 Ok(json!({
                     "cluster":current,
-                    "worker_groups":console.get(&format!("{base}/worker-groups"))?,
+                    "nodes":inventory["nodes"],
+                    "updates":inventory["updates"],
+                    "observed_at":inventory["observed_at"],
                     "operations":console.get(&format!("{base}/operations"))?,
                     "control_plane_patches":console.get(&format!("{base}/control-plane-patches"))?,
                 }))
@@ -217,33 +264,46 @@ impl Action {
                     .header("Idempotency-Key",request_id.to_string())
                     .send_json(json!({"name":name,"region_id":region,"vpc_id":vpc,"zone_id":zone,"version":version})))
             }
-            Self::Retry { cluster, operation, generation, failed_attempt } => {
-                console.decode(console.agent
-                    .post(format!("{}/api/vks/clusters/{cluster}/operations/{operation}/retry",console.origin))
-                    .header("Origin",console.origin)
-                    .header("Cookie",console.cookie)
-                    .send_json(json!({"generation":generation,"failed_attempt":failed_attempt})))
-            }
+            Self::Retry { cluster, operation, generation, failed_attempt } => console.post(
+                &format!("/api/vks/clusters/{cluster}/operations/{operation}/retry"),
+                json!({"generation":generation,"failed_attempt":failed_attempt}),
+            ),
             Self::Patch { cluster,version,run_at,request_id } => console.post(
                 &format!("/api/vks/clusters/{cluster}/control-plane-patches"),
                 json!({"version":version,"run_at":run_at,"request_id":request_id}),
             ),
-            Self::Rollout { cluster,group,group_id,revision,release,template,template_revision,request_id } => {
+            Self::Nodes { cluster } => console.get(&format!("/api/vks/clusters/{cluster}/nodes")),
+            Self::NodeOptions { cluster } => console.get(&format!("/api/vks/clusters/{cluster}/node-options")),
+            Self::AddNodes { cluster,subnet,count,profile } => console.post(
+                &format!("/api/vks/clusters/{cluster}/nodes"),
+                json!({"request_id":profile.request_id,"count":count,"subnet_id":subnet,"release_id":profile.release,
+                    "template_id":profile.template,"template_revision":profile.template_revision}),
+            ),
+            Self::RemoveNode { cluster,node } => {
+                console.delete(&format!("/api/vks/clusters/{cluster}/nodes/{node}"))?;
+                Ok(json!({"node_id":node,"state":"accepted"}))
+            }
+            Self::UpdateNodes { cluster,nodes,revision,profile } => console.post(
+                &format!("/api/vks/clusters/{cluster}/node-updates"),
+                json!({"request_id":profile.request_id,"node_ids":nodes,"revision":revision,"release_id":profile.release,
+                    "template_id":profile.template,"template_revision":profile.template_revision}),
+            ),
+            Self::CancelNodeUpdate { cluster,operation } => {
+                console.delete(&format!("/api/vks/clusters/{cluster}/node-updates/{operation}"))?;
+                Ok(json!({"operation_id":operation,"state":"cancelled"}))
+            }
+            Self::Rollout { cluster,group,group_id,revision,profile } => {
                 ensure!(!group.is_empty() && group.len()<=63 && group.as_bytes()[0].is_ascii_alphanumeric()
                     && group.as_bytes()[group.len()-1].is_ascii_alphanumeric()
                     && group.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c==b'-'),
                     "invalid VKS worker group name");
                 console.post(&format!("/api/vks/clusters/{cluster}/worker-groups/{group}/rollouts"),
-                    json!({"request_id":request_id,"group_id":group_id,"revision":revision,"release_id":release,
-                        "template_id":template,"template_revision":template_revision}))
+                    json!({"request_id":profile.request_id,"group_id":group_id,"revision":revision,"release_id":profile.release,
+                        "template_id":profile.template,"template_revision":profile.template_revision}))
             }
             Self::Credentials { cluster } => console.get(&format!("/api/vks/clusters/{cluster}/credentials")),
             Self::Revoke { cluster, credential } => {
-                console.agent.delete(format!("{}/api/vks/clusters/{cluster}/credentials/{credential}",console.origin))
-                    .header("Origin",console.origin)
-                    .header("Cookie",console.cookie)
-                    .call()
-                    .context("revoke kubeconfig credential")?;
+                console.delete(&format!("/api/vks/clusters/{cluster}/credentials/{credential}"))?;
                 Ok(json!({"credential_id":credential,"state":"revoked"}))
             }
             Self::Kubeconfig { cluster, output } => {
@@ -265,5 +325,82 @@ impl Action {
                 Ok(json!({"output":output,"expires_at":issued["expires_at"],"credential_id":issued["credential_id"]}))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    #[test]
+    fn vks_commands_use_cluster_and_node_identifiers() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let parse = |args: &[&str]| {
+            crate::Cli::try_parse_from(
+                [
+                    "vmotter",
+                    "vks",
+                    "--console",
+                    "https://example.org",
+                    "--username",
+                    "alice",
+                ]
+                .into_iter()
+                .chain(args.iter().copied()),
+            )
+        };
+        let help = parse(&["--help"]).err().unwrap().to_string();
+        assert!(
+            help.contains("add-nodes")
+                && help.contains("node-options")
+                && !help.contains("worker group")
+        );
+        for action in ["nodes", "node-options", "status"] {
+            assert!(parse(&[action, id]).is_ok());
+        }
+        assert!(parse(&["remove-node", id, id]).is_ok());
+        assert!(parse(&["remove-node", id]).is_err());
+        assert!(parse(&["cancel-node-update", id, id]).is_ok());
+        let flags = [
+            "--release",
+            "stable",
+            "--template",
+            id,
+            "--template-revision",
+            "1",
+            "--request-id",
+            id,
+        ];
+        assert!(parse(&[&["add-nodes", id, "--subnet", id][..], &flags].concat()).is_ok());
+        assert!(
+            parse(
+                &[
+                    &["add-nodes", id, "--subnet", id, "--count", "0"][..],
+                    &flags
+                ]
+                .concat()
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                &[
+                    &["update-nodes", id, "--nodes", id, "--revision", "1"][..],
+                    &flags
+                ]
+                .concat()
+            )
+            .is_ok()
+        );
+        assert!(
+            parse(
+                &[
+                    &["rollout", id, "legacy", "--group-id", id, "--revision", "1"][..],
+                    &flags
+                ]
+                .concat()
+            )
+            .is_ok()
+        );
     }
 }

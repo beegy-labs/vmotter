@@ -159,21 +159,45 @@ ssh -o VersionAddendum=%h ubuntu@abc.seoul.public.example.com
 
 Withdrawal or lease expiry closes the connection. A restarted listener waits for fresh policy. To roll back, stop the listener and restore both configurations and the management access path.
 
-## 8. Optional Kubernetes reports
+## 8. Managed VKS nodes
 
-VMs work without a cluster. Set `worker_cluster` for the managed cluster.
-Use `admin_clusters` for additional reporting targets. Each entry needs
-a unique DNS label other than `default`, absolute `kubectl` and `kubeconfig`
-paths, a `node_pool` and a configured `join.admission_command`. The controller
-runs that command with the argument `overview` and reads its JSON output.
-A kubeconfig alone does not provide this report. See the [cluster configuration](../crates/vmotter-control/src/vks/worker_cluster.rs)
-and [report validation](../crates/vmotter-control/src/web/admin_fleet.rs).
-[Project access](../examples/kubernetes-project/README.md) is configured separately.
+Open **VKS → Clusters**, select a cluster, then open **Nodes**. An operator
+can add nodes to a ready cluster by choosing a subnet, a compatible image
+and size, and a count. VMOtter manages placement and replacement internally.
+A pending node appears before it is ready. If the latest observation for the
+current cluster generation is missing or older than 90 seconds, the console
+shows that readiness is unknown.
 
-Set the optional `worker_template_release` to a key in `worker_releases` to select
-the image for the initial worker template. Existing templates and worker group
-release selections are preserved. Select the intended release when creating a
-worker group.
+The CLI uses the Console HTTPS origin and prompts for your account password.
+Set `CONSOLE`, `USERNAME` and `CLUSTER` to the origin, login and cluster UUID.
+
+```sh
+vmotter vks --console "$CONSOLE" --username "$USERNAME" list
+vmotter vks --console "$CONSOLE" --username "$USERNAME" nodes "$CLUSTER"
+vmotter vks --console "$CONSOLE" --username "$USERNAME" node-options "$CLUSTER"
+```
+
+- For `add-nodes`, use the subnet, release, template and template revision from
+  `node-options`. Keep the same request UUID and parameters when retrying a lost response.
+- Review every affected node in `nodes` before using `update-nodes`. Supply the listed
+  node IDs together and the matching revision. Refresh the list if membership changes.
+- `remove-node` takes one node UUID. Removing a provisioned node drains it and
+  removes its local disks. Confirm that workloads and data can move first.
+  The address stays reserved until cleanup and network withdrawal are confirmed.
+
+### Shared Kubernetes reporting
+
+VMs work without a cluster. The optional `worker_cluster` and
+`admin_clusters` settings provide separate reports for existing installations.
+Each additional entry needs a unique DNS label other than `default`, absolute
+`kubectl` and `kubeconfig` paths, a `node_pool` and a `join.admission_command`.
+The controller calls the command with `overview` and reads JSON.
+See [cluster configuration](../crates/vmotter-control/src/vks/worker_cluster.rs),
+[report validation](../crates/vmotter-control/src/web/admin_fleet.rs)
+and [shared cluster access](../examples/kubernetes-project/README.md).
+
+The optional `worker_template_release` selects an image in `worker_releases`
+for the initial template. Existing templates and deployed nodes keep their release.
 
 ## Troubleshooting and upgrades
 
