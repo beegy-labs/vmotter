@@ -77,7 +77,7 @@ pub(super) async fn create_job(
     Json(mut input): Json<CreateRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     if project != jobs::DEFAULT_PROJECT && input.subnet_id.is_none() {
-        return Err((StatusCode::BAD_REQUEST, "Select a subnet in this project."));
+        return Err((StatusCode::BAD_REQUEST, "Select a subnet."));
     }
     if let Some(InitialSshRequest::Password { password }) = &input.initial_ssh
         && !(password.len() == 48 && password.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -275,7 +275,7 @@ pub(super) async fn create_job(
             if error.is::<crate::compute::quota::Exceeded>() {
                 return (
                     StatusCode::CONFLICT,
-                    "The project compute quota was exceeded.",
+                    "The compute limit was exceeded.",
                 );
             }
             unique_conflict(

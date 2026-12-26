@@ -11,6 +11,34 @@ pub(crate) struct Session {
     pub read_only: bool,
 }
 
+// The installation login already owns the default account. Reuse its audit
+// identity and its existing password store, including for sessions issued before
+// an upgrade. Never promote a similarly named managed or shared account.
+pub(crate) fn installation_admin(db: &mut postgres::Client) -> Result<Uuid> {
+    let mut tx = db.transaction()?;
+    let id = auth::audit_actor(&mut tx, None)?;
+    let scope = crate::jobs::DEFAULT_PROJECT;
+    tx.execute(
+        "INSERT INTO vmotter.users(id,username,legacy_project)
+         SELECT $1,'admin',id FROM vmotter.projects
+         WHERE id=$2 AND owner='admin' AND personal_owner_id IS NULL
+         ON CONFLICT DO NOTHING",
+        &[&id, &scope],
+    )?;
+    tx.query_one(
+        "SELECT 1 FROM vmotter.users
+         WHERE id=$1 AND username='admin' AND legacy_project=$2 AND enabled FOR SHARE",
+        &[&id, &scope],
+    )?;
+    tx.execute(
+        "INSERT INTO vmotter.project_members(project_id,user_id,role)
+         VALUES($1,$2,'operator') ON CONFLICT DO NOTHING",
+        &[&scope, &id],
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
 pub(crate) fn managed_cookie(cookie: Uuid) -> bool {
     cookie.get_version_num() == 8
 }
@@ -98,11 +126,11 @@ pub(crate) fn login(
             return Ok(Login::Rejected);
         }
         None
-    } else if installation_role == Some("admin") {
-        None
     } else {
         let Some(row) = tx.query_opt(
-            "SELECT project_id FROM vmotter.project_members WHERE user_id=$1 ORDER BY project_id LIMIT 1", &[&user],
+            "SELECT m.project_id FROM vmotter.project_members m
+             JOIN vmotter.projects p ON p.id=m.project_id WHERE m.user_id=$1
+             ORDER BY (p.personal_owner_id IS NOT NULL) DESC,m.project_id LIMIT 1", &[&user],
         )? else { return Ok(Login::Rejected) };
         Some(row.get::<_, String>(0))
     };
@@ -219,9 +247,11 @@ pub(crate) fn list() -> Result<Vec<User>> {
     Ok(crate::storage::connect()?
         .query(
             "SELECT u.id,u.username,u.enabled,u.installation_role,u.legacy_project,u.version,
-                coalesce((SELECT jsonb_agg(jsonb_build_object('project_id',m.project_id,'role',m.role) ORDER BY m.project_id)
-                          FROM vmotter.project_members m WHERE m.user_id=u.id),'[]'::jsonb)
-         FROM vmotter.users u ORDER BY u.username LIMIT 500",
+                coalesce((SELECT jsonb_agg(jsonb_build_object('project_id',m.project_id,'role',m.role,
+                                  'personal',p.personal_owner_id IS NOT NULL) ORDER BY m.project_id)
+                          FROM vmotter.project_members m JOIN vmotter.projects p ON p.id=m.project_id
+                          WHERE m.user_id=u.id),'[]'::jsonb)
+         FROM vmotter.users u WHERE u.username<>'admin' ORDER BY u.username LIMIT 500",
             &[],
         )?
         .into_iter()
@@ -262,11 +292,23 @@ pub(crate) fn create(input: Create, actor: Option<Uuid>) -> Result<User, Failure
     let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
     tx.query_one("SELECT pg_advisory_xact_lock(197011,7)", &[])?;
-    let user = User::from_row(tx.query_one(
+    let mut user = User::from_row(tx.query_one(
         "INSERT INTO vmotter.users(username,password_hash,installation_role) VALUES($1,$2,$3)
          RETURNING id,username,enabled,installation_role,legacy_project,version",
         &[&name, &hash, &role],
     )?);
+    if role.is_none() {
+        let scope = format!("u-{}", user.id.simple());
+        tx.execute(
+            "INSERT INTO vmotter.projects(id,owner,personal_owner_id) VALUES($1,$2,$3)",
+            &[&scope, &user.username, &user.id],
+        )?;
+        tx.execute(
+            "INSERT INTO vmotter.project_members(project_id,user_id,role) VALUES($1,$2,'operator')",
+            &[&scope, &user.id],
+        )?;
+        user.memberships = serde_json::json!([{"project_id":scope,"role":"operator","personal":true}]);
+    }
     audit(
         &mut tx,
         actor,
@@ -351,7 +393,7 @@ pub(crate) fn membership(
     locked_account(&mut tx, id, version)?;
     let project_id: Uuid = tx
         .query_opt(
-            "SELECT observation_id FROM vmotter.projects WHERE id=$1 FOR SHARE",
+            "SELECT observation_id FROM vmotter.projects WHERE id=$1 AND personal_owner_id IS NULL FOR SHARE",
             &[&project],
         )?
         .ok_or(Failure::Missing)?
@@ -399,6 +441,7 @@ pub(crate) struct Account {
     username: String,
     project: Option<String>,
     projects: Vec<String>,
+    personal: Option<String>,
     read_only: bool,
 }
 
@@ -412,13 +455,15 @@ pub(crate) fn current(key: &[u8; 32]) -> Result<Option<Account>> {
         &[&active.user_id],
     )?;
     let projects = db.query(
-        "SELECT project_id FROM vmotter.project_members WHERE user_id=$1 ORDER BY project_id",
+        "SELECT m.project_id,p.personal_owner_id IS NOT NULL FROM vmotter.project_members m
+         JOIN vmotter.projects p ON p.id=m.project_id WHERE m.user_id=$1 ORDER BY m.project_id",
         &[&active.user_id],
     )?;
     Ok(Some(Account {
         user_id: active.user_id,
         username: row.get(0),
         project: active.project,
+        personal: projects.iter().find(|row| row.get::<_, bool>(1)).map(|row| row.get(0)),
         projects: projects.into_iter().map(|row| row.get(0)).collect(),
         read_only: active.read_only,
     }))
@@ -482,4 +527,70 @@ pub(crate) fn change_password(key: &[u8; 32], previous: &str, next: &str) -> Res
     )?;
     tx.commit()?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn personal_ownership_is_automatic_private_and_stable() -> Result<()> {
+        crate::storage::initialize()?;
+        let mut db = crate::storage::connect()?;
+        let admin = installation_admin(&mut db)?;
+        let password = Uuid::new_v4().to_string();
+        let add = |name: &str, role| create(Create {
+            username: name.to_owned(), password: password.clone(), installation_role: role,
+        }, Some(admin));
+        let a = add("owner.a", None).unwrap();
+        let b = add("owner.b", None).unwrap();
+        let staff = add("staff", Some(InstallationRole::Admin)).unwrap();
+        assert!(matches!(add("owner.a", None), Err(Failure::Conflict)));
+        assert_eq!(a.memberships[0]["role"], "operator");
+        assert_eq!(a.memberships[0]["personal"], true);
+        assert_eq!(staff.memberships, serde_json::json!([]));
+        let log_in = |db: &mut postgres::Client, name: &str, management| -> Result<Login> {
+            let mut tx = db.transaction()?;
+            let result = login(&mut tx, name, &password, management)?;
+            tx.commit()?;
+            Ok(result)
+        };
+        assert!(matches!(log_in(&mut db, "staff", false)?, Login::Rejected));
+        assert!(matches!(log_in(&mut db, "staff", true)?, Login::Managed(_)));
+        assert!(matches!(log_in(&mut db, "owner.a", true)?, Login::Rejected));
+        let Login::Managed(cookie) = log_in(&mut db, "owner.a", false)? else { panic!("login") };
+        let key = auth::session_hash(cookie);
+        let a_scope = current(&key)?.unwrap().project.unwrap();
+        let b_scope = b.memberships[0]["project_id"].as_str().unwrap();
+        assert!(super::super::project_accounts::valid_slug(&a_scope));
+        assert_ne!(a_scope, b_scope);
+        assert_ne!(a_scope, crate::jobs::DEFAULT_PROJECT);
+        assert!(change_project(&key, b_scope)?.is_none());
+        assert!(change_project(&key, crate::jobs::DEFAULT_PROJECT)?.is_none());
+        assert!(membership(a.id, &a_scope, None, a.version, Some(admin)).is_err());
+        assert!(membership(b.id, &a_scope, Some(ProjectRole::Operator), b.version, Some(admin)).is_err());
+        assert!(super::super::project_accounts::save(&a_scope, "other", &password).is_err());
+        assert_eq!(db.query_one(
+            "SELECT count(*) FROM vmotter.projects WHERE personal_owner_id IS NOT NULL", &[],
+        )?.get::<_, i64>(0), 2);
+        assert_eq!(db.query_one(
+            "SELECT name FROM vmotter.resource_owners WHERE id=$1", &[&a_scope],
+        )?.get::<_, String>(0), a.username);
+        let updated = membership(a.id, "default", Some(ProjectRole::Viewer), a.version, Some(admin)).unwrap();
+        assert!(current(&key)?.is_none());
+        let Login::Managed(cookie) = log_in(&mut db, "owner.a", false)? else { panic!("login") };
+        let key = auth::session_hash(cookie);
+        let active = current(&key)?.unwrap();
+        assert_eq!(active.project.as_deref(), Some(a_scope.as_str()));
+        assert_eq!(active.personal, active.project);
+        assert_eq!(active.projects.len(), 2);
+        let switched = auth::session_hash(change_project(&key, "default")?.unwrap());
+        assert!(current(&key)?.is_none());
+        assert!(current(&switched)?.unwrap().read_only);
+        membership(a.id, "default", None, updated.version, Some(admin)).unwrap();
+        assert!(current(&switched)?.is_none());
+        assert_eq!(installation_admin(&mut db)?, admin);
+        Ok(())
+    }
 }

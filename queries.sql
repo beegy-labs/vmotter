@@ -3038,6 +3038,20 @@ CREATE TRIGGER vks_keep_host_location BEFORE UPDATE OF zone_id,region_id
     WHEN ((OLD.region_id,OLD.zone_id) IS DISTINCT FROM (NEW.region_id,NEW.zone_id))
     EXECUTE FUNCTION vmotter.keep_vks_control_plane_host_location();
 
+-- Use the same scope, override and occupancy rules for the placement picker
+-- and serialized admission. Only admission holds the lock and consumes slots.
+CREATE OR REPLACE FUNCTION vmotter.vks_control_plane_limits(
+    account text, actor uuid, region uuid, network uuid, zone uuid
+) RETURNS TABLE(scope text, target text, maximum bigint, occupied bigint)
+LANGUAGE sql STABLE AS $$
+    SELECT t.scope,t.target,coalesce(exact.maximum,defaults.maximum),
+           (SELECT count(*) FROM vmotter.vks_quota_claims c WHERE c.scope=t.scope AND c.target=t.target)
+    FROM (VALUES ('global',''), ('project',account), ('user',actor::text),
+                 ('region',region::text), ('vpc',network::text), ('zone',zone::text)) t(scope,target)
+    LEFT JOIN vmotter.vks_quota_policies exact ON exact.scope=t.scope AND exact.target=t.target
+    LEFT JOIN vmotter.vks_quota_policies defaults ON defaults.scope=t.scope AND defaults.target='';
+$$;
+
 CREATE OR REPLACE FUNCTION vmotter.reserve_vks_control_plane_quota(cluster uuid)
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
@@ -3071,21 +3085,17 @@ BEGIN
     END IF;
 
     -- New claims participate together. An exception rolls back all of them.
-    WITH requested(scope,target) AS (
-        VALUES ('global',''), ('project',entry.project_id), ('user',entry.owner_user_id::text),
-               ('region',entry.region_id::text), ('vpc',entry.vpc_id::text),
-               ('zone',control_plane_zone::text)
+    WITH requested AS (
+        SELECT * FROM vmotter.vks_control_plane_limits(entry.project_id,entry.owner_user_id,
+                                                       entry.region_id,entry.vpc_id,control_plane_zone)
     ), added AS (
         INSERT INTO vmotter.vks_quota_claims(cluster_id,scope,target)
         SELECT cluster,r.scope,r.target FROM requested r
         ON CONFLICT (cluster_id,scope,target) DO NOTHING
         RETURNING scope,target
     )
-    SELECT a.scope,a.target INTO exceeded FROM added a
-    LEFT JOIN vmotter.vks_quota_policies exact ON exact.scope=a.scope AND exact.target=a.target
-    LEFT JOIN vmotter.vks_quota_policies defaults ON defaults.scope=a.scope AND defaults.target=''
-    WHERE (SELECT count(*) FROM vmotter.vks_quota_claims c WHERE c.scope=a.scope AND c.target=a.target)
-          >= coalesce(exact.maximum,defaults.maximum)
+    SELECT a.scope,a.target INTO exceeded FROM added a JOIN requested r USING (scope,target)
+    WHERE r.occupied >= r.maximum
     ORDER BY a.scope,a.target LIMIT 1;
 
     IF FOUND THEN
@@ -3445,6 +3455,14 @@ WHERE NOT EXISTS (
         AND b.route_uid<>a.route_uid AND b.observed_until>clock_timestamp()
 );
 
+-- vmotter-query: postgresql/111_personal_accounts.sql
+-- Existing shared accounts keep their membership and resources.
+ALTER TABLE vmotter.projects ADD COLUMN IF NOT EXISTS personal_owner_id uuid
+    UNIQUE REFERENCES vmotter.users(id) ON DELETE RESTRICT;
+CREATE OR REPLACE VIEW vmotter.resource_owners AS
+SELECT p.id, COALESCE(u.username, CASE WHEN p.id='default' THEN 'admin' ELSE p.id END) AS name,
+       p.personal_owner_id IS NOT NULL AS personal
+FROM vmotter.projects p LEFT JOIN vmotter.users u ON u.id=p.personal_owner_id;
 -- vmotter-query: postgresql/schema_after_dns_backfill.sql
 -- 012 cloudflare dns
 CREATE TABLE IF NOT EXISTS vmotter.cloudflare_dns (
@@ -4168,6 +4186,7 @@ ORDER BY resource_id, job_key
 -- vmotter-query: postgresql/vks_inventory.sql
 SELECT jsonb_build_object(
     'id',c.id,'name',c.name,'project',c.project_id,'region',region.name,'vpc',vpc.name,
+    'owner',owner.name,'created_by',creator.username,
     'zones',coalesce(placement.zones,'[]'::jsonb),'version',c.kubernetes_version,
     'state',c.observed_state,'phase',op.phase,'operation_state',op.state,'failure',op.failure_code,
     'observed_at',c.observed_at,'created_at',c.created_at,'operation_at',op.updated_at,
@@ -4178,6 +4197,8 @@ SELECT jsonb_build_object(
     'nodes_observed_at',observation.checked_at,'reclaiming',workers.reclaiming,'failed_workers',workers.failed
 )
 FROM vmotter.vks_clusters c
+LEFT JOIN vmotter.resource_owners owner ON owner.id=c.project_id
+LEFT JOIN vmotter.users creator ON creator.id=c.owner_user_id
 LEFT JOIN vmotter.vks_node_observations observation ON observation.cluster_id=c.id AND observation.generation=c.generation
 LEFT JOIN vmotter.network_regions region ON region.id=c.region_id
 LEFT JOIN vmotter.vpcs vpc ON vpc.id=c.vpc_id
@@ -4212,7 +4233,8 @@ LEFT JOIN LATERAL (
 ) placement ON true
 WHERE c.kind='managed' AND (c.observed_state='absent')=$1
   AND ($2::text IS NULL OR position(lower($2) in lower(c.name))>0
-    OR position(lower($2) in lower(c.project_id))>0 OR position(lower($2) in lower(region.name))>0)
+    OR position(lower($2) in lower(c.project_id))>0 OR position(lower($2) in lower(region.name))>0
+    OR position(lower($2) in lower(owner.name))>0 OR position(lower($2) in lower(creator.username))>0)
   AND ($3::uuid IS NULL OR (c.created_at,c.id)<(
         SELECT cursor_row.created_at,cursor_row.id FROM vmotter.vks_clusters cursor_row
         WHERE cursor_row.id=$3 AND cursor_row.kind='managed'))
@@ -4226,10 +4248,11 @@ WITH usage AS (
     FROM vmotter.vks_quota_claims GROUP BY scope,target
 ), directory(scope,target,label,parent) AS (
     SELECT 'user',id::text,username,NULL::text FROM vmotter.users WHERE enabled
-    UNION ALL SELECT 'project',id,id,NULL FROM vmotter.projects
+    UNION ALL SELECT 'project',id,name,NULL FROM vmotter.resource_owners
     UNION ALL SELECT 'region',id::text,name,NULL FROM vmotter.network_regions
-    UNION ALL SELECT 'vpc',v.id::text,v.name,r.name || ' / ' || v.project_id
+    UNION ALL SELECT 'vpc',v.id::text,v.name,r.name || ' / ' || owner.name
         FROM vmotter.vpcs v JOIN vmotter.network_regions r ON r.id=v.region_id
+        JOIN vmotter.resource_owners owner ON owner.id=v.project_id
     UNION ALL SELECT 'zone',z.id::text,z.name,r.name
         FROM vmotter.network_zones z JOIN vmotter.network_regions r ON r.id=z.region_id
 ), targets AS (

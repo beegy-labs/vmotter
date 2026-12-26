@@ -263,7 +263,10 @@ pub(super) async fn admin_inventory(
     }).await.map_err(internal)?.map_err(internal)
 }
 
-const CLUSTER_OPTIONS_SQL: &str = "SELECT DISTINCT v.id,v.name,r.id,r.name,z.id,z.name,h.kubernetes_version
+const CLUSTER_OPTIONS_SQL: &str = "SELECT DISTINCT v.id,v.name,r.id,r.name,z.id,z.name,h.kubernetes_version,
+             (SELECT CASE scope WHEN 'user' THEN 'user_limit' WHEN 'zone' THEN 'zone_limit' ELSE 'cluster_limit' END
+              FROM vmotter.vks_control_plane_limits(m.project_id,m.user_id,r.id,v.id,z.id)
+              WHERE occupied>=maximum ORDER BY scope='user' DESC,scope='zone' DESC LIMIT 1) AS blocked
              FROM vmotter.project_members m
              JOIN vmotter.users u ON u.id=m.user_id AND u.enabled
              JOIN vmotter.vpcs v ON v.project_id=m.project_id AND v.id=ANY($3)
@@ -314,8 +317,13 @@ pub(super) async fn cluster_options(
     let vpcs: Vec<_> = settings.approved_vpcs.iter().copied().collect();
     task::spawn_blocking(move || -> anyhow::Result<_> {
         let mut db = crate::storage::connect()?;
-        let rows = db.query(CLUSTER_OPTIONS_SQL, &[&project, &actor, &vpcs])?;
+        let mut rows = db.query(CLUSTER_OPTIONS_SQL, &[&project, &actor, &vpcs])?;
+        let blocked = rows.first().and_then(|r| r.get::<_, Option<String>>("blocked"));
+        rows.retain(|r| r.get::<_, Option<&str>>("blocked").is_none());
         if rows.is_empty() && include_status {
+            if let Some(reason) = blocked {
+                return Ok(reply(Some(&reason), Vec::new()));
+            }
             let status = db.query_one(
                 CLUSTER_UNAVAILABLE_REASON_SQL,
                 &[&project, &actor, &vpcs],
@@ -335,7 +343,7 @@ pub(super) async fn list_clusters(
     principal: Option<Extension<auth::Principal>>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let Some(Extension(auth::Principal(actor))) = principal else {
-        return Ok(Json(Vec::new()));
+        return Err((StatusCode::FORBIDDEN, "Sign in to the Console to view clusters."));
     };
     task::spawn_blocking(move || -> anyhow::Result<_> {
         let rows = crate::storage::connect()?.query(
@@ -590,6 +598,89 @@ mod tests {
 
     #[test]
     #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
+    fn installation_login_sees_existing_clusters_without_taking_ownership() -> anyhow::Result<()> {
+        use axum::{Router, body::{Body, to_bytes}, http::{Request, header}, middleware, routing::{get, post}};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        crate::storage::initialize()?;
+        let mut db = crate::storage::connect()?;
+        db.batch_execute(
+            "INSERT INTO vmotter.projects(id,owner) VALUES ('other','other');
+             UPDATE vmotter.vks_quota_policies SET maximum=3 WHERE scope='global';
+             INSERT INTO vmotter.users(username,password_hash) VALUES ('creator','disabled');
+             INSERT INTO vmotter.project_members(project_id,user_id,role)
+             SELECT p.id,u.id,'operator' FROM vmotter.projects p CROSS JOIN vmotter.users u;
+             INSERT INTO vmotter.network_regions(name) VALUES ('lab');
+             INSERT INTO vmotter.network_zones(region_id,name) SELECT id,'lab-a' FROM vmotter.network_regions;
+             INSERT INTO vmotter.vpcs(project_id,region_id,name)
+             SELECT p.id,r.id,'vpc' FROM vmotter.projects p CROSS JOIN vmotter.network_regions r;
+             INSERT INTO vmotter.subnets(vpc_id,zone_id,region_id,name,prefix,vni)
+             SELECT v.id,z.id,z.region_id,'subnet',
+                    CASE v.project_id WHEN 'default' THEN '172.22.1.0/24'::cidr ELSE '172.22.2.0/24'::cidr END,
+                    CASE v.project_id WHEN 'default' THEN 4101 ELSE 4102 END
+             FROM vmotter.vpcs v JOIN vmotter.network_zones z USING(region_id);
+             INSERT INTO vmotter.vks_control_plane_hosts(machine_id,management_address,host_key_fingerprint,
+                 region_id,zone_id,kubernetes_version,registered_by,state,verified_by,verified_at,verification_reference)
+             SELECT gen_random_uuid(),'10.1.0.1'::inet+n,'SHA256:'||repeat('z',43),z.region_id,z.id,
+                 '1.38.0',u.id,'eligible',u.id,now(),'test'
+             FROM vmotter.network_zones z CROSS JOIN vmotter.users u CROSS JOIN generate_series(1,3) n;
+             SELECT vmotter.admit_vks_cluster(u.id,v.project_id,v.project_id,v.project_id,v.region_id,v.id,'1.38.0',NULL)
+             FROM vmotter.vpcs v CROSS JOIN vmotter.users u;",
+        )?;
+        let token = Uuid::new_v4().to_string();
+        let password = Uuid::new_v4().to_string();
+        let router = |shared| -> anyhow::Result<Router> {
+            let auth = Arc::new(auth::Auth::with_credentials(
+                token.clone(), Some(auth::hash_password(&password)?), None, shared,
+            )?);
+            Ok(Router::new()
+                .route("/vks/clusters", get(list_clusters))
+                .layer(middleware::from_fn_with_state((auth.clone(), true), auth::authenticate))
+                .route("/login", post(auth::console_login).with_state(auth)))
+        };
+        let runtime = tokio::runtime::Runtime::new()?;
+        let app = router(true)?;
+        let response = runtime.block_on(app.clone().oneshot(Request::post("/login")
+            .header(header::HOST, "console.example.org")
+            .header(header::ORIGIN, "https://console.example.org")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"username":"admin","password":password}).to_string()))?))?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE].to_str()?.split(';').next().unwrap();
+        crate::storage::initialize()?;
+        for app in [app.clone(), router(false)?] {
+            let response = runtime.block_on(app.oneshot(Request::get("/vks/clusters")
+                .header(header::COOKIE, cookie).body(Body::empty())?))?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = runtime.block_on(to_bytes(response.into_body(), 65536))?;
+            let clusters: Vec<Value> = serde_json::from_slice(&body)?;
+            assert_eq!(clusters.len(), 1);
+            assert_eq!(clusters[0]["name"], "default");
+            assert_eq!(clusters[0]["can_manage"], true);
+            assert_eq!(clusters[0]["can_delete"], false);
+        }
+        let response = runtime.block_on(app.oneshot(Request::get("/vks/clusters")
+            .header(header::AUTHORIZATION, format!("Bearer {token}")).body(Body::empty())?))?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let row = db.query_one(
+            "SELECT u.id,u.password_hash IS NULL,m.role FROM vmotter.users u
+             JOIN vmotter.project_members m ON m.user_id=u.id WHERE u.username='admin'", &[])?;
+        assert!(row.get::<_,bool>(1));
+        assert_eq!(row.get::<_,&str>(2), "operator");
+        let actor: Uuid = row.get(0);
+        let reason = db.query_one(CLUSTER_UNAVAILABLE_REASON_SQL, &[&"default", &actor, &Vec::<Uuid>::new()])?;
+        assert_eq!(reason.get::<_,&str>(0), "no_approved_network");
+        db.query_one(
+            "SELECT vmotter.admit_vks_cluster($1,project_id,'new','new',region_id,id,'1.38.0',NULL)
+             FROM vmotter.vpcs WHERE project_id='default'", &[&actor])?;
+        assert_eq!(db.query_one(
+            "SELECT owner_user_id FROM vmotter.vks_clusters WHERE name='new'", &[])?.get::<_,Uuid>(0), actor);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an empty PostgreSQL database via VMOTTER_DATABASE_URL"]
     fn admission_reserves_one_eligible_host_and_replays_the_same_operation() -> anyhow::Result<()> {
         let http = tokio::runtime::Runtime::new()?;
         crate::storage::initialize()?;
@@ -690,6 +781,14 @@ mod tests {
             "INSERT INTO vmotter.vks_quota_policies(scope,target,maximum) VALUES ('zone',$1,0)",
             &[&a.to_string()],
         )?;
+        let slots = db.query(CLUSTER_OPTIONS_SQL, &[&"alice", &alice, &vec![vpc]])?;
+        assert_eq!(slots[0].get::<_, &str>("blocked"), "zone_limit");
+        assert_eq!(slots[1].get::<_, Option<&str>>("blocked"), None);
+        let mut capped = db.transaction()?;
+        capped.execute("INSERT INTO vmotter.vks_quota_policies(scope,target,maximum) VALUES ('user','',0)", &[])?;
+        let slots = capped.query(CLUSTER_OPTIONS_SQL, &[&"alice", &alice, &vec![vpc]])?;
+        assert!(slots.iter().all(|row| row.get::<_, &str>("blocked") == "user_limit"));
+        capped.rollback()?;
         assert_eq!(
             code(request(&mut db, alice, "blocked", "test", Some(a)).unwrap_err()),
             "P7401"

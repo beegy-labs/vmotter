@@ -265,7 +265,7 @@ pub(super) async fn set_worker_group(
     }
     let scoped = project != jobs::DEFAULT_PROJECT;
     if scoped && (input.subnet_id.is_none() || !crate::identity::project_accounts::valid_slug(&name)) {
-        return Err((StatusCode::BAD_REQUEST, "Choose a worker group name and a VKS subnet in this project."));
+        return Err((StatusCode::BAD_REQUEST, "Choose a worker group name and a VKS subnet."));
     }
     let placement = if let Some(subnet) = input.subnet_id {
         let worker = super::managed_network::vks_worker(&app.config, subnet).ok_or((
@@ -337,7 +337,7 @@ pub(super) async fn set_worker_group(
 async fn verify_project_worker_network(app: &App, project: &str, subnet: Uuid) -> Result<(), ApiError> {
     super::vks_network::verify(app, subnet, Some(project)).await.map_err(|error| {
         eprintln!("VMOtter project VKS subnet {subnet}: {error:#}");
-        (StatusCode::CONFLICT, "Verify the VKS data subnet and the project policies before provisioning workers.")
+        (StatusCode::CONFLICT, "Verify the VKS data subnet and network policies before provisioning workers.")
     })
 }
 

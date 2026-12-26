@@ -33,7 +33,7 @@ impl Scope {
         match self {
             Self::Global => Err((StatusCode::BAD_REQUEST, "The global quota has no target.")),
             Self::Project if !target.is_empty() && target.len() <= 128 => Ok(target.into()),
-            Self::Project => Err((StatusCode::BAD_REQUEST, "Invalid quota project.")),
+            Self::Project => Err((StatusCode::BAD_REQUEST, "Invalid quota owner.")),
             _ => target
                 .parse::<Uuid>()
                 .map(|id| id.to_string())

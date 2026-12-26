@@ -21,11 +21,13 @@ pub(crate) fn save(project: &str, username: &str, password: &str) -> Result<()> 
     let hash = hash_password(password)?;
     let mut db = crate::storage::connect()?;
     let mut tx = db.transaction()?;
-    tx.execute(
+    let changed = tx.execute(
         "INSERT INTO vmotter.projects (id, owner) VALUES ($1,$2)
-         ON CONFLICT (id) DO UPDATE SET owner=excluded.owner",
+         ON CONFLICT (id) DO UPDATE SET owner=excluded.owner
+         WHERE vmotter.projects.personal_owner_id IS NULL",
         &[&project, &username],
     )?;
+    ensure!(changed == 1, "personal account ownership cannot be changed");
     tx.execute(
         "INSERT INTO vmotter.project_accounts (project_id, username, password_hash) VALUES ($1,$2,$3)
          ON CONFLICT (project_id) DO UPDATE SET username=excluded.username, password_hash=excluded.password_hash",

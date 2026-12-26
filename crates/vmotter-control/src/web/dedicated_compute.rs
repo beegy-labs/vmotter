@@ -88,7 +88,7 @@ pub(super) async fn register(
               &input.management_address.to_string(), &input.host_key_fingerprint, &actor],
         ).map_err(|error| match error.code() {
             Some(&SqlState::UNIQUE_VIOLATION) => (StatusCode::CONFLICT, "Dedicated host identity already registered."),
-            Some(&SqlState::FOREIGN_KEY_VIOLATION) => (StatusCode::BAD_REQUEST, "Select an existing project and zone."),
+            Some(&SqlState::FOREIGN_KEY_VIOLATION) => (StatusCode::BAD_REQUEST, "Select an existing account and zone."),
             _ => internal(error),
         })?.get(0);
         tx.commit().map_err(internal)?;
@@ -126,7 +126,7 @@ pub(super) async fn reserve(
         if changed == 0 {
             return Err((
                 StatusCode::CONFLICT,
-                "Use an unreserved host and a ready managed cluster in the same project.",
+                "Select an available server and a ready cluster with the same owner.",
             ));
         }
         tx.commit().map_err(internal)?;

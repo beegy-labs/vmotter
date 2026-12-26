@@ -670,6 +670,7 @@ pub fn serve(bind: SocketAddr, config: &FilePath, dashboard: &FilePath) -> Resul
             let management = Router::new()
                 .route("/monitor/backup-status", get(observation_backup::status))
                 .route("/users", get(accounts::list).post(accounts::create))
+                .route("/settings/resource-owners", get(accounts::owners))
                 .route(concat!("/users", "/{id}"), axum::routing::patch(accounts::update))
                 .route("/projects/{project}/members/{id}", axum::routing::put(accounts::set_member).delete(accounts::remove_member))
                 .route("/settings/patch-notes", get(patch_notes::admin_list).post(patch_notes::create))

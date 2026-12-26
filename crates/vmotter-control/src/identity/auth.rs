@@ -116,6 +116,7 @@ struct SessionState {
 
 pub(crate) struct Auth {
     token: String,
+    installation_admin: Uuid,
     shared_sessions: bool,
     password_hash: Option<String>,
     viewer_hash: Option<String>,
@@ -164,17 +165,28 @@ impl Auth {
                 "use an Argon2id viewer password hash"
             );
         }
+        Self::with_credentials(token, password_hash, viewer_hash, shared_sessions)
+    }
+
+    pub(crate) fn with_credentials(
+        token: String,
+        password_hash: Option<String>,
+        viewer_hash: Option<String>,
+        shared_sessions: bool,
+    ) -> Result<Self> {
         let viewer_fingerprint = viewer_hash
             .as_ref()
             .map(|hash| Sha256::digest(hash.as_bytes()).into());
+        let mut db = crate::storage::connect()?;
         Ok(Self {
             token,
+            installation_admin: accounts::installation_admin(&mut db)?,
             shared_sessions,
             password_hash,
             viewer_hash,
             viewer_fingerprint,
             sessions: Mutex::new(SessionState {
-                active: read_sessions(&mut crate::storage::connect()?, viewer_fingerprint.as_ref())?,
+                active: read_sessions(&mut db, viewer_fingerprint.as_ref())?,
                 ..SessionState::default()
             }),
             credential_gate: Arc::default(),
@@ -275,19 +287,22 @@ pub(crate) fn hash_password(password: &str) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("could not hash password"))?.to_string())
 }
 
-pub(crate) async fn project_session(headers: &HeaderMap) -> Result<Option<ProjectScope>> {
+pub(crate) async fn project_session(headers: &HeaderMap) -> Result<Option<(ProjectScope, Principal)>> {
     let Some(session) = session_cookie(headers) else { return Ok(None); };
     let key = session_hash(session);
-    tokio::task::spawn_blocking(move || -> Result<Option<ProjectScope>> {
+    tokio::task::spawn_blocking(move || -> Result<_> {
         let mut db = crate::storage::connect()?;
         if accounts::managed_cookie(session) {
             return Ok(accounts::session(&mut db, &key)?.filter(|session| !session.read_only)
-                .and_then(|session| session.project).map(ProjectScope));
+                .and_then(|session| session.project.map(|id| (ProjectScope(id), Principal(session.user_id)))));
         }
         Ok(db.query_opt(
-            "SELECT project_id FROM vmotter.project_sessions WHERE token_hash=$1 AND expires_at>now()",
+            "SELECT s.project_id,u.id FROM vmotter.project_sessions s
+             JOIN vmotter.users u ON u.legacy_project=s.project_id AND u.enabled
+             JOIN vmotter.project_members m ON m.project_id=s.project_id AND m.user_id=u.id
+             WHERE s.token_hash=$1 AND s.expires_at>now() AND m.role='operator'",
             &[&&key[..]],
-        )?.map(|row| ProjectScope(row.get(0))))
+        )?.map(|row| (ProjectScope(row.get(0)), Principal(row.get(1)))))
     }).await?
 }
 
@@ -364,7 +379,7 @@ pub(crate) async fn authenticate(
                 accounts::session(&mut crate::storage::connect()?, &key)
             }).await;
             match active {
-                Ok(Ok(Some(session))) if allow_project || session.role != Role::Project => {
+                Ok(Ok(Some(session))) if allow_project == (session.role == Role::Project) => {
                     scope = session.project.map(ProjectScope);
                     read_only = session.read_only;
                     principal = Some(Principal(session.user_id));
@@ -375,10 +390,15 @@ pub(crate) async fn authenticate(
             }
         } else {
             match auth.request_role(request.headers()).await {
+            Ok(Some(Role::Admin)) => {
+                principal = Some(Principal(auth.installation_admin));
+                Role::Admin
+            }
             Ok(Some(role)) => role,
             Ok(None) if allow_project => match project_session(request.headers()).await {
-                Ok(Some(project)) => {
+                Ok(Some((project, user))) => {
                     scope = Some(project);
+                    principal = Some(user);
                     Role::Project
                 }
                 Ok(None) => return (StatusCode::UNAUTHORIZED, "Sign in to VMOtter.").into_response(),

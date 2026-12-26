@@ -16,7 +16,7 @@ fn failure(error: accounts::Failure) -> ApiError {
             StatusCode::CONFLICT,
             "Account or membership changed, or the last administrator would be removed.",
         ),
-        accounts::Failure::Missing => (StatusCode::NOT_FOUND, "Account or project unavailable."),
+        accounts::Failure::Missing => (StatusCode::NOT_FOUND, "Account unavailable."),
         accounts::Failure::Invalid => (StatusCode::BAD_REQUEST, "Invalid username or password."),
         accounts::Failure::Error(error) => internal(error),
     }
@@ -28,6 +28,19 @@ pub(super) async fn list() -> Result<Json<Vec<accounts::User>>, ApiError> {
         .map_err(internal)?
         .map(Json)
         .map_err(internal)
+}
+
+pub(super) async fn owners() -> Result<Json<serde_json::Value>, ApiError> {
+    task::spawn_blocking(|| -> anyhow::Result<_> {
+        let row = crate::storage::connect()?.query_one(
+            "SELECT coalesce(jsonb_agg(o ORDER BY o.name,o.id),'[]') FROM vmotter.resource_owners o",
+            &[],
+        )?;
+        Ok(Json(row.get(0)))
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)
 }
 
 pub(super) async fn create(
@@ -145,6 +158,6 @@ pub(super) async fn change_project(
     .await
     .map_err(internal)?
     .map_err(internal)?
-    .ok_or((StatusCode::NOT_FOUND, "Project membership unavailable."))?;
+    .ok_or((StatusCode::NOT_FOUND, "Account access unavailable."))?;
     Ok(auth::session_response(Some(replacement)))
 }

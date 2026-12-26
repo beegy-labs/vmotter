@@ -1180,7 +1180,7 @@ pub(super) async fn issue_token(
         Ok(row.filter(|row| parse_role(row.get(0)) == role).map(|row| row.get(1)))
     }).await.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Monitor authorization unavailable."))?
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Monitor authorization unavailable."))?
-        .ok_or((StatusCode::NOT_FOUND, "Monitor project not found."))?;
+        .ok_or((StatusCode::NOT_FOUND, "Monitoring account not found."))?;
     let now = epoch_ms();
     let policy = master
         .current(now)

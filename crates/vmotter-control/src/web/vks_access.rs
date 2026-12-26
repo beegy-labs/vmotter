@@ -140,7 +140,7 @@ pub(super) async fn issue(
         let mut db = crate::storage::connect().map_err(internal)?;
         let mut tx = db.transaction().map_err(internal)?;
         let target = access_target(&mut tx,cluster,&project,user).map_err(internal)?
-            .ok_or((StatusCode::NOT_FOUND,"Managed VKS API is unavailable in this project."))?;
+            .ok_or((StatusCode::NOT_FOUND,"This cluster API is unavailable."))?;
         let role = effective_role(&target.membership_role,read_only);
         tx.execute(
             "INSERT INTO vmotter.vks_api_credentials(id,cluster_id,project_id,principal_id,cluster_generation,role)

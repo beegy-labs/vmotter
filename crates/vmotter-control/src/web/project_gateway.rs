@@ -829,7 +829,7 @@ fn targets_for_route<'a>(
 pub(super) async fn diagnostics(State(app): State<App>) -> Result<Json<Connectivity>, ApiError> {
     let unavailable = (
         StatusCode::NOT_FOUND,
-        "Project connectivity is not configured.",
+        "Connectivity is not configured.",
     );
     let config = app.config.project_gateway.as_ref().ok_or(unavailable)?;
     let cluster = app.config.worker_cluster.as_ref().ok_or(unavailable)?;

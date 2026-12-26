@@ -10,7 +10,7 @@ pub(super) async fn project_quota(Path(project): Path<String>) -> Result<Json<Va
             .map_err(internal)?
             .is_none()
         {
-            return Err((StatusCode::NOT_FOUND, "Project not found."));
+            return Err((StatusCode::NOT_FOUND, "Account not found."));
         }
         let limit = crate::compute::quota::limits(&mut db, &project).map_err(internal)?;
         let usage = crate::compute::quota::usage(&mut db, &project).map_err(internal)?;
@@ -30,7 +30,7 @@ pub(super) async fn update_project_quota(
         crate::compute::quota::set(&mut tx, &project, limits).map_err(|_| {
             (
                 StatusCode::CONFLICT,
-                "Check the project and nonnegative compute limits.",
+                "Check the account and enter nonnegative limits.",
             )
         })?;
         tx.commit().map_err(internal)?;

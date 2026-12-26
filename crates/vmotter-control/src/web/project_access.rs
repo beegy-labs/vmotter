@@ -111,7 +111,7 @@ pub(super) async fn download(
     let _permit = app.project_token_slot.try_acquire().map_err(|_| {
         (
             StatusCode::TOO_MANY_REQUESTS,
-            "A project credential is already being issued.",
+            "A credential is already being issued.",
         )
     })?;
     let config = issue(
@@ -126,7 +126,7 @@ pub(super) async fn download(
         eprintln!("VMOtter project credential: {error:#}");
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            "The project credential could not be issued.",
+            "The credential could not be issued.",
         )
     })?;
     Ok(Json(config))
@@ -206,12 +206,12 @@ pub(super) async fn download_vpc(
     let _permit = app.project_token_slot.try_acquire().map_err(|_| {
         (
             StatusCode::TOO_MANY_REQUESTS,
-            "A project credential is already being issued.",
+            "A credential is already being issued.",
         )
     })?;
     let uid = verify_vpc_policies(&app, &project, vpc).await.map_err(|error| {
         eprintln!("VMOtter VKS policy verification for {vpc}: {error:#}");
-        (StatusCode::CONFLICT, "Install and verify the VKS project policies for this VPC before requesting access.")
+        (StatusCode::CONFLICT, "Install and verify the VKS network policies for this VPC before requesting access.")
     })?;
     if !session_matches(&app, &headers, &project).await? {
         return Err((StatusCode::FORBIDDEN, "A console session is required."));
@@ -228,7 +228,7 @@ pub(super) async fn download_vpc(
         eprintln!("VMOtter VKS credential for {vpc}: {error:#}");
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            "The project credential could not be issued.",
+            "The credential could not be issued.",
         )
     })?;
     if !session_matches(&app, &headers, &project).await? {
@@ -251,7 +251,7 @@ async fn session_matches(app: &App, headers: &HeaderMap, project: &str) -> Resul
     } else {
         auth::project_session(headers)
             .await
-            .map(|scope| scope.is_some_and(|scope| scope.0 == project))
+            .map(|scope| scope.is_some_and(|(scope, _)| scope.0 == project))
             .map_err(internal)
     }
 }

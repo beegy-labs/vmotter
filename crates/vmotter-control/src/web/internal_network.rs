@@ -77,6 +77,7 @@ pub(super) async fn list(State(app): State<App>) -> Result<Json<Value>, ApiError
                 'regions', (SELECT COALESCE(jsonb_agg(r ORDER BY r.name), '[]') FROM vmotter.network_regions r),
                 'zones', (SELECT COALESCE(jsonb_agg(z ORDER BY z.name, z.id), '[]') FROM vmotter.network_zones z),
                 'projects', (SELECT COALESCE(jsonb_agg(id ORDER BY id), '[]') FROM vmotter.projects),
+                'owners', (SELECT COALESCE(jsonb_agg(o ORDER BY o.name,o.id), '[]') FROM vmotter.resource_owners o),
                 'vpcs', (SELECT COALESCE(jsonb_agg(to_jsonb(v) || jsonb_build_object('vks_policy_available', {eligible_vpc}) ORDER BY v.project_id, v.name, v.id), '[]') FROM vmotter.vpcs v),
                 'subnets', (SELECT COALESCE(jsonb_agg(to_jsonb(s) || jsonb_build_object(
                                 'vks_profile_available', s.id=ANY($2) AND s.vni IS NOT NULL,

@@ -126,7 +126,7 @@ fn unavailable(error: anyhow::Error) -> ApiError {
     eprintln!("VMOtter project internet: {error:#}");
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        "Project internet policy is unavailable.",
+        "Pod internet policy is unavailable.",
     )
 }
 
@@ -268,7 +268,7 @@ async fn update(
         if current["metadata"]["resourceVersion"] != policy["metadata"]["resourceVersion"] {
             return Err((
                 StatusCode::CONFLICT,
-                "Project internet policy changed. Refresh and try again.",
+                "Pod internet policy changed. Refresh and try again.",
             ));
         }
         return Err(unavailable(anyhow::anyhow!(
@@ -280,7 +280,7 @@ async fn update(
     if observed != mode {
         return Err((
             StatusCode::CONFLICT,
-            "Project internet policy changed. Refresh and try again.",
+            "Pod internet policy changed. Refresh and try again.",
         ));
     }
     Ok(Json(Status { mode }))
